@@ -199,6 +199,9 @@ message ProcessSnapshot {
 
   // 一个进程使用多张 GPU 时，每张 GPU 各一项。
   repeated GpuProcess processes = 2;
+
+  // 本次未能取得完整清单。此时不能把空列表当作没有进程。
+  bool unavailable = 3;
 }
 
 // GpuProcess 是一个进程在一张 GPU 上的占用。
@@ -237,6 +240,9 @@ message GpuProcess {
 
   // 进程所在的容器；不在容器中时不设置。
   Container container = 10;
+
+  // 驱动明确标记为纯图形进程时为 true。混合或未知类型也可能执行计算。
+  bool graphics_only = 11;
 }
 
 // Container 是 GPU 进程所在的容器。

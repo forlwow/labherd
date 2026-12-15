@@ -814,7 +814,9 @@ type ProcessSnapshot struct {
 	// 快照时刻。
 	CollectedAt *timestamppb.Timestamp `protobuf:"bytes,1,opt,name=collected_at,json=collectedAt,proto3" json:"collected_at,omitempty"`
 	// 一个进程使用多张 GPU 时，每张 GPU 各一项。
-	Processes     []*GpuProcess `protobuf:"bytes,2,rep,name=processes,proto3" json:"processes,omitempty"`
+	Processes []*GpuProcess `protobuf:"bytes,2,rep,name=processes,proto3" json:"processes,omitempty"`
+	// 本次未能取得完整清单。此时不能把空列表当作没有进程。
+	Unavailable   bool `protobuf:"varint,3,opt,name=unavailable,proto3" json:"unavailable,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -863,6 +865,13 @@ func (x *ProcessSnapshot) GetProcesses() []*GpuProcess {
 	return nil
 }
 
+func (x *ProcessSnapshot) GetUnavailable() bool {
+	if x != nil {
+		return x.Unavailable
+	}
+	return false
+}
+
 // GpuProcess 是一个进程在一张 GPU 上的占用。
 // 这里只包含 Agent 在本机观察到的身份信息；
 // 归属到哪个平台用户由 Controller 根据映射表判断。
@@ -890,7 +899,9 @@ type GpuProcess struct {
 	// login_uid 在本机解析得到的用户名；login_uid 未设置或解析失败时为空。
 	LoginUser string `protobuf:"bytes,9,opt,name=login_user,json=loginUser,proto3" json:"login_user,omitempty"`
 	// 进程所在的容器；不在容器中时不设置。
-	Container     *Container `protobuf:"bytes,10,opt,name=container,proto3" json:"container,omitempty"`
+	Container *Container `protobuf:"bytes,10,opt,name=container,proto3" json:"container,omitempty"`
+	// 驱动明确标记为纯图形进程时为 true。混合或未知类型也可能执行计算。
+	GraphicsOnly  bool `protobuf:"varint,11,opt,name=graphics_only,json=graphicsOnly,proto3" json:"graphics_only,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -993,6 +1004,13 @@ func (x *GpuProcess) GetContainer() *Container {
 		return x.Container
 	}
 	return nil
+}
+
+func (x *GpuProcess) GetGraphicsOnly() bool {
+	if x != nil {
+		return x.GraphicsOnly
+	}
+	return false
 }
 
 // Container 是 GPU 进程所在的容器。
@@ -1330,10 +1348,11 @@ const file_labherd_agent_v1_agent_proto_rawDesc = "" +
 	"\x12_utilization_ratioB\x14\n" +
 	"\x12_memory_used_bytesB\x16\n" +
 	"\x14_temperature_celsiusB\x0e\n" +
-	"\f_power_watts\"\x8c\x01\n" +
+	"\f_power_watts\"\xae\x01\n" +
 	"\x0fProcessSnapshot\x12=\n" +
 	"\fcollected_at\x18\x01 \x01(\v2\x1a.google.protobuf.TimestampR\vcollectedAt\x12:\n" +
-	"\tprocesses\x18\x02 \x03(\v2\x1c.labherd.agent.v1.GpuProcessR\tprocesses\"\x90\x03\n" +
+	"\tprocesses\x18\x02 \x03(\v2\x1c.labherd.agent.v1.GpuProcessR\tprocesses\x12 \n" +
+	"\vunavailable\x18\x03 \x01(\bR\vunavailable\"\xb5\x03\n" +
 	"\n" +
 	"GpuProcess\x12\x19\n" +
 	"\bgpu_uuid\x18\x01 \x01(\tR\agpuUuid\x12\x10\n" +
@@ -1348,7 +1367,8 @@ const file_labherd_agent_v1_agent_proto_rawDesc = "" +
 	"\n" +
 	"login_user\x18\t \x01(\tR\tloginUser\x129\n" +
 	"\tcontainer\x18\n" +
-	" \x01(\v2\x1b.labherd.agent.v1.ContainerR\tcontainerB\x18\n" +
+	" \x01(\v2\x1b.labherd.agent.v1.ContainerR\tcontainer\x12#\n" +
+	"\rgraphics_only\x18\v \x01(\bR\fgraphicsOnlyB\x18\n" +
 	"\x16_gpu_memory_used_bytesB\f\n" +
 	"\n" +
 	"_login_uid\"\xdb\x01\n" +

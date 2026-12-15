@@ -11,6 +11,7 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	agentv1 "github.com/forlwow/labherd/gen/labherd/agent/v1"
 )
@@ -50,6 +51,8 @@ type Config struct {
 	GPUs []*agentv1.GpuInfo
 	// Sampler 每个周期采集一次指标。
 	Sampler Sampler
+	// Processes 独立采集进程快照，没有 GPU 时留空。
+	Processes func(context.Context, []*agentv1.GpuInfo) ([]*agentv1.GpuProcess, error)
 	// Interval 是发送指标的周期。
 	Interval time.Duration
 }
@@ -96,6 +99,12 @@ func Run(ctx context.Context, cfg Config, log *slog.Logger) error {
 	ticker := time.NewTicker(cfg.Interval)
 	defer ticker.Stop()
 
+	var snapshots <-chan *agentv1.ProcessSnapshot
+	if cfg.Processes != nil && len(cfg.GPUs) != 0 {
+		processCtx, stop := context.WithCancel(ctx)
+		defer stop()
+		snapshots = watchProcesses(processCtx, cfg, log)
+	}
 	var seq uint64
 	for {
 		select {
@@ -110,6 +119,12 @@ func Run(ctx context.Context, cfg Config, log *slog.Logger) error {
 			}
 			return err
 
+		case snapshot := <-snapshots:
+			if err := stream.Send(&agentv1.OpenSessionRequest{
+				Payload: &agentv1.OpenSessionRequest_Processes{Processes: snapshot},
+			}); err != nil {
+				return fmt.Errorf("send processes: %w", err)
+			}
 		case now := <-ticker.C:
 			seq++
 			sample := cfg.Sampler.Sample(ctx, now)
@@ -128,6 +143,40 @@ func Run(ctx context.Context, cfg Config, log *slog.Logger) error {
 			logSample(log, seq, sample)
 		}
 	}
+}
+
+// watchProcesses 与指标采集互不阻塞。只有主循环向 gRPC 流写入消息。
+func watchProcesses(ctx context.Context, cfg Config, log *slog.Logger) <-chan *agentv1.ProcessSnapshot {
+	out := make(chan *agentv1.ProcessSnapshot)
+	go func() {
+		ticker := time.NewTicker(5 * time.Second)
+		defer ticker.Stop()
+		failed := false
+		for {
+			snapshot := &agentv1.ProcessSnapshot{CollectedAt: timestamppb.Now()}
+			processes, err := cfg.Processes(ctx, cfg.GPUs)
+			if err != nil {
+				snapshot.Unavailable = true
+				if !failed && ctx.Err() == nil {
+					log.Warn("gpu process collection failed", "err", err)
+				}
+			} else {
+				snapshot.Processes = processes
+			}
+			failed = err != nil
+			select {
+			case <-ctx.Done():
+				return
+			case out <- snapshot:
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+		}
+	}()
+	return out
 }
 
 // closeSession 通知 Controller 不再发送消息，并等待它结束会话，最多等待 closeTimeout。

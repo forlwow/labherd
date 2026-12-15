@@ -96,6 +96,9 @@ func run() error {
 		Interval:       *interval,
 		IP:             *advertiseIP,
 	}
+	if gpu != nil {
+		cfg.Processes = gpu.Processes
+	}
 	log.Info("agent starting",
 		"node_id", cfg.NodeID,
 		"instance_id", cfg.InstanceID,
