@@ -1,13 +1,16 @@
-import { Alert, Switch, SimpleGrid, Skeleton, Stack, Text } from '@mantine/core';
+import { Alert, Group, Switch, SimpleGrid, Skeleton, Stack, Text } from '@mantine/core';
 import { useState } from 'react';
 import { useNodeList } from '../../api/useNodeList';
 import { ListSummary } from '../../components/ListSummary';
 import { NodeCard } from '../../components/NodeCard';
+import { ProcessFilter } from '../../components/ProcessFilter';
+import { useProcessFilter } from '../../useProcessFilter';
 import { gpuLoad, sortNodes, withoutLiveData } from '../../utils/usage';
 
 // NodeListPage 是首页：汇总栏加节点卡片网格。
 export function NodeListPage() {
   const [onlyFree, setOnlyFree] = useState(false);
+  const [hideLight, setHideLight] = useProcessFilter();
   const { data, error, isPending, isError, dataUpdatedAt, isStale, failureCount } = useNodeList();
 
   if (isPending) {
@@ -35,11 +38,14 @@ export function NodeListPage() {
     <Stack gap="md">
       <ListSummary nodes={nodes} updatedAtMs={dataUpdatedAt} isStale={stale} />
       {data.length > 0 && (
-        <Switch
-          label="只看有空闲 GPU 的节点"
-          checked={onlyFree}
-          onChange={(event) => setOnlyFree(event.currentTarget.checked)}
-        />
+        <Group gap="xl" align="flex-start">
+          <Switch
+            label="只看有空闲 GPU 的节点"
+            checked={onlyFree}
+            onChange={(event) => setOnlyFree(event.currentTarget.checked)}
+          />
+          <ProcessFilter checked={hideLight} onChange={setHideLight} />
+        </Group>
       )}
       {data.length === 0 ? (
         <Text c="dimmed" ta="center" mt="xl">
@@ -52,7 +58,7 @@ export function NodeListPage() {
       ) : (
         <SimpleGrid cols={{ base: 1, lg: 2 }} spacing="md" verticalSpacing="md">
           {sortNodes(visible).map((n) => (
-            <NodeCard key={n.node_id} node={n} />
+            <NodeCard key={n.node_id} node={n} hideLight={hideLight} />
           ))}
         </SimpleGrid>
       )}

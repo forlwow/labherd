@@ -1,5 +1,23 @@
 import type { Disk, Gpu, Node, NodeStatus } from '../api/types';
 
+export const LIGHT_PROCESS_MIB = 512;
+export const LIGHT_PROCESS_PERCENT = 10;
+
+// 仅过滤展示内容，保留原始快照和 Controller 计算的状态。
+export function visibleProcesses(gpu: Gpu, hideLight: boolean) {
+  const all = gpu.processes ?? [];
+  if (!hideLight || gpuLoad(gpu) === 'unknown') return all;
+  return all.filter((p) => {
+    const utilization = p.sm_utilization_ratio ?? gpu.utilization_ratio;
+    const light =
+      p.memory_used_bytes != null &&
+      p.memory_used_bytes <= LIGHT_PROCESS_MIB * 1024 ** 2 &&
+      utilization != null &&
+      utilization < LIGHT_PROCESS_PERCENT / 100;
+    return !light;
+  });
+}
+
 // 空闲判定统一由 Controller 完成。旧版本、断线和过期数据都不能计为空闲。
 export function gpuLoad(gpu: Gpu): Gpu['load'] {
   return gpu.processes == null ? 'unknown' : (gpu.load ?? 'unknown');

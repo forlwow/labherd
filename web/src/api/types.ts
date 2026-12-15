@@ -25,6 +25,7 @@ export interface Host {
 }
 
 export interface GpuProcess {
+  sm_utilization_ratio?: number | null;
   pid: number;
   user: string;
   login_user: string;

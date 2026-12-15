@@ -16,7 +16,7 @@ function SectionLabel({ children }: { children: string }) {
 }
 
 // NodeCard 是首页的一张节点卡片：标题（IP + 主机名）、主机概况、每张 GPU 一行、磁盘列表。
-export function NodeCard({ node }: { node: Node }) {
+export function NodeCard({ node, hideLight = false }: { node: Node; hideLight?: boolean }) {
   const { host } = node;
   const isOnline = node.status === 'online';
   const nearlyFullCount = host.disks.filter(isDiskNearlyFull).length;
@@ -75,7 +75,9 @@ export function NodeCard({ node }: { node: Node }) {
               没有检测到 GPU
             </Text>
           ) : (
-            node.gpus.map((g) => <GpuRow key={g.uuid} gpu={g} lastSeen={node.last_seen_at} />)
+            node.gpus.map((g) => (
+              <GpuRow key={g.uuid} gpu={g} lastSeen={node.last_seen_at} hideLight={hideLight} />
+            ))
           )}
         </Stack>
 

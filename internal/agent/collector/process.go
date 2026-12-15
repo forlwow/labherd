@@ -51,7 +51,54 @@ func (g *GPU) Processes(ctx context.Context, inventory []*agentv1.GpuInfo) ([]*a
 	for _, p := range procs {
 		readProcess(root, p, boot, lookup)
 	}
+	// 只在有进程时追加一次有界查询。驱动不支持 pmon 时仍返回完整进程列表。
+	if out, err := g.run(ctx, g.path, "pmon", "-s", "u", "-c", "2", "-o", "T"); err == nil {
+		fillProcessUtilization(out, inventory, procs)
+	}
 	return procs, nil
+}
+
+// fillProcessUtilization 取 pmon 第二轮的 SM 百分比。第一轮没有完整采样窗口。
+// 按 GPU 序号和 PID 联合匹配，同一进程使用多张卡时每张卡的利用率不同。
+func fillProcessUtilization(data []byte, inventory []*agentv1.GpuInfo, procs []*agentv1.GpuProcess) {
+	indices := make(map[string]uint32, len(inventory))
+	for _, g := range inventory {
+		indices[g.GetUuid()] = g.GetIndex()
+	}
+	type key struct{ index, pid uint32 }
+	byKey := make(map[key]*agentv1.GpuProcess, len(procs))
+	for _, p := range procs {
+		if index, ok := indices[p.GetGpuUuid()]; ok {
+			byKey[key{index, p.GetPid()}] = p
+		}
+	}
+	var first string
+	for line := range strings.SplitSeq(string(data), "\n") {
+		// -o T 的列依次为时间、GPU 序号、PID、类型、SM 百分比等。
+		fields := strings.Fields(line)
+		if len(fields) < 5 || strings.HasPrefix(fields[0], "#") {
+			continue
+		}
+		if _, err := time.Parse("15:04:05", fields[0]); err != nil {
+			continue
+		}
+		if first == "" {
+			first = fields[0]
+		}
+		if fields[0] == first {
+			continue
+		}
+		index, indexErr := strconv.ParseUint(fields[1], 10, 32)
+		pid, pidErr := strconv.ParseUint(fields[2], 10, 32)
+		sm, smErr := strconv.ParseUint(fields[4], 10, 8)
+		if indexErr != nil || pidErr != nil || smErr != nil || sm > 100 {
+			continue
+		}
+		if p := byKey[key{uint32(index), uint32(pid)}]; p != nil {
+			ratio := float64(sm) / 100
+			p.SmUtilizationRatio = &ratio
+		}
+	}
 }
 
 // 只解析需要的字段，尤其不读取可能含有路径的 process_name。

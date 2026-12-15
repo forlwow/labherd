@@ -901,9 +901,12 @@ type GpuProcess struct {
 	// 进程所在的容器；不在容器中时不设置。
 	Container *Container `protobuf:"bytes,10,opt,name=container,proto3" json:"container,omitempty"`
 	// 驱动明确标记为纯图形进程时为 true。混合或未知类型也可能执行计算。
-	GraphicsOnly  bool `protobuf:"varint,11,opt,name=graphics_only,json=graphicsOnly,proto3" json:"graphics_only,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	GraphicsOnly bool `protobuf:"varint,11,opt,name=graphics_only,json=graphicsOnly,proto3" json:"graphics_only,omitempty"`
+	// 此进程在该卡上最近一个采样周期的 SM 利用率，范围 0～1。
+	// 驱动不支持、查询失败或未匹配到该进程时不设置。
+	SmUtilizationRatio *float64 `protobuf:"fixed64,12,opt,name=sm_utilization_ratio,json=smUtilizationRatio,proto3,oneof" json:"sm_utilization_ratio,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *GpuProcess) Reset() {
@@ -1011,6 +1014,13 @@ func (x *GpuProcess) GetGraphicsOnly() bool {
 		return x.GraphicsOnly
 	}
 	return false
+}
+
+func (x *GpuProcess) GetSmUtilizationRatio() float64 {
+	if x != nil && x.SmUtilizationRatio != nil {
+		return *x.SmUtilizationRatio
+	}
+	return 0
 }
 
 // Container 是 GPU 进程所在的容器。
@@ -1352,7 +1362,7 @@ const file_labherd_agent_v1_agent_proto_rawDesc = "" +
 	"\x0fProcessSnapshot\x12=\n" +
 	"\fcollected_at\x18\x01 \x01(\v2\x1a.google.protobuf.TimestampR\vcollectedAt\x12:\n" +
 	"\tprocesses\x18\x02 \x03(\v2\x1c.labherd.agent.v1.GpuProcessR\tprocesses\x12 \n" +
-	"\vunavailable\x18\x03 \x01(\bR\vunavailable\"\xb5\x03\n" +
+	"\vunavailable\x18\x03 \x01(\bR\vunavailable\"\x85\x04\n" +
 	"\n" +
 	"GpuProcess\x12\x19\n" +
 	"\bgpu_uuid\x18\x01 \x01(\tR\agpuUuid\x12\x10\n" +
@@ -1368,10 +1378,12 @@ const file_labherd_agent_v1_agent_proto_rawDesc = "" +
 	"login_user\x18\t \x01(\tR\tloginUser\x129\n" +
 	"\tcontainer\x18\n" +
 	" \x01(\v2\x1b.labherd.agent.v1.ContainerR\tcontainer\x12#\n" +
-	"\rgraphics_only\x18\v \x01(\bR\fgraphicsOnlyB\x18\n" +
+	"\rgraphics_only\x18\v \x01(\bR\fgraphicsOnly\x125\n" +
+	"\x14sm_utilization_ratio\x18\f \x01(\x01H\x02R\x12smUtilizationRatio\x88\x01\x01B\x18\n" +
 	"\x16_gpu_memory_used_bytesB\f\n" +
 	"\n" +
-	"_login_uid\"\xdb\x01\n" +
+	"_login_uidB\x17\n" +
+	"\x15_sm_utilization_ratio\"\xdb\x01\n" +
 	"\tContainer\x12\x18\n" +
 	"\aruntime\x18\x01 \x01(\tR\aruntime\x12\x0e\n" +
 	"\x02id\x18\x02 \x01(\tR\x02id\x12\x12\n" +
