@@ -24,7 +24,21 @@ export interface Host {
   disks: Disk[];
 }
 
+export interface GpuProcess {
+  pid: number;
+  user: string;
+  login_user: string;
+  command: string;
+  started_at: string | null;
+  memory_used_bytes: number | null;
+  container_id: string;
+  graphics_only: boolean;
+}
+
 export interface Gpu {
+  load: 'free' | 'partial' | 'busy' | 'low' | 'unknown';
+  load_since: string | null;
+  processes: GpuProcess[] | null;
   uuid: string;
   index: number;
   model: string;
@@ -49,6 +63,7 @@ export interface Node {
   last_seen_at: string;
   disconnected_at: string | null;
   sampled_at: string | null;
+  processes_at: string | null;
 
   host: Host;
   gpus: Gpu[];

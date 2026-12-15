@@ -1,12 +1,14 @@
-import { Alert, SimpleGrid, Skeleton, Stack, Text } from '@mantine/core';
+import { Alert, Switch, SimpleGrid, Skeleton, Stack, Text } from '@mantine/core';
+import { useState } from 'react';
 import { useNodeList } from '../../api/useNodeList';
 import { ListSummary } from '../../components/ListSummary';
 import { NodeCard } from '../../components/NodeCard';
-import { sortNodes } from '../../utils/usage';
+import { gpuLoad, sortNodes, withoutLiveData } from '../../utils/usage';
 
 // NodeListPage 是首页：汇总栏加节点卡片网格。
 export function NodeListPage() {
-  const { data, error, isPending, isError, dataUpdatedAt } = useNodeList();
+  const [onlyFree, setOnlyFree] = useState(false);
+  const { data, error, isPending, isError, dataUpdatedAt, isStale, failureCount } = useNodeList();
 
   if (isPending) {
     return (
@@ -26,16 +28,30 @@ export function NodeListPage() {
     );
   }
 
+  const stale = isError || isStale || failureCount > 0;
+  const nodes = data.map((n) => (stale || n.status !== 'online' ? withoutLiveData(n) : n));
+  const visible = onlyFree ? nodes.filter((n) => n.gpus.some((g) => gpuLoad(g) === 'free')) : nodes;
   return (
     <Stack gap="md">
-      <ListSummary nodes={data} updatedAtMs={dataUpdatedAt} isStale={isError} />
+      <ListSummary nodes={nodes} updatedAtMs={dataUpdatedAt} isStale={stale} />
+      {data.length > 0 && (
+        <Switch
+          label="只看有空闲 GPU 的节点"
+          checked={onlyFree}
+          onChange={(event) => setOnlyFree(event.currentTarget.checked)}
+        />
+      )}
       {data.length === 0 ? (
         <Text c="dimmed" ta="center" mt="xl">
           还没有节点接入。在 GPU 服务器上启动 labherd-agent 后，节点会出现在这里。
         </Text>
+      ) : visible.length === 0 ? (
+        <Text c="dimmed" ta="center" mt="xl">
+          暂无确认空闲的 GPU
+        </Text>
       ) : (
         <SimpleGrid cols={{ base: 1, lg: 2 }} spacing="md" verticalSpacing="md">
-          {sortNodes(data).map((n) => (
+          {sortNodes(visible).map((n) => (
             <NodeCard key={n.node_id} node={n} />
           ))}
         </SimpleGrid>

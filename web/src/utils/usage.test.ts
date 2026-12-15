@@ -3,14 +3,10 @@ import { makeDisk, makeGpu, makeNode } from '../test/fixtures';
 import { countGpus, diskColor, gpuLoad, sortDisksByFree, sortNodes } from './usage';
 
 describe('gpuLoad', () => {
-  it('classifies by the higher of utilization and memory', () => {
-    expect(gpuLoad(makeGpu(0, 0, 0.3))).toBe('free');
-    expect(gpuLoad(makeGpu(0, 0.31, 10.4))).toBe('partial');
-    expect(gpuLoad(makeGpu(0, 0.98, 22))).toBe('busy');
-  });
-
-  it('treats idle gpu holding memory as busy', () => {
-    expect(gpuLoad(makeGpu(0, 0, 23))).toBe('busy');
+  it('uses the server state even with low utilization and memory', () => {
+    expect(gpuLoad({ ...makeGpu(0, 0, 0.3), load: 'low' })).toBe('low');
+    expect(gpuLoad({ ...makeGpu(0, 0, 23), load: 'busy' })).toBe('busy');
+    expect(gpuLoad({ ...makeGpu(0, 0, 0), processes: null })).toBe('unknown');
   });
 
   it('is unknown without samples', () => {

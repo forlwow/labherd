@@ -1,10 +1,20 @@
-import type { Disk, Gpu, Node } from '../api/types';
+import type { Disk, Gpu, GpuProcess, Node } from '../api/types';
 
 const GIB = 1024 ** 3;
 const TIB = 1024 * GIB;
 
 export function makeGpu(index: number, utilization: number | null, usedGiB: number | null): Gpu {
   return {
+    load:
+      utilization === null
+        ? 'unknown'
+        : utilization >= 0.8
+          ? 'busy'
+          : utilization < 0.1
+            ? 'free'
+            : 'partial',
+    load_since: null,
+    processes: [],
     uuid: `GPU-${index}`,
     index,
     model: 'NVIDIA GeForce RTX 3090',
@@ -35,6 +45,7 @@ export function makeNode(overrides: Partial<Node> = {}): Node {
     connected_at: '2026-11-09T08:00:00Z',
     last_seen_at: '2026-11-09T09:00:00Z',
     disconnected_at: null,
+    processes_at: '2026-11-09T09:00:00Z',
     sampled_at: '2026-11-09T09:00:00Z',
     host: {
       os: 'Ubuntu 22.04.4 LTS',
@@ -57,6 +68,20 @@ export function makeNode(overrides: Partial<Node> = {}): Node {
       ],
     },
     gpus: [makeGpu(0, 0.98, 22.1), makeGpu(1, 0.31, 10.4), makeGpu(2, 0, 0.3)],
+    ...overrides,
+  };
+}
+
+export function makeProcess(overrides: Partial<GpuProcess> = {}): GpuProcess {
+  return {
+    pid: 1234,
+    user: 'root',
+    login_user: 'alice',
+    command: 'python',
+    memory_used_bytes: 512 * 1024 ** 2,
+    container_id: 'abcdef012345',
+    graphics_only: false,
+    started_at: '2026-11-09T08:30:00Z',
     ...overrides,
   };
 }
