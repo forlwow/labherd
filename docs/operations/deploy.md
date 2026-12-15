@@ -20,7 +20,7 @@ Agent 不放进容器：它要读取宿主机的 `/proc`、磁盘挂载和 `nvid
 
 ## 2. 发版
 
-版本号规则见 `conventions.md` 7.10。在 main 的最新提交上打 tag：
+版本号规则见 [开发约定](../../convention.md) 7.11。在 main 的最新提交上打 tag：
 
 ```bash
 git switch main && git pull
@@ -43,8 +43,8 @@ git push origin v0.1.0
 前提：机器上已安装 Docker（含 compose 插件）。
 
 ```bash
-# 只需要 deploy/compose 目录，可以只拷这两个文件
-mkdir -p ~/labherd && cd ~/labherd
+# 以下是只运行镜像的最小部署。使用第 5 节脚本时请保留完整仓库，改在 deploy/compose 下操作。
+mkdir -p ~/labherd/web && cd ~/labherd
 cp <仓库>/deploy/compose/compose.yaml .
 cp <仓库>/deploy/compose/.env.example .env
 vim .env                 # 把 LABHERD_VERSION 改为要部署的版本
@@ -142,13 +142,50 @@ sudo systemctl enable --now labherd-agent
 
 ## 5. 升级
 
-1. 按第 2 节发布新版本。
-2. Controller：修改 `.env` 中的 `LABHERD_VERSION`，执行 `docker compose pull && docker compose up -d`。
-3. Agent：`ansible-playbook agent.yml -e labherd_version=<新版本>`。
+仓库根目录的 [update.sh](../../update.sh) 按组件更新。先确认变更范围。兼容当前 API 的页面修复只更新网页，后端变更更新 Controller，采集逻辑变更再更新 Agent。网页更新不重启服务，Controller 升级会短暂中断监控，Agent 由 systemd 重新拉起。
 
-Agent 与 Controller 的升级顺序无要求：Controller 重启期间 Agent 会不断重连，恢复后自动上线。
+### 首次启用和 Controller 升级
 
-**回滚**：用旧版本号重复第 2、3 步。
+部署机需要 Linux、Bash、Python 3.8+、Docker Compose v2 或更高版本，以及已有的运行中 Controller。使用完整仓库，保留 `deploy/compose/.env`，其中 `LABHERD_VERSION` 填正在运行的具体版本，不使用 `latest`。以下版本号为示例，目标镜像须已发布。
+
+```bash
+cd ~/labherd
+git pull --ff-only
+./update.sh controller v0.1.0-rc.5
+```
+
+首次从旧版迁移需升级到支持外部网页的镜像并使用新版 Compose 文件。脚本先拉取目标镜像，备份配置到 `deploy/compose/.update-backup`，原子替换版本号，只重建 Controller。脚本核对容器镜像、节点 API 响应、HTML 和入口资源，启动或检查失败时自动恢复原配置和本地旧镜像。检查通过后还需等 Agent 重新上线，按第 6 节确认节点数。重复指定运行版本只做检查。
+
+手动回退时将目标换成旧版本。原镜像仍在本机或按第 3 节离线导入后，可直接运行 `./update.sh controller v0.1.0-rc.4 --local`。不要在升级期间清理旧镜像。没有完整仓库时仍可手工编辑 `.env` 并执行 `docker compose pull controller && docker compose up -d controller`。
+
+### 只更新网页
+
+开发机需要 Bash、Python 3.8+、SSH、Make 和 [前端构建环境](../components/web.md)。首次安装依赖运行 `make web-install`。在开发机仓库根目录执行，默认远端仓库位于 SSH 用户家目录下的 `labherd`，可用第三个参数指定绝对路径。
+
+```bash
+./update.sh web user@server
+# WSL 使用 Windows 端密钥时
+LABHERD_SSH=ssh.exe ./update.sh web user@server /srv/labherd
+```
+
+脚本构建当前工作区（含未提交的前端改动），只发送 `web/dist`。部署机无需 Node.js。脚本解压并检查入口资源，原子切换目录，然后通过 HTTP 比对网页与资源内容。检查失败则恢复原指向。成功后刷新浏览器。涉及新 API 时请先升级 Controller。
+
+```bash
+# 以下命令在部署机仓库根目录运行
+./update.sh web-rollback  # 切回上一次网页，首次回滚会恢复内嵌版
+./update.sh web-reset     # 直接使用当前镜像的内嵌版
+```
+
+`deploy/compose/web` 由部署账号写入，容器只读。各 Controller 版本单独保存当前版和上一版网页。回到旧镜像会恢复它原先的网页。只允许可信发布者写入该目录。通过 `curl -sSI http://127.0.0.1:8080/` 查看 `X-LabHerd-Web`，`current` 表示外部页面，`embedded` 表示内嵌页面。旧镜像没有这个响应头。
+
+### 更新 Agent
+
+在 Ansible 控制机仓库根目录执行。可先更新单台，核对上报后再更新全部。脚本沿用第 4 节的清单、下载校验和 systemd 检查。免密 sudo 可省略 `-K`。Agent 回滚时对相同主机显式指定旧版本。
+
+```bash
+./update.sh agent v0.1.0-rc.5 --limit 10.0.0.11 -K
+./update.sh agent v0.1.0-rc.5 -K
+```
 
 ## 6. 检查与日志
 
