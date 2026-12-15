@@ -80,3 +80,34 @@ func TestReadProcess_Identity(t *testing.T) {
 		t.Fatalf("missing proc data: %v", p)
 	}
 }
+
+func TestFillProcessUtilization_ByDeviceAndPID(t *testing.T) {
+	t.Parallel()
+	gpus := []*agentv1.GpuInfo{{Index: 1, Uuid: "b"}, {Index: 0, Uuid: "a"}}
+	ps := []*agentv1.GpuProcess{
+		{GpuUuid: "a", Pid: 17},
+		{GpuUuid: "b", Pid: 17},
+		{GpuUuid: "a", Pid: 20},
+		{GpuUuid: "a", Pid: 21},
+		{GpuUuid: "a", Pid: 22},
+	}
+	fillProcessUtilization([]byte(`#Time gpu pid type sm mem enc dec command
+#HH:MM:SS Idx # C/G % % % % name
+23:59:59 0 17 C 95 1 0 0 python
+23:59:59 0 22 C 1 0 0 0 stopped
+23:59:59 1 - - - - - - -
+00:00:00 1 17 C 85 1 0 0 python
+00:00:00 0 17 C 0 0 0 0 python
+00:00:00 0 20 G - - - - Xorg
+00:00:00 0 21 C 101 0 0 0 invalid
+00:00:00 2 20 C 4 1 0 0 other
+`), gpus, ps)
+	if ps[0].SmUtilizationRatio == nil || ps[0].GetSmUtilizationRatio() != 0 || ps[1].GetSmUtilizationRatio() != 0.85 {
+		t.Fatalf("unexpected utilization: %v", ps)
+	}
+	for _, p := range ps[2:] {
+		if p.SmUtilizationRatio != nil {
+			t.Fatalf("unsupported value should be missing: %v", p)
+		}
+	}
+}

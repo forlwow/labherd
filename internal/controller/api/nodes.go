@@ -75,14 +75,15 @@ type gpuJSON struct {
 }
 
 type processJSON struct {
-	PID             uint32     `json:"pid"`
-	User            string     `json:"user"`
-	LoginUser       string     `json:"login_user"`
-	Command         string     `json:"command"`
-	StartedAt       *time.Time `json:"started_at"`
-	MemoryUsedBytes *uint64    `json:"memory_used_bytes"`
-	ContainerID     string     `json:"container_id"`
-	GraphicsOnly    bool       `json:"graphics_only"`
+	PID                uint32     `json:"pid"`
+	User               string     `json:"user"`
+	LoginUser          string     `json:"login_user"`
+	Command            string     `json:"command"`
+	StartedAt          *time.Time `json:"started_at"`
+	MemoryUsedBytes    *uint64    `json:"memory_used_bytes"`
+	ContainerID        string     `json:"container_id"`
+	GraphicsOnly       bool       `json:"graphics_only"`
+	SMUtilizationRatio *float64   `json:"sm_utilization_ratio"`
 }
 
 // toNodeJSON 把注册表中的节点转换为 JSON 结构。
@@ -134,7 +135,8 @@ func toNodeJSON(n registry.Node) nodeJSON {
 			proc := processJSON{
 				PID: p.GetPid(), User: p.GetUser(), LoginUser: p.GetLoginUser(),
 				Command: p.GetCommand(), MemoryUsedBytes: p.GpuMemoryUsedBytes,
-				GraphicsOnly: p.GetGraphicsOnly(), ContainerID: id[:min(len(id), 12)],
+				SMUtilizationRatio: p.SmUtilizationRatio,
+				GraphicsOnly:       p.GetGraphicsOnly(), ContainerID: id[:min(len(id), 12)],
 			}
 			if p.GetStartedAt().IsValid() {
 				start := p.GetStartedAt().AsTime()

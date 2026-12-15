@@ -243,6 +243,10 @@ message GpuProcess {
 
   // 驱动明确标记为纯图形进程时为 true。混合或未知类型也可能执行计算。
   bool graphics_only = 11;
+
+  // 此进程在该卡上最近一个采样周期的 SM 利用率，范围 0～1。
+  // 驱动不支持、查询失败或未匹配到该进程时不设置。
+  optional double sm_utilization_ratio = 12;
 }
 
 // Container 是 GPU 进程所在的容器。

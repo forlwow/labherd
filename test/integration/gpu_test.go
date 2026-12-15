@@ -55,7 +55,7 @@ func TestGPU_Processes(t *testing.T) {
 					if fail {
 						return nil, errors.New("driver error")
 					}
-					return []*agentv1.GpuProcess{{GpuUuid: "a", Pid: 7, User: "root", LoginUser: "alice", Command: "python", StartedAt: timestamppb.Now(), GpuMemoryUsedBytes: proto.Uint64(1), Container: &agentv1.Container{Id: "abcdef0011223344"}}}, nil
+					return []*agentv1.GpuProcess{{GpuUuid: "a", Pid: 7, User: "root", LoginUser: "alice", Command: "python", StartedAt: timestamppb.Now(), GpuMemoryUsedBytes: proto.Uint64(1), SmUtilizationRatio: proto.Float64(0.03), Container: &agentv1.Container{Id: "abcdef0011223344"}}}, nil
 				},
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
@@ -99,7 +99,7 @@ func TestGPU_Processes(t *testing.T) {
 						t.Fatalf("gpu mapping: %s", w.Body)
 					}
 					p := a.Processes[0]
-					if p["pid"] != float64(7) || p["login_user"] != "alice" || p["user"] != "root" || p["container_id"] != "abcdef001122" || p["started_at"] == nil || p["command"] != "python" || p["memory_used_bytes"] != float64(1) {
+					if p["pid"] != float64(7) || p["login_user"] != "alice" || p["user"] != "root" || p["container_id"] != "abcdef001122" || p["started_at"] == nil || p["command"] != "python" || p["memory_used_bytes"] != float64(1) || p["sm_utilization_ratio"] != 0.03 {
 						t.Fatalf("process: %v", p)
 					}
 				}
