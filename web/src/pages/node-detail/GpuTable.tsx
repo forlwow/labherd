@@ -1,9 +1,7 @@
 import { Badge, Group, Progress, Table, Text } from '@mantine/core';
 import type { Gpu } from '../../api/types';
 import { formatGiB, formatPercent } from '../../utils/format';
-import { GPU_LOAD_COLOR, gpuLoad } from '../../utils/usage';
-
-const LOAD_LABEL = { free: '空闲', partial: '部分', busy: '满载', unknown: '无数据' } as const;
+import { GPU_LOAD_COLOR, GPU_LOAD_LABEL, gpuLoad } from '../../utils/usage';
 
 function Bar({ ratio, color, label }: { ratio: number | null; color: string; label: string }) {
   return (
@@ -69,7 +67,7 @@ export function GpuTable({ gpus }: { gpus: Gpu[] }) {
                 </Table.Td>
                 <Table.Td>
                   <Badge color={color} variant="light" size="sm" radius="sm">
-                    {LOAD_LABEL[load]}
+                    {GPU_LOAD_LABEL[load]}
                   </Badge>
                 </Table.Td>
               </Table.Tr>

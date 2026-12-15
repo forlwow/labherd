@@ -16,8 +16,10 @@ import type { Node } from '../../api/types';
 import { useNode } from '../../api/useNode';
 import { StatusBadge } from '../../components/StatusBadge';
 import { formatAgo, formatBytes, formatClock, formatPercent } from '../../utils/format';
+import { withoutLiveData } from '../../utils/usage';
 import { DiskTable } from './DiskTable';
 import { GpuTable } from './GpuTable';
+import { ProcessTable } from './ProcessTable';
 
 function Section({ title, children }: { title: string; children: ReactNode }) {
   return (
@@ -62,6 +64,8 @@ function HostInfo({ node }: { node: Node }) {
       <Field label="Agent 版本" value={node.agent_version} />
       <Field label="节点 ID" value={node.node_id} />
       <Field label="连接时间" value={new Date(node.connected_at).toLocaleString('zh-CN')} />
+      <Field label="指标采样" value={node.sampled_at && formatAgo(node.sampled_at)} />
+      <Field label="进程采样" value={node.processes_at && formatAgo(node.processes_at)} />
       <Field label="最后消息" value={formatAgo(node.last_seen_at)} />
     </SimpleGrid>
   );
@@ -70,7 +74,9 @@ function HostInfo({ node }: { node: Node }) {
 // NodeDetailPage 是 /nodes/:nodeID：主机信息、GPU 表格、全部磁盘。
 export function NodeDetailPage() {
   const { nodeID = '' } = useParams();
-  const { data: node, error, isPending, isError, dataUpdatedAt } = useNode(nodeID);
+  const { data, error, isPending, isError, dataUpdatedAt, isStale, failureCount } = useNode(nodeID);
+  const stale = isError || isStale || failureCount > 0;
+  const node = data && (stale || data.status !== 'online' ? withoutLiveData(data) : data);
 
   const back = (
     <Anchor component={Link} to="/" size="sm">
@@ -118,8 +124,8 @@ export function NodeDetailPage() {
           )}
           <StatusBadge node={node} />
         </Group>
-        <Text size="xs" c={isError ? 'red' : 'dimmed'}>
-          {isError
+        <Text size="xs" c={stale ? 'red' : 'dimmed'}>
+          {stale
             ? `与服务器断开，显示的是 ${formatClock(dataUpdatedAt)} 的数据`
             : `更新于 ${formatClock(dataUpdatedAt)}`}
         </Text>
@@ -130,6 +136,11 @@ export function NodeDetailPage() {
       <Section title={`GPU（${node.gpus.length}）`}>
         <GpuTable gpus={node.gpus} />
       </Section>
+      {node.gpus.length > 0 && (
+        <Section title="GPU 进程">
+          <ProcessTable node={node} />
+        </Section>
+      )}
       <Section title={`磁盘（${node.host.disks.length}）`}>
         <DiskTable disks={node.host.disks} />
       </Section>

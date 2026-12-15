@@ -1,25 +1,31 @@
 import type { Disk, Gpu, Node, NodeStatus } from '../api/types';
 
-// GPU 的占用程度。free 表示可以直接拿来用。
-export type GpuLoad = 'free' | 'partial' | 'busy' | 'unknown';
-
-const GPU_FREE_RATIO = 0.1;
-const GPU_BUSY_RATIO = 0.8;
-
-// gpuLoad 同时看利用率和显存：有人占着显存但没在算，也不算空闲。
-export function gpuLoad(gpu: Gpu): GpuLoad {
-  if (gpu.utilization_ratio === null || gpu.memory_used_bytes === null) return 'unknown';
-  const memRatio = gpu.memory_total_bytes > 0 ? gpu.memory_used_bytes / gpu.memory_total_bytes : 0;
-  const peak = Math.max(memRatio, gpu.utilization_ratio);
-  if (peak < GPU_FREE_RATIO) return 'free';
-  if (peak >= GPU_BUSY_RATIO) return 'busy';
-  return 'partial';
+// 空闲判定统一由 Controller 完成。旧版本、断线和过期数据都不能计为空闲。
+export function gpuLoad(gpu: Gpu): Gpu['load'] {
+  return gpu.processes == null ? 'unknown' : (gpu.load ?? 'unknown');
 }
 
-export const GPU_LOAD_COLOR: Record<GpuLoad, string> = {
+export function withoutLiveData(node: Node): Node {
+  return {
+    ...node,
+    processes_at: null,
+    gpus: node.gpus.map((gpu) => ({ ...gpu, processes: null, load: 'unknown', load_since: null })),
+  };
+}
+
+export const GPU_LOAD_LABEL: Record<Gpu['load'], string> = {
+  free: '空闲',
+  partial: '使用中',
+  busy: '满载',
+  low: '低负载占用',
+  unknown: '未知',
+};
+
+export const GPU_LOAD_COLOR: Record<Gpu['load'], string> = {
   free: 'teal',
-  partial: 'yellow',
+  partial: 'blue',
   busy: 'red',
+  low: 'yellow',
   unknown: 'gray',
 };
 

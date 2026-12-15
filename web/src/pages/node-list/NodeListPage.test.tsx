@@ -1,6 +1,7 @@
 import { screen } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { makeGpu, makeNode } from '../../test/fixtures';
+import { makeGpu, makeNode, makeProcess } from '../../test/fixtures';
 import { renderRoute } from '../../test/render';
 
 function stubNodes(nodes: unknown[]) {
@@ -39,4 +40,28 @@ describe('NodeListPage', () => {
     renderRoute('/');
     expect(await screen.findByText('无法连接 Controller')).toBeInTheDocument();
   });
+});
+
+it('filters using confirmed idle GPUs and lists each compute owner once', async () => {
+  const gpu = makeGpu(0, 0, 1);
+  gpu.load = 'low';
+  gpu.processes = [
+    makeProcess(),
+    makeProcess({ pid: 5 }),
+    makeProcess({ pid: 7, login_user: 'bob' }),
+  ];
+  const idle = makeGpu(1, 0, 0);
+  idle.load_since = '2026-11-09T08:50:00Z';
+  stubNodes([
+    makeNode({ node_id: 'a', gpus: [gpu] }),
+    makeNode({ node_id: 'b', ip: '10.0.0.7', gpus: [idle] }),
+  ]);
+  renderRoute('/');
+  expect(await screen.findByText('alice、bob')).toBeInTheDocument();
+  expect(screen.getByText('低负载占用')).toBeInTheDocument();
+  expect(screen.getByText('已空闲 10 分钟')).toBeInTheDocument();
+  await userEvent.click(screen.getByLabelText('只看有空闲 GPU 的节点'));
+  expect(screen.getAllByTestId('node-card')).toHaveLength(1);
+  expect(screen.getByTestId('node-card')).toHaveTextContent('10.0.0.7');
+  expect(screen.getByText('空闲 GPU').nextSibling).toHaveTextContent('1 / 2');
 });

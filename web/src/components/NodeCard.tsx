@@ -62,13 +62,20 @@ export function NodeCard({ node }: { node: Node }) {
         </Group>
 
         <Stack gap={6}>
-          <SectionLabel>GPU</SectionLabel>
+          <Group justify="space-between">
+            <SectionLabel>GPU</SectionLabel>
+            {isOnline && node.gpus.length > 0 && !node.processes_at && (
+              <Text size="xs" c="dimmed">
+                进程数据不可用
+              </Text>
+            )}
+          </Group>
           {node.gpus.length === 0 ? (
             <Text size="xs" c="dimmed">
               没有检测到 GPU
             </Text>
           ) : (
-            node.gpus.map((g) => <GpuRow key={g.uuid} gpu={g} />)
+            node.gpus.map((g) => <GpuRow key={g.uuid} gpu={g} lastSeen={node.last_seen_at} />)
           )}
         </Stack>
 

@@ -1,14 +1,22 @@
 import { Badge, Progress, Text, Tooltip } from '@mantine/core';
 import type { Gpu } from '../api/types';
-import { formatGiB, formatPercent, shortGpuModel } from '../utils/format';
-import { GPU_LOAD_COLOR, gpuLoad } from '../utils/usage';
+import { formatDuration, formatGiB, formatPercent, shortGpuModel } from '../utils/format';
+import { GPU_LOAD_COLOR, GPU_LOAD_LABEL, gpuLoad } from '../utils/usage';
 import classes from './GpuRow.module.css';
 
-const LOAD_LABEL = { free: '空闲', partial: '部分', busy: '满载', unknown: '无数据' } as const;
-
 // GpuRow 是节点卡片中一张 GPU 的一行：利用率、显存、空闲标记。
-export function GpuRow({ gpu }: { gpu: Gpu }) {
+export function GpuRow({ gpu, lastSeen }: { gpu: Gpu; lastSeen: string }) {
   const load = gpuLoad(gpu);
+  const owners = [
+    ...new Set(
+      gpu.processes
+        ?.filter((p) => !p.graphics_only)
+        .map((p) => p.login_user || p.user || '未知用户'),
+    ),
+  ].join('、');
+  const note =
+    owners ||
+    (load === 'free' && gpu.load_since ? '已空闲 ' + formatDuration(gpu.load_since, lastSeen) : '');
   const color = GPU_LOAD_COLOR[load];
   const memRatio =
     gpu.memory_used_bytes !== null && gpu.memory_total_bytes > 0
@@ -39,8 +47,13 @@ export function GpuRow({ gpu }: { gpu: Gpu }) {
         <Progress value={(memRatio ?? 0) * 100} color={color} size="sm" />
       </div>
       <Badge className={classes.badge} color={color} variant="light" size="sm" radius="sm">
-        {LOAD_LABEL[load]}
+        {GPU_LOAD_LABEL[load]}
       </Badge>
+      {note && (
+        <Text size="xs" c="dimmed" className={classes.note} truncate title={note}>
+          {note}
+        </Text>
+      )}
     </div>
   );
 }

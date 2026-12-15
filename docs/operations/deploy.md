@@ -167,6 +167,15 @@ ansible gpu_nodes -a "systemctl is-active labherd-agent"
 ansible gpu_nodes -a "/usr/local/bin/labherd-agent -version"
 ```
 
+### 检查 GPU 进程监控
+
+升级时建议先换 Controller，再逐台更新 Agent。旧 Agent 未提供进程快照，GPU 数值仍可查看，状态显示“未知”。使用默认系统用户即可，无需给 Agent 开放 Docker socket 或 sudo。
+
+1. 在目标机查看 `nvidia-smi` 中已有的训练进程，对照网页详情中的 GPU 序号、PID、进程名与显存。进程每 5 秒采集一次，网页每 5 秒刷新一次。
+2. 进程退出后，确认下一次有效快照中该行消失。使用首页筛选，确认低利用率但仍有计算进程的卡不会计入空闲。
+3. 若进程数据不可用，可用 `sudo -u labherd nvidia-smi -q -x` 检查各卡是否都有可读的进程列表，并核对两端系统时间。指标采样间隔应小于 15 秒，避免超过[状态判定时限](../design/web.md#关键规则)。
+4. 驱动未提供单进程显存时显示“—”。若只看到 PID 和显存，检查该用户对 `/proc/<pid>/` 的读取权限以及系统账号解析。容器没有登录会话时，宿主机用户可能是 root，不能据此推断是谁提交了训练。
+
 ## 7. 卸载 Agent
 
 ```bash
