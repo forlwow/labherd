@@ -1,6 +1,13 @@
 import { describe, expect, it } from 'vitest';
-import { makeDisk, makeGpu, makeNode } from '../test/fixtures';
-import { countGpus, diskColor, gpuLoad, sortDisksByFree, sortNodes } from './usage';
+import { makeDisk, makeGpu, makeNode, makeProcess } from '../test/fixtures';
+import {
+  countGpus,
+  diskColor,
+  gpuLoad,
+  sortDisksByFree,
+  sortNodes,
+  visibleProcesses,
+} from './usage';
 
 describe('gpuLoad', () => {
   it('uses the server state even with low utilization and memory', () => {
@@ -47,5 +54,35 @@ describe('countGpus', () => {
   it('counts only online nodes', () => {
     const nodes = [makeNode(), makeNode({ status: 'lost' })];
     expect(countGpus(nodes)).toEqual({ freeCount: 1, totalCount: 3 });
+  });
+});
+
+describe('visibleProcesses', () => {
+  it('filters by both metrics without changing the original processes or state', () => {
+    const gpu = makeGpu(0, 0.92, 19);
+    gpu.processes = [
+      makeProcess({ pid: 1, sm_utilization_ratio: 0.09 }),
+      makeProcess({ pid: 2, sm_utilization_ratio: 0.1 }),
+      makeProcess({ pid: 3, sm_utilization_ratio: 0, memory_used_bytes: 513 * 1024 ** 2 }),
+      makeProcess({ pid: 4, sm_utilization_ratio: 0, memory_used_bytes: null }),
+      makeProcess({ pid: 5, sm_utilization_ratio: null }),
+    ];
+    expect(visibleProcesses(gpu, true).map((p) => p.pid)).toEqual([2, 3, 4, 5]);
+    expect(visibleProcesses(gpu, false)).toHaveLength(5);
+    expect(gpuLoad(gpu)).toBe('busy');
+  });
+
+  it('uses only valid fallback data and keeps unknowns visible', () => {
+    const gpu = makeGpu(0, 0.01, 0.3);
+    gpu.load = 'low';
+    gpu.processes = [
+      makeProcess(),
+      makeProcess({ pid: 2, sm_utilization_ratio: 0.4 }),
+      makeProcess({ pid: 3, memory_used_bytes: null }),
+    ];
+    expect(visibleProcesses(gpu, true).map((p) => p.pid)).toEqual([2, 3]);
+    expect(visibleProcesses({ ...gpu, utilization_ratio: null }, true)).toHaveLength(3);
+    expect(visibleProcesses({ ...gpu, load: 'unknown' }, true)).toHaveLength(3);
+    expect(visibleProcesses({ ...gpu, processes: null }, true)).toEqual([]);
   });
 });

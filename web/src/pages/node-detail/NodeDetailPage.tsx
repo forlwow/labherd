@@ -15,6 +15,8 @@ import { ApiError } from '../../api/client';
 import type { Node } from '../../api/types';
 import { useNode } from '../../api/useNode';
 import { StatusBadge } from '../../components/StatusBadge';
+import { ProcessFilter } from '../../components/ProcessFilter';
+import { useProcessFilter } from '../../useProcessFilter';
 import { formatAgo, formatBytes, formatClock, formatPercent } from '../../utils/format';
 import { withoutLiveData } from '../../utils/usage';
 import { DiskTable } from './DiskTable';
@@ -74,6 +76,7 @@ function HostInfo({ node }: { node: Node }) {
 // NodeDetailPage 是 /nodes/:nodeID：主机信息、GPU 表格、全部磁盘。
 export function NodeDetailPage() {
   const { nodeID = '' } = useParams();
+  const [hideLight, setHideLight] = useProcessFilter();
   const { data, error, isPending, isError, dataUpdatedAt, isStale, failureCount } = useNode(nodeID);
   const stale = isError || isStale || failureCount > 0;
   const node = data && (stale || data.status !== 'online' ? withoutLiveData(data) : data);
@@ -138,7 +141,8 @@ export function NodeDetailPage() {
       </Section>
       {node.gpus.length > 0 && (
         <Section title="GPU 进程">
-          <ProcessTable node={node} />
+          <ProcessFilter checked={hideLight} onChange={setHideLight} />
+          <ProcessTable node={node} hideLight={hideLight} />
         </Section>
       )}
       <Section title={`磁盘（${node.host.disks.length}）`}>

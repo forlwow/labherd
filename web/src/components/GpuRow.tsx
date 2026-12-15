@@ -1,22 +1,31 @@
 import { Badge, Progress, Text, Tooltip } from '@mantine/core';
 import type { Gpu } from '../api/types';
 import { formatDuration, formatGiB, formatPercent, shortGpuModel } from '../utils/format';
-import { GPU_LOAD_COLOR, GPU_LOAD_LABEL, gpuLoad } from '../utils/usage';
+import { GPU_LOAD_COLOR, GPU_LOAD_LABEL, gpuLoad, visibleProcesses } from '../utils/usage';
 import classes from './GpuRow.module.css';
 
 // GpuRow 是节点卡片中一张 GPU 的一行：利用率、显存、空闲标记。
-export function GpuRow({ gpu, lastSeen }: { gpu: Gpu; lastSeen: string }) {
+export function GpuRow({
+  gpu,
+  lastSeen,
+  hideLight,
+}: {
+  gpu: Gpu;
+  lastSeen: string;
+  hideLight: boolean;
+}) {
   const load = gpuLoad(gpu);
+  const processes = visibleProcesses(gpu, hideLight);
+  const hidden = (gpu.processes?.length ?? 0) - processes.length;
   const owners = [
     ...new Set(
-      gpu.processes
-        ?.filter((p) => !p.graphics_only)
-        .map((p) => p.login_user || p.user || '未知用户'),
+      processes.filter((p) => !p.graphics_only).map((p) => p.login_user || p.user || '未知用户'),
     ),
   ].join('、');
-  const note =
+  const summary =
     owners ||
     (load === 'free' && gpu.load_since ? '已空闲 ' + formatDuration(gpu.load_since, lastSeen) : '');
+  const note = [summary, hidden > 0 && `已隐藏 ${hidden} 个轻量进程`].filter(Boolean).join(' · ');
   const color = GPU_LOAD_COLOR[load];
   const memRatio =
     gpu.memory_used_bytes !== null && gpu.memory_total_bytes > 0

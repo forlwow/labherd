@@ -13,6 +13,7 @@ function stubNodes(nodes: unknown[]) {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  window.localStorage.clear();
 });
 
 describe('NodeListPage', () => {
@@ -64,4 +65,37 @@ it('filters using confirmed idle GPUs and lists each compute owner once', async 
   expect(screen.getAllByTestId('node-card')).toHaveLength(1);
   expect(screen.getByTestId('node-card')).toHaveTextContent('10.0.0.7');
   expect(screen.getByText('空闲 GPU').nextSibling).toHaveTextContent('1 / 2');
+});
+
+it('shares the optional display filter with the process table without marking the card free', async () => {
+  const gpu = makeGpu(0, 0.01, 0.4);
+  gpu.load = 'low';
+  gpu.processes = [makeProcess({ sm_utilization_ratio: 0.02 })];
+  const node = makeNode({ gpus: [gpu] });
+  vi.stubGlobal(
+    'fetch',
+    vi
+      .fn()
+      .mockImplementation((url: string) =>
+        Promise.resolve(Response.json(url.endsWith('/nodes') ? { nodes: [node] } : node)),
+      ),
+  );
+  const user = userEvent.setup();
+  renderRoute('/');
+  const toggle = await screen.findByLabelText(/隐藏轻量进程/);
+  expect(toggle).not.toBeChecked();
+  expect(screen.getByText('alice')).toBeInTheDocument();
+  await user.click(toggle);
+  expect(screen.queryByText('alice')).toBeNull();
+  expect(screen.getByText('已隐藏 1 个轻量进程')).toBeInTheDocument();
+  expect(screen.getByText('空闲 GPU').nextSibling).toHaveTextContent('0 / 1');
+  await user.click(screen.getByText('10.10.3.21'));
+  expect(await screen.findByText('GPU 进程')).toBeInTheDocument();
+  const detailToggle = screen.getByLabelText(/隐藏轻量进程/);
+  expect(detailToggle).toBeChecked();
+  expect(screen.getByText('已隐藏 1 个轻量进程')).toBeInTheDocument();
+  expect(screen.queryByText('当前没有 GPU 进程')).toBeNull();
+  expect(screen.queryByText('python')).toBeNull();
+  await user.click(detailToggle);
+  expect(screen.getByText('python').closest('tr')).toHaveTextContent('2%');
 });
