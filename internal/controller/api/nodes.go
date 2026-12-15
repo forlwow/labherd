@@ -28,7 +28,8 @@ type nodeJSON struct {
 	LastSeenAt     time.Time  `json:"last_seen_at"`
 	DisconnectedAt *time.Time `json:"disconnected_at"`
 	// SampledAt 是最近一次采样的时刻；尚未收到指标时为 null。
-	SampledAt *time.Time `json:"sampled_at"`
+	SampledAt   *time.Time `json:"sampled_at"`
+	ProcessesAt *time.Time `json:"processes_at"`
 
 	Host hostJSON  `json:"host"`
 	GPUs []gpuJSON `json:"gpus"`
@@ -64,10 +65,24 @@ type gpuJSON struct {
 	Model            string `json:"model"`
 	MemoryTotalBytes uint64 `json:"memory_total_bytes"`
 
-	UtilizationRatio   *float64 `json:"utilization_ratio"`
-	MemoryUsedBytes    *uint64  `json:"memory_used_bytes"`
-	TemperatureCelsius *float64 `json:"temperature_celsius"`
-	PowerWatts         *float64 `json:"power_watts"`
+	UtilizationRatio   *float64      `json:"utilization_ratio"`
+	MemoryUsedBytes    *uint64       `json:"memory_used_bytes"`
+	TemperatureCelsius *float64      `json:"temperature_celsius"`
+	PowerWatts         *float64      `json:"power_watts"`
+	Load               string        `json:"load"`
+	LoadSince          *time.Time    `json:"load_since"`
+	Processes          []processJSON `json:"processes"`
+}
+
+type processJSON struct {
+	PID             uint32     `json:"pid"`
+	User            string     `json:"user"`
+	LoginUser       string     `json:"login_user"`
+	Command         string     `json:"command"`
+	StartedAt       *time.Time `json:"started_at"`
+	MemoryUsedBytes *uint64    `json:"memory_used_bytes"`
+	ContainerID     string     `json:"container_id"`
+	GraphicsOnly    bool       `json:"graphics_only"`
 }
 
 // toNodeJSON 把注册表中的节点转换为 JSON 结构。
@@ -110,12 +125,37 @@ func toNodeJSON(n registry.Node) nodeJSON {
 		}
 	}
 
+	byGPU := make(map[string][]processJSON)
+	if n.Processes != nil {
+		at := n.Processes.GetCollectedAt().AsTime()
+		out.ProcessesAt = &at
+		for _, p := range n.Processes.GetProcesses() {
+			id := p.GetContainer().GetId()
+			proc := processJSON{
+				PID: p.GetPid(), User: p.GetUser(), LoginUser: p.GetLoginUser(),
+				Command: p.GetCommand(), MemoryUsedBytes: p.GpuMemoryUsedBytes,
+				GraphicsOnly: p.GetGraphicsOnly(), ContainerID: id[:min(len(id), 12)],
+			}
+			if p.GetStartedAt().IsValid() {
+				start := p.GetStartedAt().AsTime()
+				proc.StartedAt = &start
+			}
+			byGPU[p.GetGpuUuid()] = append(byGPU[p.GetGpuUuid()], proc)
+		}
+	}
 	for _, g := range n.GPUs {
 		gj := gpuJSON{
 			UUID:             g.GetUuid(),
 			Index:            g.GetIndex(),
 			Model:            g.GetModel(),
 			MemoryTotalBytes: g.GetMemoryTotalBytes(),
+			Load:             "unknown",
+		}
+		if n.Processes != nil {
+			gj.Processes = append([]processJSON{}, byGPU[g.GetUuid()]...)
+		}
+		if state, ok := n.GPUStates[g.GetUuid()]; ok {
+			gj.Load, gj.LoadSince = state.Load, &state.Since
 		}
 		if m, ok := gpuMetrics[g.GetUuid()]; ok {
 			gj.UtilizationRatio = m.UtilizationRatio

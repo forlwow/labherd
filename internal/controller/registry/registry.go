@@ -52,6 +52,10 @@ type Node struct {
 	DisconnectedAt time.Time
 	// LastSample 是采样时刻最新的一次采样；尚未收到指标时为 nil。
 	LastSample *agentv1.MetricsSample
+	// Processes 仅在当前会话有完整且未过期的快照时提供。
+	Processes *agentv1.ProcessSnapshot
+	// GPUStates 按 UUID 索引。缺失表示无法判断。
+	GPUStates map[string]GPUState
 }
 
 // Registry 保存所有节点。可被多个协程同时使用。
@@ -152,7 +156,9 @@ func (s *Session) RecordSample(sample *agentv1.MetricsSample) {
 		e.node.LastSeenAt = now
 		last := e.node.LastSample
 		if last == nil || sample.GetCollectedAt().AsTime().After(last.GetCollectedAt().AsTime()) {
+			e.expireGPUStates(now)
 			e.node.LastSample = sample
+			e.updateGPUStates(now)
 		}
 	})
 }
@@ -217,6 +223,12 @@ func (r *Registry) view(e *entry, now time.Time) Node {
 		n.Status = StatusOffline
 	default:
 		n.Status = StatusLost
+	}
+	if n.Status != StatusOnline || !fresh(n.Processes.GetCollectedAt(), now) || n.Processes.GetUnavailable() {
+		n.Processes = nil
+	}
+	if n.Processes == nil || !fresh(n.LastSample.GetCollectedAt(), now) {
+		n.GPUStates = nil
 	}
 	return n
 }

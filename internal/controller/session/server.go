@@ -114,6 +114,7 @@ func (s *Server) serve(
 				return err
 			}
 		case *agentv1.OpenSessionRequest_Processes:
+			sess.RecordProcesses(p.Processes)
 			log.Debug("processes received", "count", len(p.Processes.GetProcesses()))
 		case *agentv1.OpenSessionRequest_Hello:
 			return status.Error(codes.FailedPrecondition, "hello must be sent only once per session")
