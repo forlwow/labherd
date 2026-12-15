@@ -8,13 +8,13 @@ export function visibleProcesses(gpu: Gpu, hideLight: boolean) {
   const all = gpu.processes ?? [];
   if (!hideLight || gpuLoad(gpu) === 'unknown') return all;
   return all.filter((p) => {
+    if (p.memory_used_bytes == null || p.memory_used_bytes > LIGHT_PROCESS_MIB * 1024 ** 2) {
+      return true;
+    }
+    // 纯图形进程常缺少 SM 采样，不能把同卡训练任务的负载算给它。
+    if (p.graphics_only && p.sm_utilization_ratio == null) return false;
     const utilization = p.sm_utilization_ratio ?? gpu.utilization_ratio;
-    const light =
-      p.memory_used_bytes != null &&
-      p.memory_used_bytes <= LIGHT_PROCESS_MIB * 1024 ** 2 &&
-      utilization != null &&
-      utilization < LIGHT_PROCESS_PERCENT / 100;
-    return !light;
+    return utilization == null || utilization >= LIGHT_PROCESS_PERCENT / 100;
   });
 }
 

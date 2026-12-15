@@ -58,6 +58,20 @@ describe('countGpus', () => {
 });
 
 describe('visibleProcesses', () => {
+  it('uses memory alone only for graphics-only processes with missing SM usage', () => {
+    const gpu = makeGpu(0, 1, 18);
+    const graphics = { graphics_only: true, sm_utilization_ratio: null };
+    gpu.processes = [
+      makeProcess({ ...graphics, pid: 1 }),
+      makeProcess({ ...graphics, pid: 2, sm_utilization_ratio: 0.1 }),
+      makeProcess({ ...graphics, pid: 3, memory_used_bytes: 513 * 1024 ** 2 }),
+      makeProcess({ ...graphics, pid: 4, memory_used_bytes: null }),
+      makeProcess({ pid: 5, sm_utilization_ratio: null }),
+    ];
+    expect(visibleProcesses(gpu, true).map((p) => p.pid)).toEqual([2, 3, 4, 5]);
+    expect(visibleProcesses({ ...gpu, load: 'unknown' }, true)).toHaveLength(5);
+  });
+
   it('filters by both metrics without changing the original processes or state', () => {
     const gpu = makeGpu(0, 0.92, 19);
     gpu.processes = [
