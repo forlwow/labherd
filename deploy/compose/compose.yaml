@@ -11,6 +11,11 @@ services:
     # 使用宿主机网络：Controller 要看到 Agent 的真实源 IP（作为节点 IP 显示），
     # 端口映射在部分环境下会把源地址换成网关地址。
     network_mode: host
+    # 挂载父目录，让 current 软链接的原子切换对运行中的容器立即可见。
+    environment:
+      LABHERD_WEB_DIR: /web
+    volumes:
+      - ./web:/web:ro
     command:
       - -listen=${LABHERD_GRPC_LISTEN:-:9090}
       - -http-listen=${LABHERD_HTTP_LISTEN:-:8080}

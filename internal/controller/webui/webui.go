@@ -60,6 +60,11 @@ func (h *spaHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// index.html 引用的资源名会随每次构建变化，不能缓存。
 	w.Header().Set("Cache-Control", "no-cache")
+	// 回滚后的入口文件可能比浏览器缓存更旧，不能按修改时间返回 304。
+	if r.Header.Get("If-Modified-Since") != "" {
+		r = r.Clone(r.Context())
+		r.Header.Del("If-Modified-Since")
+	}
 	http.ServeFileFS(w, r, h.fsys, "index.html")
 }
 

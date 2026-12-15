@@ -49,7 +49,7 @@ web/src/
 
 ## 打包进 Controller
 
-前端不单独部署，构建产物嵌入 `labherd-controller`，与 `/api` 使用同一个端口（`-http-listen`，默认 `:8080`）：
+默认将前端构建产物嵌入 `labherd-controller`，与 `/api` 使用同一个端口（`-http-listen`，默认 `:8080`）：
 
 ```bash
 make release    # npm ci → vite build → go build（带 webui 构建标签）
@@ -60,3 +60,7 @@ make release    # npm ci → vite build → go build（带 webui 构建标签）
 - 嵌入代码在 `web/embed.go`（`webui` 构建标签）与 `web/noembed.go`；`make build` 发现 `web/dist/index.html` 存在时自动加上该标签。
 - 没有先构建前端时，`make build` 仍能成功，访问页面只会看到一张说明页，接口不受影响。只改后端时不需要安装 Node。
 - 路由回退由 `internal/controller/webui` 处理：`/nodes/xxx` 这类前端路由返回 `index.html`，`assets/` 下的文件长期缓存。
+
+## 独立更新网页
+
+设置 `LABHERD_WEB_DIR` 后，Controller 从该目录下的 `<构建版本>/current` 读取网页。未选择外部构建时使用内嵌网页。上一版的哈希资源在切换后仍可访问。Compose 已配置只读挂载，操作见[部署手册](../operations/deploy.md#只更新网页)和 [ADR 0008](../adr/0008-web-updates.md)。

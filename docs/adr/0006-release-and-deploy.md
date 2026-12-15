@@ -1,6 +1,6 @@
 # 0006. 发布与部署：tag 触发发布，Controller 用 Compose，Agent 用 systemd + Ansible
 
-- 状态：已接受
+- 状态：已接受，由 [ADR 0008](0008-web-updates.md) 补充
 - 日期：2026-11-09
 
 ## 背景

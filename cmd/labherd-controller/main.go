@@ -51,6 +51,17 @@ func run() error {
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
 	slog.SetDefault(log)
 
+	ui, hasUI := web.Dist()
+	pages := webui.Handler(ui, hasUI)
+	if dir := os.Getenv("LABHERD_WEB_DIR"); dir != "" {
+		root, err := os.OpenRoot(dir)
+		if err != nil {
+			return fmt.Errorf("open web directory: %w", err)
+		}
+		defer func() { _ = root.Close() }()
+		pages = webui.WithReleases(root, version.Version, pages)
+	}
+
 	// 两个端口都先监听：任何一个被占用时直接退出，而不是启动一半。
 	grpcLis, err := net.Listen("tcp", *listenAddr)
 	if err != nil {
@@ -68,10 +79,9 @@ func run() error {
 	agentv1.RegisterAgentServiceServer(grpcSrv, session.NewServer(reg, log))
 	defer grpcSrv.Stop()
 
-	ui, hasUI := web.Dist()
 	mux := http.NewServeMux()
 	mux.Handle("/api/", api.NewHandler(reg, log))
-	mux.Handle("/", webui.Handler(ui, hasUI))
+	mux.Handle("/", pages)
 
 	httpSrv := &http.Server{
 		Handler:           mux,
