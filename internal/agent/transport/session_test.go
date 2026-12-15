@@ -223,3 +223,28 @@ func TestRun_CancelClosesSessionGracefully(t *testing.T) {
 		t.Fatal("controller did not see the session end")
 	}
 }
+
+func TestWatchProcesses_FailureAndEmpty(t *testing.T) {
+	t.Parallel()
+	for _, fail := range []bool{false, true} {
+		cfg := testConfig("unused")
+		cfg.Processes = func(context.Context, []*agentv1.GpuInfo) ([]*agentv1.GpuProcess, error) {
+			if fail {
+				return nil, errors.New("failed")
+			}
+			return nil, nil
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		snapshots := watchProcesses(ctx, cfg, slog.New(slog.DiscardHandler))
+		select {
+		case s := <-snapshots:
+			cancel()
+			if s.GetUnavailable() != fail || s.GetCollectedAt() == nil || len(s.GetProcesses()) != 0 {
+				t.Fatalf("snapshot: %v", s)
+			}
+		case <-time.After(2 * time.Second):
+			cancel()
+			t.Fatal("no initial process snapshot")
+		}
+	}
+}
