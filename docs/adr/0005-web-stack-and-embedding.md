@@ -1,6 +1,6 @@
 # 0005. 前端使用 Mantine + TanStack Query，构建产物嵌入 Controller
 
-- 状态：已接受
+- 状态：已接受，由 [ADR 0008](0008-web-updates.md) 补充
 - 日期：2026-11-09
 
 ## 背景

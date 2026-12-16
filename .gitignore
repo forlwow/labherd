@@ -9,3 +9,6 @@ web/dist/
 
 # 部署时填写的实际服务器清单
 deploy/ansible/inventory.ini
+/deploy/compose/web/*
+!/deploy/compose/web/.gitkeep
+/deploy/compose/.update*
