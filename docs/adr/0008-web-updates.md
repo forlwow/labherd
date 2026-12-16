@@ -1,8 +1,8 @@
 # 0008. 允许独立更新 Controller 的静态网页
 
-- 状态：提议中，补充 [0005](0005-web-stack-and-embedding.md) 和 [0006](0006-release-and-deploy.md)
+- 状态：已接受，补充 [0005](0005-web-stack-and-embedding.md) 和 [0006](0006-release-and-deploy.md)
 - 日期：2026-12-15
-- 相关 Issue 暂未创建
+- 相关 Issue：[#54](https://github.com/forlwow/labherd/issues/54)
 
 ## 背景
 
