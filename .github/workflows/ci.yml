@@ -42,6 +42,8 @@ jobs:
           fi
       - name: 单元测试
         run: go test -race -coverprofile=coverage.out ./...
+      - name: 部署脚本回滚测试
+        run: python3 -B test/integration/update_test.py
       - name: 覆盖率汇总
         run: go tool cover -func=coverage.out | tail -n 1
       - uses: actions/upload-artifact@v7
