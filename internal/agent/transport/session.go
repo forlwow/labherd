@@ -128,6 +128,7 @@ func Run(ctx context.Context, cfg Config, log *slog.Logger) error {
 		case now := <-ticker.C:
 			seq++
 			sample := cfg.Sampler.Sample(ctx, now)
+			sample.CollectionMs = new(uint64(max(0, time.Since(now).Milliseconds())))
 			if err := stream.Send(metricsBatch(seq, sample)); err != nil {
 				// 流断开后 Send 只返回 io.EOF，真正的原因由 Recv 得到。
 				if errors.Is(err, io.EOF) {

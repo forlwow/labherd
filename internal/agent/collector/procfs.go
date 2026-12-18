@@ -5,14 +5,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"strconv"
 	"strings"
 )
 
 // cpuTimes 是 /proc/stat 中 cpu 汇总行的累计时间，单位为 USER_HZ。
 type cpuTimes struct {
-	idle  uint64
-	total uint64
+	idle    uint64
+	wait    uint64
+	hasWait bool
+	total   uint64
 }
 
 // parseCPUTimes 读取 /proc/stat 第一行（所有 CPU 的汇总）。
@@ -34,6 +37,9 @@ func parseCPUTimes(r io.Reader) (cpuTimes, error) {
 				return cpuTimes{}, fmt.Errorf("parse cpu field %d: %w", i, err)
 			}
 			t.total += v
+			if i == 4 {
+				t.wait, t.hasWait = v, true
+			}
 			if i == 3 || i == 4 { // idle、iowait
 				t.idle += v
 			}
@@ -61,63 +67,70 @@ func cpuUtilization(prev, cur cpuTimes) float64 {
 	return max(0, min(1, ratio))
 }
 
-// parseLoad1 读取 /proc/loadavg 的第一个字段。
-func parseLoad1(r io.Reader) (float64, error) {
+// parseLoads 依次读取 1、5、15 分钟平均负载。缺少的字段留空。
+func parseLoads(r io.Reader) ([3]*float64, error) {
+	var loads [3]*float64
 	data, err := io.ReadAll(r)
 	if err != nil {
-		return 0, err
+		return loads, err
 	}
 	fields := strings.Fields(string(data))
-	if len(fields) == 0 {
-		return 0, errors.New("empty loadavg")
+	for i, f := range fields[:min(3, len(fields))] {
+		if v, err := strconv.ParseFloat(f, 64); err == nil && v >= 0 && !math.IsInf(v, 0) {
+			loads[i] = &v
+		}
 	}
-	v, err := strconv.ParseFloat(fields[0], 64)
-	if err != nil {
-		return 0, fmt.Errorf("parse load1: %w", err)
+	if loads[0] == nil {
+		return loads, errors.New("missing load1")
 	}
-	return v, nil
+	return loads, nil
 }
 
 // meminfo 是 /proc/meminfo 中用到的字段，单位为字节。
 type meminfo struct {
-	totalBytes     uint64
-	availableBytes uint64
+	totalBytes          uint64
+	availableBytes      uint64
+	swapTotal, swapFree *uint64
 }
 
-// parseMeminfo 读取 MemTotal 与 MemAvailable。文件中的单位是 kB（实际为 KiB）。
+// parseMeminfo 读取物理内存和可选的交换空间统计。文件中的单位是 kB（实际为 KiB）。
 func parseMeminfo(r io.Reader) (meminfo, error) {
 	var m meminfo
-	var found int
+	var total, available bool
 	sc := bufio.NewScanner(r)
 	for sc.Scan() {
 		key, rest, ok := strings.Cut(sc.Text(), ":")
 		if !ok {
 			continue
 		}
-		var dst *uint64
-		switch key {
-		case "MemTotal":
-			dst = &m.totalBytes
-		case "MemAvailable":
-			dst = &m.availableBytes
-		default:
+		if key != "MemTotal" && key != "MemAvailable" && key != "SwapTotal" && key != "SwapFree" {
 			continue
 		}
 		fields := strings.Fields(rest)
 		if len(fields) == 0 {
-			return meminfo{}, fmt.Errorf("empty value for %s", key)
+			continue
 		}
-		v, err := strconv.ParseUint(fields[0], 10, 64)
+		// 防止 KiB 换算为字节时溢出。
+		v, err := strconv.ParseUint(fields[0], 10, 54)
 		if err != nil {
-			return meminfo{}, fmt.Errorf("parse %s: %w", key, err)
+			continue
 		}
-		*dst = v * 1024
-		found++
+		b := v * 1024
+		switch key {
+		case "MemTotal":
+			m.totalBytes, total = b, true
+		case "MemAvailable":
+			m.availableBytes, available = b, true
+		case "SwapTotal":
+			m.swapTotal = &b
+		case "SwapFree":
+			m.swapFree = &b
+		}
 	}
 	if err := sc.Err(); err != nil {
 		return meminfo{}, err
 	}
-	if found < 2 {
+	if !total || !available {
 		return meminfo{}, errors.New("MemTotal or MemAvailable not found")
 	}
 	return m, nil

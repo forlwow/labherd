@@ -161,7 +161,7 @@ func TestRun_SendsHelloThenSequentialBatches(t *testing.T) {
 			t.Fatalf("seq = %d, want %d", got, want)
 		}
 		samples := batch.GetSamples()
-		if len(samples) != 1 || samples[0].GetHost().GetLoad1() != 1.5 {
+		if len(samples) != 1 || samples[0].CollectionMs == nil || samples[0].GetHost().GetLoad1() != 1.5 {
 			t.Fatalf("samples = %v, want one sample from the sampler", samples)
 		}
 	}

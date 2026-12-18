@@ -138,10 +138,13 @@ message MetricsSample {
 
   // 每张 GPU 一项；没有 GPU 时为空。
   repeated GpuMetrics gpus = 3;
+
+  // 从本轮定时器触发到采集结束的毫秒数，含调度等待，不含发送时间。旧 Agent 不提供。
+  optional uint64 collection_ms = 4;
 }
 
 // HostMetrics 是主机级指标。
-// 数据读取自 /proc 与 statfs，总能获得，因此字段不用 optional。
+// 新增的可选字段在旧 Agent 或系统不支持时缺省。
 message HostMetrics {
   // 自上次采样以来所有 CPU 的平均利用率，范围 0～1。
   double cpu_utilization_ratio = 1;
@@ -155,6 +158,57 @@ message HostMetrics {
 
   // 每个挂载点一项，只包含本地块设备上的文件系统。
   repeated DiskUsage disks = 4;
+
+  // 5 分钟平均负载。
+  optional double load5 = 5;
+  // 15 分钟平均负载。
+  optional double load15 = 6;
+  // 本采样周期 CPU 等待 I/O 的时间比例，范围 0～1，计数器回退时缺省。
+  optional double io_wait_ratio = 7;
+  // 交换空间总字节数，0 表示未启用。
+  optional uint64 swap_total_bytes = 8;
+  // 交换空间已用字节数。
+  optional uint64 swap_used_bytes = 9;
+  // 本次系统启动以来的秒数。
+  optional uint64 uptime_seconds = 10;
+  // 每个非回环、非容器网卡一项。
+  repeated NetworkMetrics networks = 11;
+  // 每个整盘块设备一项，不将分区、映射层与底层设备相加。
+  repeated BlockMetrics block_devices = 12;
+}
+
+// NetworkMetrics 是单个网络接口的计数与速率。首次采样或计数回退时速率缺省。
+message NetworkMetrics {
+  // 内核接口名。
+  string device = 1;
+  // 接口累计接收字节数。
+  uint64 receive_bytes_total = 2;
+  // 接口累计发送字节数。
+  uint64 transmit_bytes_total = 3;
+  // 本周期平均接收速率，字节/秒。
+  optional double receive_bytes_per_second = 4;
+  // 本周期平均发送速率，字节/秒。
+  optional double transmit_bytes_per_second = 5;
+  // 当前协商速率，十进制 Mbit/s，未知时缺省。
+  optional uint64 speed_mbps = 6;
+}
+
+// BlockMetrics 是单个块设备在两次采集间的统计。缺少基线或计数回退时速率缺省。
+message BlockMetrics {
+  // 整盘设备名，例如 nvme0n1。
+  string device = 1;
+  // 设备类型，无法判别时为空。
+  string kind = 2;
+  // 直接挂载该设备或其分区的已上报挂载点，无法确定映射时为空。
+  repeated string mount_points = 3;
+  // 平均读取速率，字节/秒。
+  optional double read_bytes_per_second = 4;
+  // 平均写入速率，字节/秒。
+  optional double write_bytes_per_second = 5;
+  // 设备有 I/O 在执行的时间占比，范围 0～1。
+  optional double busy_ratio = 6;
+  // 已完成读写请求的平均耗时（含排队），单位毫秒，没有完成的请求时缺省。
+  optional double await_ms = 7;
 }
 
 // DiskUsage 是一个挂载点的空间使用情况。
