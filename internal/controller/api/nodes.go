@@ -28,8 +28,10 @@ type nodeJSON struct {
 	LastSeenAt     time.Time  `json:"last_seen_at"`
 	DisconnectedAt *time.Time `json:"disconnected_at"`
 	// SampledAt 是最近一次采样的时刻；尚未收到指标时为 null。
-	SampledAt   *time.Time `json:"sampled_at"`
-	ProcessesAt *time.Time `json:"processes_at"`
+	SampledAt        *time.Time `json:"sampled_at"`
+	SampleReceivedAt *time.Time `json:"sample_received_at"`
+	CollectionMS     *uint64    `json:"collection_ms"`
+	ProcessesAt      *time.Time `json:"processes_at"`
 
 	Host hostJSON  `json:"host"`
 	GPUs []gpuJSON `json:"gpus"`
@@ -44,11 +46,38 @@ type hostJSON struct {
 	MemoryTotalBytes uint64 `json:"memory_total_bytes"`
 	GPUDriverVersion string `json:"gpu_driver_version"`
 
-	CPUUtilizationRatio  *float64   `json:"cpu_utilization_ratio"`
-	Load1                *float64   `json:"load1"`
-	MemoryAvailableBytes *uint64    `json:"memory_available_bytes"`
-	MemoryUsedBytes      *uint64    `json:"memory_used_bytes"`
-	Disks                []diskJSON `json:"disks"`
+	CPUUtilizationRatio  *float64      `json:"cpu_utilization_ratio"`
+	Load1                *float64      `json:"load1"`
+	Load5                *float64      `json:"load5"`
+	Load15               *float64      `json:"load15"`
+	IOWaitRatio          *float64      `json:"io_wait_ratio"`
+	SwapTotalBytes       *uint64       `json:"swap_total_bytes"`
+	SwapUsedBytes        *uint64       `json:"swap_used_bytes"`
+	UptimeSeconds        *uint64       `json:"uptime_seconds"`
+	Networks             []networkJSON `json:"networks"`
+	BlockDevices         []blockJSON   `json:"block_devices"`
+	MemoryAvailableBytes *uint64       `json:"memory_available_bytes"`
+	MemoryUsedBytes      *uint64       `json:"memory_used_bytes"`
+	Disks                []diskJSON    `json:"disks"`
+}
+
+type networkJSON struct {
+	Device                 string   `json:"device"`
+	ReceiveBytesTotal      uint64   `json:"receive_bytes_total"`
+	TransmitBytesTotal     uint64   `json:"transmit_bytes_total"`
+	ReceiveBytesPerSecond  *float64 `json:"receive_bytes_per_second"`
+	TransmitBytesPerSecond *float64 `json:"transmit_bytes_per_second"`
+	SpeedMbps              *uint64  `json:"speed_mbps"`
+}
+
+type blockJSON struct {
+	Device              string   `json:"device"`
+	Kind                string   `json:"kind"`
+	MountPoints         []string `json:"mount_points"`
+	ReadBytesPerSecond  *float64 `json:"read_bytes_per_second"`
+	WriteBytesPerSecond *float64 `json:"write_bytes_per_second"`
+	BusyRatio           *float64 `json:"busy_ratio"`
+	AwaitMS             *float64 `json:"await_ms"`
 }
 
 // diskJSON 是一个挂载点的空间。
@@ -106,6 +135,8 @@ func toNodeJSON(n registry.Node) nodeJSON {
 			MemoryTotalBytes: h.GetMemoryTotalBytes(),
 			GPUDriverVersion: h.GetGpuDriverVersion(),
 			Disks:            []diskJSON{},
+			Networks:         []networkJSON{},
+			BlockDevices:     []blockJSON{},
 		},
 		GPUs: make([]gpuJSON, 0, len(n.GPUs)),
 	}
@@ -118,6 +149,10 @@ func toNodeJSON(n registry.Node) nodeJSON {
 	if s := n.LastSample; s != nil {
 		sampledAt := s.GetCollectedAt().AsTime()
 		out.SampledAt = &sampledAt
+		if !n.SampleReceivedAt.IsZero() {
+			out.SampleReceivedAt = &n.SampleReceivedAt
+		}
+		out.CollectionMS = s.CollectionMs
 		fillHostMetrics(&out.Host, s.GetHost())
 
 		gpuMetrics = make(map[string]*agentv1.GpuMetrics, len(s.GetGpus()))
@@ -181,6 +216,20 @@ func fillHostMetrics(h *hostJSON, m *agentv1.HostMetrics) {
 	available := m.GetMemoryAvailableBytes()
 	h.CPUUtilizationRatio = &cpu
 	h.Load1 = &load1
+	h.Load5, h.Load15, h.IOWaitRatio = m.Load5, m.Load15, m.IoWaitRatio
+	h.SwapTotalBytes, h.SwapUsedBytes, h.UptimeSeconds = m.SwapTotalBytes, m.SwapUsedBytes, m.UptimeSeconds
+	for _, n := range m.GetNetworks() {
+		h.Networks = append(h.Networks, networkJSON{
+			Device: n.GetDevice(), ReceiveBytesTotal: n.GetReceiveBytesTotal(), TransmitBytesTotal: n.GetTransmitBytesTotal(),
+			ReceiveBytesPerSecond: n.ReceiveBytesPerSecond, TransmitBytesPerSecond: n.TransmitBytesPerSecond, SpeedMbps: n.SpeedMbps,
+		})
+	}
+	for _, b := range m.GetBlockDevices() {
+		h.BlockDevices = append(h.BlockDevices, blockJSON{
+			Device: b.GetDevice(), Kind: b.GetKind(), MountPoints: append([]string{}, b.GetMountPoints()...),
+			ReadBytesPerSecond: b.ReadBytesPerSecond, WriteBytesPerSecond: b.WriteBytesPerSecond, BusyRatio: b.BusyRatio, AwaitMS: b.AwaitMs,
+		})
+	}
 	h.MemoryAvailableBytes = &available
 	if h.MemoryTotalBytes >= available {
 		used := h.MemoryTotalBytes - available
