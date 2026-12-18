@@ -7,7 +7,10 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"strconv"
+	"strings"
 	"syscall"
+	"time"
 
 	agentv1 "github.com/forlwow/labherd/gen/labherd/agent/v1"
 )
@@ -21,7 +24,7 @@ type diskSpace struct {
 // statfsFunc 查询挂载点的容量。测试中替换为假实现。
 type statfsFunc func(path string) (diskSpace, error)
 
-// Host 采集主机级指标：CPU 利用率、负载、可用内存、磁盘空间。
+// Host 采集主机级指标：CPU、负载、内存、运行时间、磁盘和网络。
 //
 // CPU 利用率是两次 Collect 之间的平均值，所以 Host 会保存上一次的读数，
 // 不能被多个协程同时使用。
@@ -29,6 +32,8 @@ type Host struct {
 	root     fs.FS // 文件系统根目录，文件路径形如 "proc/stat"
 	statfs   statfsFunc
 	prev     cpuTimes
+	ioState  deviceState
+	now      func() time.Time
 	excluded []string // 不上报的挂载点前缀
 }
 
@@ -39,7 +44,7 @@ func NewHost(excludedMounts []string) (*Host, error) {
 }
 
 func newHost(root fs.FS, statfs statfsFunc, excluded []string) (*Host, error) {
-	h := &Host{root: root, statfs: statfs, excluded: excluded}
+	h := &Host{now: time.Now, root: root, statfs: statfs, excluded: excluded}
 	t, err := h.readCPUTimes()
 	if err != nil {
 		return nil, err
@@ -57,26 +62,42 @@ func (h *Host) Collect(_ context.Context, sample *agentv1.MetricsSample) error {
 		errs = append(errs, err)
 	} else {
 		m.CpuUtilizationRatio = cpuUtilization(h.prev, cur)
+		if cur.hasWait && h.prev.hasWait && cur.total > h.prev.total && cur.wait >= h.prev.wait {
+			ratio := min(1.0, float64(cur.wait-h.prev.wait)/float64(cur.total-h.prev.total))
+			m.IoWaitRatio = &ratio
+		}
 		h.prev = cur
 	}
 
-	if load1, err := readWith(h.root, "proc/loadavg", parseLoad1); err != nil {
+	if loads, err := readWith(h.root, "proc/loadavg", parseLoads); err != nil {
 		errs = append(errs, err)
 	} else {
-		m.Load1 = load1
+		m.Load1, m.Load5, m.Load15 = *loads[0], loads[1], loads[2]
 	}
 
 	if mem, err := readWith(h.root, "proc/meminfo", parseMeminfo); err != nil {
 		errs = append(errs, err)
 	} else {
 		m.MemoryAvailableBytes = mem.availableBytes
+		m.SwapTotalBytes = mem.swapTotal
+		if mem.swapTotal != nil && mem.swapFree != nil && *mem.swapTotal >= *mem.swapFree {
+			used := *mem.swapTotal - *mem.swapFree
+			m.SwapUsedBytes = &used
+		}
 	}
 
-	disks, err := h.collectDisks()
+	if data, err := fs.ReadFile(h.root, "proc/uptime"); err == nil {
+		seconds, _, ok := strings.Cut(string(data), ".")
+		if value, err := strconv.ParseUint(seconds, 10, 64); ok && err == nil {
+			m.UptimeSeconds = &value
+		}
+	}
+	disks, mounts, err := h.collectDisks()
 	if err != nil {
 		errs = append(errs, err)
 	}
 	m.Disks = disks
+	h.ioState = collectDevices(h.root, h.now(), h.ioState, m, mounts)
 
 	sample.Host = m
 	return errors.Join(errs...)
@@ -87,11 +108,12 @@ func (h *Host) readCPUTimes() (cpuTimes, error) {
 }
 
 // collectDisks 查询每个本地磁盘挂载点的容量。单个挂载点失败时跳过它，继续其余的。
-func (h *Host) collectDisks() ([]*agentv1.DiskUsage, error) {
+func (h *Host) collectDisks() ([]*agentv1.DiskUsage, map[string]string, error) {
 	mounts, err := readWith(h.root, "proc/mounts", parseMounts)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
+	devices := make(map[string]string)
 	var disks []*agentv1.DiskUsage
 	var errs []error
 	for _, m := range localDisks(mounts, h.excluded) {
@@ -100,13 +122,16 @@ func (h *Host) collectDisks() ([]*agentv1.DiskUsage, error) {
 			errs = append(errs, fmt.Errorf("statfs %s: %w", m.point, err))
 			continue
 		}
+		if dev, ok := strings.CutPrefix(m.device, "/dev/"); ok && fs.ValidPath(dev) && !strings.Contains(dev, "/") {
+			devices[m.point] = dev
+		}
 		disks = append(disks, &agentv1.DiskUsage{
 			MountPoint:     m.point,
 			TotalBytes:     space.totalBytes,
 			AvailableBytes: space.availableBytes,
 		})
 	}
-	return disks, errors.Join(errs...)
+	return disks, devices, errors.Join(errs...)
 }
 
 // statfs 是 statfsFunc 的真实实现。

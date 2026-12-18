@@ -526,7 +526,9 @@ type MetricsSample struct {
 	// 主机级指标。
 	Host *HostMetrics `protobuf:"bytes,2,opt,name=host,proto3" json:"host,omitempty"`
 	// 每张 GPU 一项；没有 GPU 时为空。
-	Gpus          []*GpuMetrics `protobuf:"bytes,3,rep,name=gpus,proto3" json:"gpus,omitempty"`
+	Gpus []*GpuMetrics `protobuf:"bytes,3,rep,name=gpus,proto3" json:"gpus,omitempty"`
+	// 从本轮定时器触发到采集结束的毫秒数，含调度等待，不含发送时间。旧 Agent 不提供。
+	CollectionMs  *uint64 `protobuf:"varint,4,opt,name=collection_ms,json=collectionMs,proto3,oneof" json:"collection_ms,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -582,8 +584,15 @@ func (x *MetricsSample) GetGpus() []*GpuMetrics {
 	return nil
 }
 
+func (x *MetricsSample) GetCollectionMs() uint64 {
+	if x != nil && x.CollectionMs != nil {
+		return *x.CollectionMs
+	}
+	return 0
+}
+
 // HostMetrics 是主机级指标。
-// 数据读取自 /proc 与 statfs，总能获得，因此字段不用 optional。
+// 新增的可选字段在旧 Agent 或系统不支持时缺省。
 type HostMetrics struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// 自上次采样以来所有 CPU 的平均利用率，范围 0～1。
@@ -594,7 +603,23 @@ type HostMetrics struct {
 	// 已用内存由 Controller 以 HostInfo.memory_total_bytes 减去此值计算。
 	MemoryAvailableBytes uint64 `protobuf:"varint,3,opt,name=memory_available_bytes,json=memoryAvailableBytes,proto3" json:"memory_available_bytes,omitempty"`
 	// 每个挂载点一项，只包含本地块设备上的文件系统。
-	Disks         []*DiskUsage `protobuf:"bytes,4,rep,name=disks,proto3" json:"disks,omitempty"`
+	Disks []*DiskUsage `protobuf:"bytes,4,rep,name=disks,proto3" json:"disks,omitempty"`
+	// 5 分钟平均负载。
+	Load5 *float64 `protobuf:"fixed64,5,opt,name=load5,proto3,oneof" json:"load5,omitempty"`
+	// 15 分钟平均负载。
+	Load15 *float64 `protobuf:"fixed64,6,opt,name=load15,proto3,oneof" json:"load15,omitempty"`
+	// 本采样周期 CPU 等待 I/O 的时间比例，范围 0～1，计数器回退时缺省。
+	IoWaitRatio *float64 `protobuf:"fixed64,7,opt,name=io_wait_ratio,json=ioWaitRatio,proto3,oneof" json:"io_wait_ratio,omitempty"`
+	// 交换空间总字节数，0 表示未启用。
+	SwapTotalBytes *uint64 `protobuf:"varint,8,opt,name=swap_total_bytes,json=swapTotalBytes,proto3,oneof" json:"swap_total_bytes,omitempty"`
+	// 交换空间已用字节数。
+	SwapUsedBytes *uint64 `protobuf:"varint,9,opt,name=swap_used_bytes,json=swapUsedBytes,proto3,oneof" json:"swap_used_bytes,omitempty"`
+	// 本次系统启动以来的秒数。
+	UptimeSeconds *uint64 `protobuf:"varint,10,opt,name=uptime_seconds,json=uptimeSeconds,proto3,oneof" json:"uptime_seconds,omitempty"`
+	// 每个非回环、非容器网卡一项。
+	Networks []*NetworkMetrics `protobuf:"bytes,11,rep,name=networks,proto3" json:"networks,omitempty"`
+	// 每个整盘块设备一项，不将分区、映射层与底层设备相加。
+	BlockDevices  []*BlockMetrics `protobuf:"bytes,12,rep,name=block_devices,json=blockDevices,proto3" json:"block_devices,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -657,6 +682,253 @@ func (x *HostMetrics) GetDisks() []*DiskUsage {
 	return nil
 }
 
+func (x *HostMetrics) GetLoad5() float64 {
+	if x != nil && x.Load5 != nil {
+		return *x.Load5
+	}
+	return 0
+}
+
+func (x *HostMetrics) GetLoad15() float64 {
+	if x != nil && x.Load15 != nil {
+		return *x.Load15
+	}
+	return 0
+}
+
+func (x *HostMetrics) GetIoWaitRatio() float64 {
+	if x != nil && x.IoWaitRatio != nil {
+		return *x.IoWaitRatio
+	}
+	return 0
+}
+
+func (x *HostMetrics) GetSwapTotalBytes() uint64 {
+	if x != nil && x.SwapTotalBytes != nil {
+		return *x.SwapTotalBytes
+	}
+	return 0
+}
+
+func (x *HostMetrics) GetSwapUsedBytes() uint64 {
+	if x != nil && x.SwapUsedBytes != nil {
+		return *x.SwapUsedBytes
+	}
+	return 0
+}
+
+func (x *HostMetrics) GetUptimeSeconds() uint64 {
+	if x != nil && x.UptimeSeconds != nil {
+		return *x.UptimeSeconds
+	}
+	return 0
+}
+
+func (x *HostMetrics) GetNetworks() []*NetworkMetrics {
+	if x != nil {
+		return x.Networks
+	}
+	return nil
+}
+
+func (x *HostMetrics) GetBlockDevices() []*BlockMetrics {
+	if x != nil {
+		return x.BlockDevices
+	}
+	return nil
+}
+
+// NetworkMetrics 是单个网络接口的计数与速率。首次采样或计数回退时速率缺省。
+type NetworkMetrics struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// 内核接口名。
+	Device string `protobuf:"bytes,1,opt,name=device,proto3" json:"device,omitempty"`
+	// 接口累计接收字节数。
+	ReceiveBytesTotal uint64 `protobuf:"varint,2,opt,name=receive_bytes_total,json=receiveBytesTotal,proto3" json:"receive_bytes_total,omitempty"`
+	// 接口累计发送字节数。
+	TransmitBytesTotal uint64 `protobuf:"varint,3,opt,name=transmit_bytes_total,json=transmitBytesTotal,proto3" json:"transmit_bytes_total,omitempty"`
+	// 本周期平均接收速率，字节/秒。
+	ReceiveBytesPerSecond *float64 `protobuf:"fixed64,4,opt,name=receive_bytes_per_second,json=receiveBytesPerSecond,proto3,oneof" json:"receive_bytes_per_second,omitempty"`
+	// 本周期平均发送速率，字节/秒。
+	TransmitBytesPerSecond *float64 `protobuf:"fixed64,5,opt,name=transmit_bytes_per_second,json=transmitBytesPerSecond,proto3,oneof" json:"transmit_bytes_per_second,omitempty"`
+	// 当前协商速率，十进制 Mbit/s，未知时缺省。
+	SpeedMbps     *uint64 `protobuf:"varint,6,opt,name=speed_mbps,json=speedMbps,proto3,oneof" json:"speed_mbps,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *NetworkMetrics) Reset() {
+	*x = NetworkMetrics{}
+	mi := &file_labherd_agent_v1_agent_proto_msgTypes[8]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *NetworkMetrics) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*NetworkMetrics) ProtoMessage() {}
+
+func (x *NetworkMetrics) ProtoReflect() protoreflect.Message {
+	mi := &file_labherd_agent_v1_agent_proto_msgTypes[8]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use NetworkMetrics.ProtoReflect.Descriptor instead.
+func (*NetworkMetrics) Descriptor() ([]byte, []int) {
+	return file_labherd_agent_v1_agent_proto_rawDescGZIP(), []int{8}
+}
+
+func (x *NetworkMetrics) GetDevice() string {
+	if x != nil {
+		return x.Device
+	}
+	return ""
+}
+
+func (x *NetworkMetrics) GetReceiveBytesTotal() uint64 {
+	if x != nil {
+		return x.ReceiveBytesTotal
+	}
+	return 0
+}
+
+func (x *NetworkMetrics) GetTransmitBytesTotal() uint64 {
+	if x != nil {
+		return x.TransmitBytesTotal
+	}
+	return 0
+}
+
+func (x *NetworkMetrics) GetReceiveBytesPerSecond() float64 {
+	if x != nil && x.ReceiveBytesPerSecond != nil {
+		return *x.ReceiveBytesPerSecond
+	}
+	return 0
+}
+
+func (x *NetworkMetrics) GetTransmitBytesPerSecond() float64 {
+	if x != nil && x.TransmitBytesPerSecond != nil {
+		return *x.TransmitBytesPerSecond
+	}
+	return 0
+}
+
+func (x *NetworkMetrics) GetSpeedMbps() uint64 {
+	if x != nil && x.SpeedMbps != nil {
+		return *x.SpeedMbps
+	}
+	return 0
+}
+
+// BlockMetrics 是单个块设备在两次采集间的统计。缺少基线或计数回退时速率缺省。
+type BlockMetrics struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// 整盘设备名，例如 nvme0n1。
+	Device string `protobuf:"bytes,1,opt,name=device,proto3" json:"device,omitempty"`
+	// 设备类型，无法判别时为空。
+	Kind string `protobuf:"bytes,2,opt,name=kind,proto3" json:"kind,omitempty"`
+	// 直接挂载该设备或其分区的已上报挂载点，无法确定映射时为空。
+	MountPoints []string `protobuf:"bytes,3,rep,name=mount_points,json=mountPoints,proto3" json:"mount_points,omitempty"`
+	// 平均读取速率，字节/秒。
+	ReadBytesPerSecond *float64 `protobuf:"fixed64,4,opt,name=read_bytes_per_second,json=readBytesPerSecond,proto3,oneof" json:"read_bytes_per_second,omitempty"`
+	// 平均写入速率，字节/秒。
+	WriteBytesPerSecond *float64 `protobuf:"fixed64,5,opt,name=write_bytes_per_second,json=writeBytesPerSecond,proto3,oneof" json:"write_bytes_per_second,omitempty"`
+	// 设备有 I/O 在执行的时间占比，范围 0～1。
+	BusyRatio *float64 `protobuf:"fixed64,6,opt,name=busy_ratio,json=busyRatio,proto3,oneof" json:"busy_ratio,omitempty"`
+	// 已完成读写请求的平均耗时（含排队），单位毫秒，没有完成的请求时缺省。
+	AwaitMs       *float64 `protobuf:"fixed64,7,opt,name=await_ms,json=awaitMs,proto3,oneof" json:"await_ms,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *BlockMetrics) Reset() {
+	*x = BlockMetrics{}
+	mi := &file_labherd_agent_v1_agent_proto_msgTypes[9]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *BlockMetrics) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*BlockMetrics) ProtoMessage() {}
+
+func (x *BlockMetrics) ProtoReflect() protoreflect.Message {
+	mi := &file_labherd_agent_v1_agent_proto_msgTypes[9]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use BlockMetrics.ProtoReflect.Descriptor instead.
+func (*BlockMetrics) Descriptor() ([]byte, []int) {
+	return file_labherd_agent_v1_agent_proto_rawDescGZIP(), []int{9}
+}
+
+func (x *BlockMetrics) GetDevice() string {
+	if x != nil {
+		return x.Device
+	}
+	return ""
+}
+
+func (x *BlockMetrics) GetKind() string {
+	if x != nil {
+		return x.Kind
+	}
+	return ""
+}
+
+func (x *BlockMetrics) GetMountPoints() []string {
+	if x != nil {
+		return x.MountPoints
+	}
+	return nil
+}
+
+func (x *BlockMetrics) GetReadBytesPerSecond() float64 {
+	if x != nil && x.ReadBytesPerSecond != nil {
+		return *x.ReadBytesPerSecond
+	}
+	return 0
+}
+
+func (x *BlockMetrics) GetWriteBytesPerSecond() float64 {
+	if x != nil && x.WriteBytesPerSecond != nil {
+		return *x.WriteBytesPerSecond
+	}
+	return 0
+}
+
+func (x *BlockMetrics) GetBusyRatio() float64 {
+	if x != nil && x.BusyRatio != nil {
+		return *x.BusyRatio
+	}
+	return 0
+}
+
+func (x *BlockMetrics) GetAwaitMs() float64 {
+	if x != nil && x.AwaitMs != nil {
+		return *x.AwaitMs
+	}
+	return 0
+}
+
 // DiskUsage 是一个挂载点的空间使用情况。
 type DiskUsage struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -673,7 +945,7 @@ type DiskUsage struct {
 
 func (x *DiskUsage) Reset() {
 	*x = DiskUsage{}
-	mi := &file_labherd_agent_v1_agent_proto_msgTypes[8]
+	mi := &file_labherd_agent_v1_agent_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -685,7 +957,7 @@ func (x *DiskUsage) String() string {
 func (*DiskUsage) ProtoMessage() {}
 
 func (x *DiskUsage) ProtoReflect() protoreflect.Message {
-	mi := &file_labherd_agent_v1_agent_proto_msgTypes[8]
+	mi := &file_labherd_agent_v1_agent_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -698,7 +970,7 @@ func (x *DiskUsage) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DiskUsage.ProtoReflect.Descriptor instead.
 func (*DiskUsage) Descriptor() ([]byte, []int) {
-	return file_labherd_agent_v1_agent_proto_rawDescGZIP(), []int{8}
+	return file_labherd_agent_v1_agent_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *DiskUsage) GetMountPoint() string {
@@ -743,7 +1015,7 @@ type GpuMetrics struct {
 
 func (x *GpuMetrics) Reset() {
 	*x = GpuMetrics{}
-	mi := &file_labherd_agent_v1_agent_proto_msgTypes[9]
+	mi := &file_labherd_agent_v1_agent_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -755,7 +1027,7 @@ func (x *GpuMetrics) String() string {
 func (*GpuMetrics) ProtoMessage() {}
 
 func (x *GpuMetrics) ProtoReflect() protoreflect.Message {
-	mi := &file_labherd_agent_v1_agent_proto_msgTypes[9]
+	mi := &file_labherd_agent_v1_agent_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -768,7 +1040,7 @@ func (x *GpuMetrics) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GpuMetrics.ProtoReflect.Descriptor instead.
 func (*GpuMetrics) Descriptor() ([]byte, []int) {
-	return file_labherd_agent_v1_agent_proto_rawDescGZIP(), []int{9}
+	return file_labherd_agent_v1_agent_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *GpuMetrics) GetUuid() string {
@@ -823,7 +1095,7 @@ type ProcessSnapshot struct {
 
 func (x *ProcessSnapshot) Reset() {
 	*x = ProcessSnapshot{}
-	mi := &file_labherd_agent_v1_agent_proto_msgTypes[10]
+	mi := &file_labherd_agent_v1_agent_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -835,7 +1107,7 @@ func (x *ProcessSnapshot) String() string {
 func (*ProcessSnapshot) ProtoMessage() {}
 
 func (x *ProcessSnapshot) ProtoReflect() protoreflect.Message {
-	mi := &file_labherd_agent_v1_agent_proto_msgTypes[10]
+	mi := &file_labherd_agent_v1_agent_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -848,7 +1120,7 @@ func (x *ProcessSnapshot) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProcessSnapshot.ProtoReflect.Descriptor instead.
 func (*ProcessSnapshot) Descriptor() ([]byte, []int) {
-	return file_labherd_agent_v1_agent_proto_rawDescGZIP(), []int{10}
+	return file_labherd_agent_v1_agent_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *ProcessSnapshot) GetCollectedAt() *timestamppb.Timestamp {
@@ -911,7 +1183,7 @@ type GpuProcess struct {
 
 func (x *GpuProcess) Reset() {
 	*x = GpuProcess{}
-	mi := &file_labherd_agent_v1_agent_proto_msgTypes[11]
+	mi := &file_labherd_agent_v1_agent_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -923,7 +1195,7 @@ func (x *GpuProcess) String() string {
 func (*GpuProcess) ProtoMessage() {}
 
 func (x *GpuProcess) ProtoReflect() protoreflect.Message {
-	mi := &file_labherd_agent_v1_agent_proto_msgTypes[11]
+	mi := &file_labherd_agent_v1_agent_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -936,7 +1208,7 @@ func (x *GpuProcess) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GpuProcess.ProtoReflect.Descriptor instead.
 func (*GpuProcess) Descriptor() ([]byte, []int) {
-	return file_labherd_agent_v1_agent_proto_rawDescGZIP(), []int{11}
+	return file_labherd_agent_v1_agent_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *GpuProcess) GetGpuUuid() string {
@@ -1043,7 +1315,7 @@ type Container struct {
 
 func (x *Container) Reset() {
 	*x = Container{}
-	mi := &file_labherd_agent_v1_agent_proto_msgTypes[12]
+	mi := &file_labherd_agent_v1_agent_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1055,7 +1327,7 @@ func (x *Container) String() string {
 func (*Container) ProtoMessage() {}
 
 func (x *Container) ProtoReflect() protoreflect.Message {
-	mi := &file_labherd_agent_v1_agent_proto_msgTypes[12]
+	mi := &file_labherd_agent_v1_agent_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1068,7 +1340,7 @@ func (x *Container) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Container.ProtoReflect.Descriptor instead.
 func (*Container) Descriptor() ([]byte, []int) {
-	return file_labherd_agent_v1_agent_proto_rawDescGZIP(), []int{12}
+	return file_labherd_agent_v1_agent_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *Container) GetRuntime() string {
@@ -1121,7 +1393,7 @@ type OpenSessionResponse struct {
 
 func (x *OpenSessionResponse) Reset() {
 	*x = OpenSessionResponse{}
-	mi := &file_labherd_agent_v1_agent_proto_msgTypes[13]
+	mi := &file_labherd_agent_v1_agent_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1133,7 +1405,7 @@ func (x *OpenSessionResponse) String() string {
 func (*OpenSessionResponse) ProtoMessage() {}
 
 func (x *OpenSessionResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_labherd_agent_v1_agent_proto_msgTypes[13]
+	mi := &file_labherd_agent_v1_agent_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1146,7 +1418,7 @@ func (x *OpenSessionResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OpenSessionResponse.ProtoReflect.Descriptor instead.
 func (*OpenSessionResponse) Descriptor() ([]byte, []int) {
-	return file_labherd_agent_v1_agent_proto_rawDescGZIP(), []int{13}
+	return file_labherd_agent_v1_agent_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *OpenSessionResponse) GetPayload() isOpenSessionResponse_Payload {
@@ -1207,7 +1479,7 @@ type HelloAck struct {
 
 func (x *HelloAck) Reset() {
 	*x = HelloAck{}
-	mi := &file_labherd_agent_v1_agent_proto_msgTypes[14]
+	mi := &file_labherd_agent_v1_agent_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1219,7 +1491,7 @@ func (x *HelloAck) String() string {
 func (*HelloAck) ProtoMessage() {}
 
 func (x *HelloAck) ProtoReflect() protoreflect.Message {
-	mi := &file_labherd_agent_v1_agent_proto_msgTypes[14]
+	mi := &file_labherd_agent_v1_agent_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1232,7 +1504,7 @@ func (x *HelloAck) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HelloAck.ProtoReflect.Descriptor instead.
 func (*HelloAck) Descriptor() ([]byte, []int) {
-	return file_labherd_agent_v1_agent_proto_rawDescGZIP(), []int{14}
+	return file_labherd_agent_v1_agent_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *HelloAck) GetLastAckedSeq() uint64 {
@@ -1260,7 +1532,7 @@ type MetricsAck struct {
 
 func (x *MetricsAck) Reset() {
 	*x = MetricsAck{}
-	mi := &file_labherd_agent_v1_agent_proto_msgTypes[15]
+	mi := &file_labherd_agent_v1_agent_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1272,7 +1544,7 @@ func (x *MetricsAck) String() string {
 func (*MetricsAck) ProtoMessage() {}
 
 func (x *MetricsAck) ProtoReflect() protoreflect.Message {
-	mi := &file_labherd_agent_v1_agent_proto_msgTypes[15]
+	mi := &file_labherd_agent_v1_agent_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1285,7 +1557,7 @@ func (x *MetricsAck) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MetricsAck.ProtoReflect.Descriptor instead.
 func (*MetricsAck) Descriptor() ([]byte, []int) {
-	return file_labherd_agent_v1_agent_proto_rawDescGZIP(), []int{15}
+	return file_labherd_agent_v1_agent_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *MetricsAck) GetAckedSeq() uint64 {
@@ -1331,16 +1603,57 @@ const file_labherd_agent_v1_agent_proto_rawDesc = "" +
 	"\x0fpending_batches\x18\x01 \x01(\rR\x0ependingBatches\"[\n" +
 	"\fMetricsBatch\x12\x10\n" +
 	"\x03seq\x18\x01 \x01(\x04R\x03seq\x129\n" +
-	"\asamples\x18\x02 \x03(\v2\x1f.labherd.agent.v1.MetricsSampleR\asamples\"\xb3\x01\n" +
+	"\asamples\x18\x02 \x03(\v2\x1f.labherd.agent.v1.MetricsSampleR\asamples\"\xef\x01\n" +
 	"\rMetricsSample\x12=\n" +
 	"\fcollected_at\x18\x01 \x01(\v2\x1a.google.protobuf.TimestampR\vcollectedAt\x121\n" +
 	"\x04host\x18\x02 \x01(\v2\x1d.labherd.agent.v1.HostMetricsR\x04host\x120\n" +
-	"\x04gpus\x18\x03 \x03(\v2\x1c.labherd.agent.v1.GpuMetricsR\x04gpus\"\xc0\x01\n" +
+	"\x04gpus\x18\x03 \x03(\v2\x1c.labherd.agent.v1.GpuMetricsR\x04gpus\x12(\n" +
+	"\rcollection_ms\x18\x04 \x01(\x04H\x00R\fcollectionMs\x88\x01\x01B\x10\n" +
+	"\x0e_collection_ms\"\x8f\x05\n" +
 	"\vHostMetrics\x122\n" +
 	"\x15cpu_utilization_ratio\x18\x01 \x01(\x01R\x13cpuUtilizationRatio\x12\x14\n" +
 	"\x05load1\x18\x02 \x01(\x01R\x05load1\x124\n" +
 	"\x16memory_available_bytes\x18\x03 \x01(\x04R\x14memoryAvailableBytes\x121\n" +
-	"\x05disks\x18\x04 \x03(\v2\x1b.labherd.agent.v1.DiskUsageR\x05disks\"v\n" +
+	"\x05disks\x18\x04 \x03(\v2\x1b.labherd.agent.v1.DiskUsageR\x05disks\x12\x19\n" +
+	"\x05load5\x18\x05 \x01(\x01H\x00R\x05load5\x88\x01\x01\x12\x1b\n" +
+	"\x06load15\x18\x06 \x01(\x01H\x01R\x06load15\x88\x01\x01\x12'\n" +
+	"\rio_wait_ratio\x18\a \x01(\x01H\x02R\vioWaitRatio\x88\x01\x01\x12-\n" +
+	"\x10swap_total_bytes\x18\b \x01(\x04H\x03R\x0eswapTotalBytes\x88\x01\x01\x12+\n" +
+	"\x0fswap_used_bytes\x18\t \x01(\x04H\x04R\rswapUsedBytes\x88\x01\x01\x12*\n" +
+	"\x0euptime_seconds\x18\n" +
+	" \x01(\x04H\x05R\ruptimeSeconds\x88\x01\x01\x12<\n" +
+	"\bnetworks\x18\v \x03(\v2 .labherd.agent.v1.NetworkMetricsR\bnetworks\x12C\n" +
+	"\rblock_devices\x18\f \x03(\v2\x1e.labherd.agent.v1.BlockMetricsR\fblockDevicesB\b\n" +
+	"\x06_load5B\t\n" +
+	"\a_load15B\x10\n" +
+	"\x0e_io_wait_ratioB\x13\n" +
+	"\x11_swap_total_bytesB\x12\n" +
+	"\x10_swap_used_bytesB\x11\n" +
+	"\x0f_uptime_seconds\"\xf6\x02\n" +
+	"\x0eNetworkMetrics\x12\x16\n" +
+	"\x06device\x18\x01 \x01(\tR\x06device\x12.\n" +
+	"\x13receive_bytes_total\x18\x02 \x01(\x04R\x11receiveBytesTotal\x120\n" +
+	"\x14transmit_bytes_total\x18\x03 \x01(\x04R\x12transmitBytesTotal\x12<\n" +
+	"\x18receive_bytes_per_second\x18\x04 \x01(\x01H\x00R\x15receiveBytesPerSecond\x88\x01\x01\x12>\n" +
+	"\x19transmit_bytes_per_second\x18\x05 \x01(\x01H\x01R\x16transmitBytesPerSecond\x88\x01\x01\x12\"\n" +
+	"\n" +
+	"speed_mbps\x18\x06 \x01(\x04H\x02R\tspeedMbps\x88\x01\x01B\x1b\n" +
+	"\x19_receive_bytes_per_secondB\x1c\n" +
+	"\x1a_transmit_bytes_per_secondB\r\n" +
+	"\v_speed_mbps\"\xe4\x02\n" +
+	"\fBlockMetrics\x12\x16\n" +
+	"\x06device\x18\x01 \x01(\tR\x06device\x12\x12\n" +
+	"\x04kind\x18\x02 \x01(\tR\x04kind\x12!\n" +
+	"\fmount_points\x18\x03 \x03(\tR\vmountPoints\x126\n" +
+	"\x15read_bytes_per_second\x18\x04 \x01(\x01H\x00R\x12readBytesPerSecond\x88\x01\x01\x128\n" +
+	"\x16write_bytes_per_second\x18\x05 \x01(\x01H\x01R\x13writeBytesPerSecond\x88\x01\x01\x12\"\n" +
+	"\n" +
+	"busy_ratio\x18\x06 \x01(\x01H\x02R\tbusyRatio\x88\x01\x01\x12\x1e\n" +
+	"\bawait_ms\x18\a \x01(\x01H\x03R\aawaitMs\x88\x01\x01B\x18\n" +
+	"\x16_read_bytes_per_secondB\x19\n" +
+	"\x17_write_bytes_per_secondB\r\n" +
+	"\v_busy_ratioB\v\n" +
+	"\t_await_ms\"v\n" +
 	"\tDiskUsage\x12\x1f\n" +
 	"\vmount_point\x18\x01 \x01(\tR\n" +
 	"mountPoint\x12\x1f\n" +
@@ -1420,7 +1733,7 @@ func file_labherd_agent_v1_agent_proto_rawDescGZIP() []byte {
 	return file_labherd_agent_v1_agent_proto_rawDescData
 }
 
-var file_labherd_agent_v1_agent_proto_msgTypes = make([]protoimpl.MessageInfo, 17)
+var file_labherd_agent_v1_agent_proto_msgTypes = make([]protoimpl.MessageInfo, 19)
 var file_labherd_agent_v1_agent_proto_goTypes = []any{
 	(*OpenSessionRequest)(nil),    // 0: labherd.agent.v1.OpenSessionRequest
 	(*Hello)(nil),                 // 1: labherd.agent.v1.Hello
@@ -1430,44 +1743,48 @@ var file_labherd_agent_v1_agent_proto_goTypes = []any{
 	(*MetricsBatch)(nil),          // 5: labherd.agent.v1.MetricsBatch
 	(*MetricsSample)(nil),         // 6: labherd.agent.v1.MetricsSample
 	(*HostMetrics)(nil),           // 7: labherd.agent.v1.HostMetrics
-	(*DiskUsage)(nil),             // 8: labherd.agent.v1.DiskUsage
-	(*GpuMetrics)(nil),            // 9: labherd.agent.v1.GpuMetrics
-	(*ProcessSnapshot)(nil),       // 10: labherd.agent.v1.ProcessSnapshot
-	(*GpuProcess)(nil),            // 11: labherd.agent.v1.GpuProcess
-	(*Container)(nil),             // 12: labherd.agent.v1.Container
-	(*OpenSessionResponse)(nil),   // 13: labherd.agent.v1.OpenSessionResponse
-	(*HelloAck)(nil),              // 14: labherd.agent.v1.HelloAck
-	(*MetricsAck)(nil),            // 15: labherd.agent.v1.MetricsAck
-	nil,                           // 16: labherd.agent.v1.Container.LabelsEntry
-	(*timestamppb.Timestamp)(nil), // 17: google.protobuf.Timestamp
+	(*NetworkMetrics)(nil),        // 8: labherd.agent.v1.NetworkMetrics
+	(*BlockMetrics)(nil),          // 9: labherd.agent.v1.BlockMetrics
+	(*DiskUsage)(nil),             // 10: labherd.agent.v1.DiskUsage
+	(*GpuMetrics)(nil),            // 11: labherd.agent.v1.GpuMetrics
+	(*ProcessSnapshot)(nil),       // 12: labherd.agent.v1.ProcessSnapshot
+	(*GpuProcess)(nil),            // 13: labherd.agent.v1.GpuProcess
+	(*Container)(nil),             // 14: labherd.agent.v1.Container
+	(*OpenSessionResponse)(nil),   // 15: labherd.agent.v1.OpenSessionResponse
+	(*HelloAck)(nil),              // 16: labherd.agent.v1.HelloAck
+	(*MetricsAck)(nil),            // 17: labherd.agent.v1.MetricsAck
+	nil,                           // 18: labherd.agent.v1.Container.LabelsEntry
+	(*timestamppb.Timestamp)(nil), // 19: google.protobuf.Timestamp
 }
 var file_labherd_agent_v1_agent_proto_depIdxs = []int32{
 	1,  // 0: labherd.agent.v1.OpenSessionRequest.hello:type_name -> labherd.agent.v1.Hello
 	4,  // 1: labherd.agent.v1.OpenSessionRequest.heartbeat:type_name -> labherd.agent.v1.Heartbeat
 	5,  // 2: labherd.agent.v1.OpenSessionRequest.metrics:type_name -> labherd.agent.v1.MetricsBatch
-	10, // 3: labherd.agent.v1.OpenSessionRequest.processes:type_name -> labherd.agent.v1.ProcessSnapshot
+	12, // 3: labherd.agent.v1.OpenSessionRequest.processes:type_name -> labherd.agent.v1.ProcessSnapshot
 	2,  // 4: labherd.agent.v1.Hello.host:type_name -> labherd.agent.v1.HostInfo
 	3,  // 5: labherd.agent.v1.Hello.gpus:type_name -> labherd.agent.v1.GpuInfo
 	6,  // 6: labherd.agent.v1.MetricsBatch.samples:type_name -> labherd.agent.v1.MetricsSample
-	17, // 7: labherd.agent.v1.MetricsSample.collected_at:type_name -> google.protobuf.Timestamp
+	19, // 7: labherd.agent.v1.MetricsSample.collected_at:type_name -> google.protobuf.Timestamp
 	7,  // 8: labherd.agent.v1.MetricsSample.host:type_name -> labherd.agent.v1.HostMetrics
-	9,  // 9: labherd.agent.v1.MetricsSample.gpus:type_name -> labherd.agent.v1.GpuMetrics
-	8,  // 10: labherd.agent.v1.HostMetrics.disks:type_name -> labherd.agent.v1.DiskUsage
-	17, // 11: labherd.agent.v1.ProcessSnapshot.collected_at:type_name -> google.protobuf.Timestamp
-	11, // 12: labherd.agent.v1.ProcessSnapshot.processes:type_name -> labherd.agent.v1.GpuProcess
-	17, // 13: labherd.agent.v1.GpuProcess.started_at:type_name -> google.protobuf.Timestamp
-	12, // 14: labherd.agent.v1.GpuProcess.container:type_name -> labherd.agent.v1.Container
-	16, // 15: labherd.agent.v1.Container.labels:type_name -> labherd.agent.v1.Container.LabelsEntry
-	14, // 16: labherd.agent.v1.OpenSessionResponse.hello_ack:type_name -> labherd.agent.v1.HelloAck
-	15, // 17: labherd.agent.v1.OpenSessionResponse.metrics_ack:type_name -> labherd.agent.v1.MetricsAck
-	17, // 18: labherd.agent.v1.HelloAck.server_time:type_name -> google.protobuf.Timestamp
-	0,  // 19: labherd.agent.v1.AgentService.OpenSession:input_type -> labherd.agent.v1.OpenSessionRequest
-	13, // 20: labherd.agent.v1.AgentService.OpenSession:output_type -> labherd.agent.v1.OpenSessionResponse
-	20, // [20:21] is the sub-list for method output_type
-	19, // [19:20] is the sub-list for method input_type
-	19, // [19:19] is the sub-list for extension type_name
-	19, // [19:19] is the sub-list for extension extendee
-	0,  // [0:19] is the sub-list for field type_name
+	11, // 9: labherd.agent.v1.MetricsSample.gpus:type_name -> labherd.agent.v1.GpuMetrics
+	10, // 10: labherd.agent.v1.HostMetrics.disks:type_name -> labherd.agent.v1.DiskUsage
+	8,  // 11: labherd.agent.v1.HostMetrics.networks:type_name -> labherd.agent.v1.NetworkMetrics
+	9,  // 12: labherd.agent.v1.HostMetrics.block_devices:type_name -> labherd.agent.v1.BlockMetrics
+	19, // 13: labherd.agent.v1.ProcessSnapshot.collected_at:type_name -> google.protobuf.Timestamp
+	13, // 14: labherd.agent.v1.ProcessSnapshot.processes:type_name -> labherd.agent.v1.GpuProcess
+	19, // 15: labherd.agent.v1.GpuProcess.started_at:type_name -> google.protobuf.Timestamp
+	14, // 16: labherd.agent.v1.GpuProcess.container:type_name -> labherd.agent.v1.Container
+	18, // 17: labherd.agent.v1.Container.labels:type_name -> labherd.agent.v1.Container.LabelsEntry
+	16, // 18: labherd.agent.v1.OpenSessionResponse.hello_ack:type_name -> labherd.agent.v1.HelloAck
+	17, // 19: labherd.agent.v1.OpenSessionResponse.metrics_ack:type_name -> labherd.agent.v1.MetricsAck
+	19, // 20: labherd.agent.v1.HelloAck.server_time:type_name -> google.protobuf.Timestamp
+	0,  // 21: labherd.agent.v1.AgentService.OpenSession:input_type -> labherd.agent.v1.OpenSessionRequest
+	15, // 22: labherd.agent.v1.AgentService.OpenSession:output_type -> labherd.agent.v1.OpenSessionResponse
+	22, // [22:23] is the sub-list for method output_type
+	21, // [21:22] is the sub-list for method input_type
+	21, // [21:21] is the sub-list for extension type_name
+	21, // [21:21] is the sub-list for extension extendee
+	0,  // [0:21] is the sub-list for field type_name
 }
 
 func init() { file_labherd_agent_v1_agent_proto_init() }
@@ -1481,9 +1798,13 @@ func file_labherd_agent_v1_agent_proto_init() {
 		(*OpenSessionRequest_Metrics)(nil),
 		(*OpenSessionRequest_Processes)(nil),
 	}
+	file_labherd_agent_v1_agent_proto_msgTypes[6].OneofWrappers = []any{}
+	file_labherd_agent_v1_agent_proto_msgTypes[7].OneofWrappers = []any{}
+	file_labherd_agent_v1_agent_proto_msgTypes[8].OneofWrappers = []any{}
 	file_labherd_agent_v1_agent_proto_msgTypes[9].OneofWrappers = []any{}
 	file_labherd_agent_v1_agent_proto_msgTypes[11].OneofWrappers = []any{}
-	file_labherd_agent_v1_agent_proto_msgTypes[13].OneofWrappers = []any{
+	file_labherd_agent_v1_agent_proto_msgTypes[13].OneofWrappers = []any{}
+	file_labherd_agent_v1_agent_proto_msgTypes[15].OneofWrappers = []any{
 		(*OpenSessionResponse_HelloAck)(nil),
 		(*OpenSessionResponse_MetricsAck)(nil),
 	}
@@ -1493,7 +1814,7 @@ func file_labherd_agent_v1_agent_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_labherd_agent_v1_agent_proto_rawDesc), len(file_labherd_agent_v1_agent_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   17,
+			NumMessages:   19,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

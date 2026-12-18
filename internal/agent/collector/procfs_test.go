@@ -14,7 +14,7 @@ func TestParseCPUTimes_SumsFirstEightFields(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parseCPUTimes: %v", err)
 	}
-	want := cpuTimes{idle: 820, total: 1000}
+	want := cpuTimes{idle: 820, total: 1000, wait: 20, hasWait: true}
 	if got != want {
 		t.Errorf("got %+v, want %+v", got, want)
 	}
@@ -52,11 +52,11 @@ func TestCPUUtilization(t *testing.T) {
 
 func TestParseLoad1(t *testing.T) {
 	t.Parallel()
-	got, err := parseLoad1(strings.NewReader("1.25 0.80 0.50 2/345 6789\n"))
+	got, err := parseLoads(strings.NewReader("1.25 0.80 0.50 2/345 6789\n"))
 	if err != nil {
-		t.Fatalf("parseLoad1: %v", err)
+		t.Fatalf("parseLoads: %v", err)
 	}
-	if got != 1.25 {
+	if *got[0] != 1.25 || *got[1] != 0.8 || *got[2] != 0.5 {
 		t.Errorf("got %v, want 1.25", got)
 	}
 }
