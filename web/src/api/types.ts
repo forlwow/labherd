@@ -9,6 +9,25 @@ export interface Disk {
   available_bytes: number;
 }
 
+export interface NetworkMetrics {
+  device: string;
+  receive_bytes_total: number;
+  transmit_bytes_total: number;
+  receive_bytes_per_second: number | null;
+  transmit_bytes_per_second: number | null;
+  speed_mbps: number | null;
+}
+
+export interface BlockMetrics {
+  device: string;
+  kind: string;
+  mount_points: string[];
+  read_bytes_per_second: number | null;
+  write_bytes_per_second: number | null;
+  busy_ratio: number | null;
+  await_ms: number | null;
+}
+
 export interface Host {
   os: string;
   kernel_version: string;
@@ -19,6 +38,14 @@ export interface Host {
 
   cpu_utilization_ratio: number | null;
   load1: number | null;
+  load5?: number | null;
+  load15?: number | null;
+  io_wait_ratio?: number | null;
+  swap_total_bytes?: number | null;
+  swap_used_bytes?: number | null;
+  uptime_seconds?: number | null;
+  networks?: NetworkMetrics[];
+  block_devices?: BlockMetrics[];
   memory_available_bytes: number | null;
   memory_used_bytes: number | null;
   disks: Disk[];
@@ -64,6 +91,8 @@ export interface Node {
   last_seen_at: string;
   disconnected_at: string | null;
   sampled_at: string | null;
+  sample_received_at?: string | null;
+  collection_ms?: number | null;
   processes_at: string | null;
 
   host: Host;

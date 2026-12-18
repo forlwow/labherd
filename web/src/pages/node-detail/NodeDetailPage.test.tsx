@@ -1,10 +1,11 @@
-import { screen } from '@testing-library/react';
+import { act, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { makeGpu, makeNode, makeProcess } from '../../test/fixtures';
 import { renderRoute } from '../../test/render';
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllGlobals();
   window.localStorage.clear();
 });
@@ -95,4 +96,74 @@ it('hides previous processes and free labels when disconnected', async () => {
   expect(await screen.findByText(/暂无有效进程快照/)).toBeInTheDocument();
   expect(screen.queryByText('python')).toBeNull();
   expect(screen.queryByText('空闲')).toBeNull();
+});
+
+it('recovers on the next poll after a temporary 404 without retrying immediately', async () => {
+  vi.useFakeTimers();
+  const fetchMock = vi
+    .fn()
+    .mockResolvedValueOnce(Response.json(makeNode()))
+    .mockResolvedValueOnce(Response.json({ error: 'node not found' }, { status: 404 }))
+    .mockResolvedValueOnce(Response.json(makeNode({ ip: '10.0.0.8' })));
+  vi.stubGlobal('fetch', fetchMock);
+  renderRoute('/nodes/gpu-01');
+  const advance = async (ms: number) => {
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(ms);
+    });
+  };
+  await advance(100);
+  expect(screen.getByText('10.10.3.21')).toBeInTheDocument();
+  await advance(5000);
+  expect(screen.getByText('节点不存在')).toBeInTheDocument();
+  await advance(4000);
+  expect(fetchMock).toHaveBeenCalledTimes(2);
+  await advance(1000);
+  expect(fetchMock).toHaveBeenCalledTimes(3);
+  expect(screen.getByText('10.0.0.8')).toBeInTheDocument();
+});
+
+it('shows device rates, link usage, host pressure and sample timing', async () => {
+  const node = makeNode({ sample_received_at: '2026-11-09T09:00:08.300Z', collection_ms: 43 });
+  Object.assign(node.host, {
+    load5: 3,
+    load15: 2,
+    io_wait_ratio: 0.07,
+    uptime_seconds: 90061,
+    swap_total_bytes: 0,
+    networks: [
+      {
+        device: 'eno1',
+        speed_mbps: 1000,
+        receive_bytes_per_second: 62500000,
+        transmit_bytes_per_second: 1048576,
+      },
+    ],
+    block_devices: [
+      {
+        device: 'sda',
+        kind: 'SSD',
+        mount_points: ['/', '/home'],
+        read_bytes_per_second: 0,
+        write_bytes_per_second: null,
+        await_ms: 6.34,
+        busy_ratio: 0.9,
+      },
+    ],
+  });
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json(node)));
+  renderRoute('/nodes/gpu-01');
+  const card = (await screen.findByText('eno1')).closest('tr');
+  expect(card).toHaveTextContent('1.0 MiB/s');
+  expect(card).toHaveTextContent('1000 Mbps');
+  expect(card).toHaveTextContent('50%');
+  const disk = screen.getByText('SSD').closest('tr');
+  expect(disk).toHaveTextContent('/、/home');
+  expect(disk).toHaveTextContent('0 B/s');
+  expect(disk).toHaveTextContent('—');
+  expect(disk).toHaveTextContent('6.3 ms');
+  expect(disk).toHaveTextContent('90%');
+  for (const value of ['7%', '未启用', '1 天 1 小时', '12.50 / 3.00 / 2.00', '43 ms', '8300 ms'])
+    expect(screen.getByText(value)).toBeInTheDocument();
+  expect(screen.getByText(/请检查两端时钟/)).toBeInTheDocument();
 });
