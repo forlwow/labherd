@@ -158,3 +158,23 @@ func TestHandler_RejectsOtherMethods(t *testing.T) {
 		t.Errorf("code = %d, want 405", rec.Code)
 	}
 }
+
+func TestNodeJSON_HostMonitoring(t *testing.T) {
+	t.Parallel()
+	n := testNodes()[0]
+	n.SampleReceivedAt = testTime.Add(8 * time.Second)
+	n.LastSample.CollectionMs = new(uint64(44))
+	m := n.LastSample.Host
+	m.IoWaitRatio = new(0.25)
+	m.SwapTotalBytes = new(uint64(0))
+	m.Networks = []*agentv1.NetworkMetrics{{Device: "eno1", ReceiveBytesPerSecond: new(0.0)}}
+	m.BlockDevices = []*agentv1.BlockMetrics{{Device: "sda", BusyRatio: new(0.6)}}
+	got := toNodeJSON(n)
+	if !got.SampleReceivedAt.Equal(n.SampleReceivedAt) || *got.CollectionMS != 44 || *got.Host.IOWaitRatio != 0.25 || *got.Host.SwapTotalBytes != 0 || *got.Host.Networks[0].ReceiveBytesPerSecond != 0 || *got.Host.BlockDevices[0].BusyRatio != 0.6 {
+		t.Fatal(got)
+	}
+	old := toNodeJSON(testNodes()[0])
+	if old.CollectionMS != nil || old.Host.Load5 != nil || old.Host.Networks == nil || old.Host.BlockDevices == nil || old.Host.SwapTotalBytes != nil {
+		t.Fatal(old)
+	}
+}

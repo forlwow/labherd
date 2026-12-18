@@ -35,6 +35,10 @@ func hello(nodeID, instanceID string) *agentv1.Hello {
 	}
 }
 
+func testBatch(seq uint64, samples ...*agentv1.MetricsSample) *agentv1.MetricsBatch {
+	return &agentv1.MetricsBatch{Seq: seq, Samples: samples}
+}
+
 func sampleAt(t time.Time) *agentv1.MetricsSample {
 	return &agentv1.MetricsSample{CollectedAt: timestamppb.New(t)}
 }
@@ -138,7 +142,7 @@ func TestRegistry_ClosedSessionIgnoresUpdates(t *testing.T) {
 
 	clock.advance(time.Second)
 	s.Touch()
-	s.RecordSample(sampleAt(clock.t))
+	s.RecordBatch(testBatch(0, sampleAt(clock.t)))
 
 	n := mustGet(t, r, "node-1")
 	if n.Status != StatusOffline || n.LastSample != nil || n.LastSeenAt.Equal(clock.t) {
@@ -146,15 +150,15 @@ func TestRegistry_ClosedSessionIgnoresUpdates(t *testing.T) {
 	}
 }
 
-func TestRegistry_RecordSampleKeepsNewest(t *testing.T) {
+func TestRegistry_UnsequencedSampleKeepsNewest(t *testing.T) {
 	t.Parallel()
 	r, clock := newTestRegistry()
 	s, _ := r.Connect(t.Context(), hello("node-1", "inst-1"))
 
 	newer := sampleAt(clock.t)
-	s.RecordSample(newer)
+	s.RecordBatch(testBatch(0, newer))
 	// 断线补发的旧采样晚到，不应覆盖较新的采样。
-	s.RecordSample(sampleAt(clock.t.Add(-time.Minute)))
+	s.RecordBatch(testBatch(0, sampleAt(clock.t.Add(-time.Minute))))
 
 	if got := mustGet(t, r, "node-1").LastSample; got != newer {
 		t.Errorf("last sample = %v, want the newer one", got)
@@ -166,7 +170,7 @@ func TestRegistry_SampleResetOnAgentRestart(t *testing.T) {
 	r, clock := newTestRegistry()
 
 	s, _ := r.Connect(t.Context(), hello("node-1", "inst-1"))
-	s.RecordSample(sampleAt(clock.t))
+	s.RecordBatch(testBatch(0, sampleAt(clock.t)))
 	s.Close(errors.New("network down"))
 
 	// 同一 Agent 进程重连：保留上次的采样。
@@ -212,7 +216,7 @@ func TestRegistry_ConcurrentAccess(t *testing.T) {
 			for range 100 {
 				s, _ := r.Connect(t.Context(), hello("node-1", "inst-1"))
 				s.Touch()
-				s.RecordSample(sampleAt(time.Now()))
+				s.RecordBatch(testBatch(0, sampleAt(time.Now())))
 				_ = r.List()
 				s.Close(nil)
 			}
@@ -220,5 +224,55 @@ func TestRegistry_ConcurrentAccess(t *testing.T) {
 	}
 	for range 4 {
 		<-done
+	}
+}
+
+func TestRegistry_SampleReceiptTime(t *testing.T) {
+	t.Parallel()
+	r, clock := newTestRegistry()
+	s, _ := r.Connect(t.Context(), hello("a", "1"))
+	received := clock.t
+	s.RecordBatch(testBatch(0, sampleAt(received.Add(-8*time.Second))))
+	clock.advance(3 * time.Second)
+	s.Touch()
+	s.RecordBatch(testBatch(0, sampleAt(received.Add(-10*time.Second))))
+	if n := mustGet(t, r, "a"); n.SampleReceivedAt != received || n.LastSeenAt != clock.t {
+		t.Fatal(n)
+	}
+	r.Connect(t.Context(), hello("a", "2"))
+	if !mustGet(t, r, "a").SampleReceivedAt.IsZero() {
+		t.Fatal("retained old instance sample time")
+	}
+}
+
+func TestRegistry_ClockRollbackAndDuplicateBatches(t *testing.T) {
+	t.Parallel()
+	r, clock := newTestRegistry()
+	h := hello("a", "1")
+	s, _ := r.Connect(t.Context(), h)
+	initial := sampleAt(clock.t)
+	s.RecordBatch(testBatch(20, initial))
+	s.RecordProcesses(&agentv1.ProcessSnapshot{CollectedAt: timestamppb.New(clock.t)})
+	clock.advance(time.Second)
+	after := sampleAt(clock.t.Add(-6 * time.Second))
+	s.RecordBatch(testBatch(21, sampleAt(clock.t.Add(-7*time.Second)), after))
+	n := mustGet(t, r, "a")
+	if n.LastSample != after || n.SampleReceivedAt != clock.t || n.Processes != nil {
+		t.Fatalf("new batch after clock correction: %v", n)
+	}
+	s.RecordProcesses(&agentv1.ProcessSnapshot{CollectedAt: after.CollectedAt})
+	if mustGet(t, r, "a").Processes == nil {
+		t.Fatal("new process snapshot rejected after clock correction")
+	}
+	s, _ = r.Connect(t.Context(), h)
+	s.RecordBatch(testBatch(20, initial))
+	s.RecordBatch(testBatch(21, initial))
+	if mustGet(t, r, "a").LastSample != after {
+		t.Fatal("duplicate replaced latest batch")
+	}
+	s, _ = r.Connect(t.Context(), hello("a", "2"))
+	s.RecordBatch(testBatch(1, initial))
+	if mustGet(t, r, "a").LastSample != initial {
+		t.Fatal("new instance retained old sequence")
 	}
 }

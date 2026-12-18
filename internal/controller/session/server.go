@@ -171,9 +171,7 @@ func handleMetrics(
 	log *slog.Logger,
 	batch *agentv1.MetricsBatch,
 ) error {
-	for _, sample := range batch.GetSamples() {
-		sess.RecordSample(sample)
-	}
+	sess.RecordBatch(batch)
 	log.Debug("metrics received", "seq", batch.GetSeq(), "sample_count", len(batch.GetSamples()))
 
 	return stream.Send(&agentv1.OpenSessionResponse{

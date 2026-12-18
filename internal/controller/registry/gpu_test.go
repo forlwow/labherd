@@ -29,7 +29,7 @@ func TestRegistry_GPUStates(t *testing.T) {
 		clock.advance(time.Second)
 		m := sampleAt(clock.t)
 		m.Gpus = []*agentv1.GpuMetrics{{Uuid: id, UtilizationRatio: proto.Float64(util), MemoryUsedBytes: proto.Uint64(mem)}}
-		s.RecordSample(m)
+		s.RecordBatch(testBatch(0, m))
 	}
 	processes := func(ps ...*agentv1.GpuProcess) {
 		clock.advance(time.Second)
@@ -85,5 +85,30 @@ func TestRegistry_GPUStates(t *testing.T) {
 	check("")
 	if mustGet(t, r, "a").Processes != nil {
 		t.Fatal("offline processes visible")
+	}
+}
+
+func TestRegistry_ClockLagAndSnapshotExpiry(t *testing.T) {
+	t.Parallel()
+	r, clock := newTestRegistry()
+	h := hello("lag", "1")
+	h.Gpus[0].MemoryTotalBytes = 100
+	sess, _ := r.Connect(t.Context(), h)
+	record := func() {
+		m := sampleAt(clock.t.Add(-8300 * time.Millisecond))
+		m.Gpus = []*agentv1.GpuMetrics{{Uuid: "GPU-lag", UtilizationRatio: new(0.0), MemoryUsedBytes: new(uint64(0))}}
+		sess.RecordBatch(testBatch(0, m))
+	}
+	record()
+	sess.RecordProcesses(&agentv1.ProcessSnapshot{CollectedAt: timestamppb.New(clock.t.Add(-8300 * time.Millisecond))})
+	clock.advance(6 * time.Second)
+	record()
+	if n := mustGet(t, r, "lag"); n.GPUStates["GPU-lag"].Load != "free" {
+		t.Fatalf("14.3s snapshot: %v", n)
+	}
+	clock.advance(time.Second)
+	record()
+	if n := mustGet(t, r, "lag"); n.Status != StatusOnline || n.Processes != nil || len(n.GPUStates) != 0 {
+		t.Fatalf("15.3s snapshot: %v", n)
 	}
 }

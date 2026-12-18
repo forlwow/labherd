@@ -50,8 +50,10 @@ type Node struct {
 	LastSeenAt time.Time
 	// DisconnectedAt 是最近一次会话结束的时刻；会话仍在时为零值。
 	DisconnectedAt time.Time
-	// LastSample 是采样时刻最新的一次采样；尚未收到指标时为 nil。
+	// LastSample 是当前 Agent 实例最新批次的最后一次采样；尚未收到指标时为 nil。
 	LastSample *agentv1.MetricsSample
+	// SampleReceivedAt 仅跟随被接受的最新指标，进程消息与心跳不会推进它。
+	SampleReceivedAt time.Time
 	// Processes 仅在当前会话有完整且未过期的快照时提供。
 	Processes *agentv1.ProcessSnapshot
 	// GPUStates 按 UUID 索引。缺失表示无法判断。
@@ -72,6 +74,7 @@ type Registry struct {
 type entry struct {
 	node Node // Status 字段不使用，读取时由 status 计算
 
+	lastSeq   uint64 // 最近一次接受的指标批次序号，作用域为 Agent 实例。
 	sessionID uint64 // 当前会话的编号，用于识别已被取代的旧会话
 	connected bool
 	cleanExit bool
@@ -118,21 +121,25 @@ func (r *Registry) Connect(parent context.Context, hello *agentv1.Hello) (*Sessi
 
 	// Agent 重启（instance_id 变化）后，旧进程的采样不再代表当前状态。
 	lastSample := e.node.LastSample
+	receivedAt := e.node.SampleReceivedAt
 	if e.node.InstanceID != hello.GetInstanceId() {
 		lastSample = nil
+		e.lastSeq = 0
+		receivedAt = time.Time{}
 	}
 
 	e.node = Node{
-		NodeID:       hello.GetNodeId(),
-		InstanceID:   hello.GetInstanceId(),
-		Hostname:     hello.GetHostname(),
-		AgentVersion: hello.GetAgentVersion(),
-		Host:         hello.GetHost(),
-		GPUs:         hello.GetGpus(),
-		ConnectedAt:  now,
-		LastSeenAt:   now,
-		LastSample:   lastSample,
-		IP:           hello.GetIp(),
+		NodeID:           hello.GetNodeId(),
+		InstanceID:       hello.GetInstanceId(),
+		Hostname:         hello.GetHostname(),
+		AgentVersion:     hello.GetAgentVersion(),
+		Host:             hello.GetHost(),
+		GPUs:             hello.GetGpus(),
+		ConnectedAt:      now,
+		LastSeenAt:       now,
+		LastSample:       lastSample,
+		SampleReceivedAt: receivedAt,
+		IP:               hello.GetIp(),
 	}
 	e.sessionID = r.nextID
 	e.connected = true
@@ -149,17 +156,39 @@ func (s *Session) Touch() {
 	})
 }
 
-// RecordSample 记录收到的采样，同时视为收到一条消息。
-// 只保留采样时刻最新的一次：断线补发的旧采样不会覆盖较新的采样。
-func (s *Session) RecordSample(sample *agentv1.MetricsSample) {
+// RecordBatch 只将最新批次中的最后一次采样用于实时展示。
+// 同一实例的批次序号单调递增，即使系统校时导致采样时间回退，也能区分新数据与重发。
+func (s *Session) RecordBatch(batch *agentv1.MetricsBatch) {
+	samples := batch.GetSamples()
+	if len(samples) == 0 {
+		return
+	}
+	sample := samples[len(samples)-1]
+	if !sample.GetCollectedAt().IsValid() {
+		return
+	}
 	s.update(func(e *entry, now time.Time) {
 		e.node.LastSeenAt = now
 		last := e.node.LastSample
-		if last == nil || sample.GetCollectedAt().AsTime().After(last.GetCollectedAt().AsTime()) {
-			e.expireGPUStates(now)
-			e.node.LastSample = sample
-			e.updateGPUStates(now)
+		seq := batch.GetSeq()
+		if seq != 0 && seq <= e.lastSeq {
+			return
 		}
+		if last != nil && !sample.GetCollectedAt().AsTime().After(last.GetCollectedAt().AsTime()) {
+			// 缺少有效序号时只能按时间排序。已编号的新样本回拨后必须重新确认进程。
+			if seq == 0 {
+				return
+			}
+			e.node.Processes = nil
+			e.node.GPUStates = nil
+		}
+		if seq > 0 {
+			e.lastSeq = seq
+		}
+		e.expireGPUStates(now)
+		e.node.LastSample = sample
+		e.node.SampleReceivedAt = now
+		e.updateGPUStates(now)
 	})
 }
 
