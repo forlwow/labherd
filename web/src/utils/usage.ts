@@ -1,4 +1,4 @@
-import type { Disk, Gpu, Node, NodeStatus } from '../api/types';
+import type { Disk, Gpu, GpuProcess, Node, NodeStatus } from '../api/types';
 
 export const LIGHT_PROCESS_MIB = 512;
 export const LIGHT_PROCESS_PERCENT = 10;
@@ -100,4 +100,12 @@ export function countGpus(nodes: Node[]): { freeCount: number; totalCount: numbe
     }
   }
   return { freeCount, totalCount };
+}
+
+export function computeOwners(processes: GpuProcess[]) {
+  return [
+    ...new Set(
+      processes.filter((p) => !p.graphics_only).map((p) => p.login_user || p.user || '未知用户'),
+    ),
+  ].join('、');
 }

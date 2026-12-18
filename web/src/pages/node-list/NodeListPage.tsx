@@ -1,4 +1,13 @@
-import { Alert, Group, Switch, SimpleGrid, Skeleton, Stack, Text } from '@mantine/core';
+import {
+  Alert,
+  Group,
+  SegmentedControl,
+  Switch,
+  SimpleGrid,
+  Skeleton,
+  Stack,
+  Text,
+} from '@mantine/core';
 import { useState } from 'react';
 import { useNodeList } from '../../api/useNodeList';
 import { ListSummary } from '../../components/ListSummary';
@@ -6,9 +15,11 @@ import { NodeCard } from '../../components/NodeCard';
 import { ProcessFilter } from '../../components/ProcessFilter';
 import { useProcessFilter } from '../../useProcessFilter';
 import { gpuLoad, sortNodes, withoutLiveData } from '../../utils/usage';
+import { GpuOverview } from './GpuOverview';
 
 // NodeListPage 是首页：汇总栏加节点卡片网格。
 export function NodeListPage() {
+  const [view, setView] = useState('nodes');
   const [onlyFree, setOnlyFree] = useState(false);
   const [hideLight, setHideLight] = useProcessFilter();
   const { data, error, isPending, isError, dataUpdatedAt, isStale, failureCount } = useNodeList();
@@ -39,8 +50,17 @@ export function NodeListPage() {
       <ListSummary nodes={nodes} updatedAtMs={dataUpdatedAt} isStale={stale} />
       {data.length > 0 && (
         <Group gap="xl" align="flex-start">
+          <SegmentedControl
+            size="sm"
+            value={view}
+            onChange={setView}
+            data={[
+              { label: '服务器', value: 'nodes' },
+              { label: 'GPU 总览', value: 'gpus' },
+            ]}
+          />
           <Switch
-            label="只看有空闲 GPU 的节点"
+            label={view === 'gpus' ? '只看空闲 GPU' : '只看有空闲 GPU 的节点'}
             checked={onlyFree}
             onChange={(event) => setOnlyFree(event.currentTarget.checked)}
           />
@@ -51,6 +71,8 @@ export function NodeListPage() {
         <Text c="dimmed" ta="center" mt="xl">
           还没有节点接入。在 GPU 服务器上启动 labherd-agent 后，节点会出现在这里。
         </Text>
+      ) : view === 'gpus' ? (
+        <GpuOverview nodes={sortNodes(nodes)} onlyFree={onlyFree} hideLight={hideLight} />
       ) : visible.length === 0 ? (
         <Text c="dimmed" ta="center" mt="xl">
           暂无确认空闲的 GPU

@@ -99,3 +99,41 @@ it('shares the optional display filter with the process table without marking th
   await user.click(detailToggle);
   expect(screen.getByText('python').closest('tr')).toHaveTextContent('2%');
 });
+
+it('filters individual GPUs using full snapshots and sorts available memory', async () => {
+  const user = userEvent.setup();
+  const idle = makeGpu(0, 0, 1);
+  idle.load_since = '2026-11-09T08:25:00Z';
+  const active = makeGpu(1, 0.03, 0.25);
+  active.model = 'NVIDIA GeForce RTX 4090';
+  active.load = 'low';
+  active.processes = [makeProcess({ memory_used_bytes: 256 * 1024 ** 2 })];
+  stubNodes([
+    makeNode({ gpus: [active, idle] }),
+    makeNode({ node_id: 'gone', ip: '10.0.0.9', status: 'lost', gpus: [makeGpu(0, 0, 0)] }),
+  ]);
+  renderRoute('/');
+  await user.click(await screen.findByText('GPU 总览'));
+  expect(screen.getAllByRole('row')[1]).toHaveTextContent('23 GiB');
+  expect(screen.getAllByRole('row')[1]).toHaveTextContent('35 分钟');
+  expect(screen.getAllByRole('row')[3]).toHaveTextContent('失联');
+  await user.selectOptions(screen.getByLabelText('排序'), 'memory');
+  expect(screen.getAllByRole('row')[1]).toHaveTextContent('RTX 4090');
+  await user.click(screen.getByLabelText(/隐藏轻量进程/));
+  await user.selectOptions(screen.getByLabelText('计算进程'), 'yes');
+  expect(screen.getAllByRole('row')).toHaveLength(2);
+  expect(screen.queryByText('alice')).toBeNull();
+  expect(screen.getByText('低负载占用')).toBeInTheDocument();
+  await user.click(screen.getByLabelText('只看空闲 GPU'));
+  expect(screen.getByText('没有符合条件的 GPU')).toBeInTheDocument();
+  await user.click(screen.getByText('重置筛选'));
+  expect(screen.getAllByRole('row')).toHaveLength(2);
+  expect(screen.getByTitle('export CUDA_VISIBLE_DEVICES=GPU-0')).toBeInTheDocument();
+  await user.click(screen.getByTitle('export CUDA_VISIBLE_DEVICES=GPU-0'));
+  expect(await navigator.clipboard.readText()).toBe('export CUDA_VISIBLE_DEVICES=GPU-0');
+  await user.type(screen.getByLabelText('空闲 ≥ 分钟'), '36');
+  expect(screen.getByText('没有符合条件的 GPU')).toBeInTheDocument();
+  await user.clear(screen.getByLabelText('空闲 ≥ 分钟'));
+  await user.type(screen.getByLabelText('剩余显存 ≥ GiB'), '24');
+  expect(screen.getByText('没有符合条件的 GPU')).toBeInTheDocument();
+});
