@@ -47,7 +47,17 @@ export function shortGpuModel(model: string): string {
 
 // formatDuration 以采样时间为终点显示进程或状态已持续的时间。
 export function formatDuration(start: string, end: string): string {
-  const seconds = Math.max(0, Math.floor((Date.parse(end) - Date.parse(start)) / 1000));
+  return formatSeconds(Math.max(0, Math.floor((Date.parse(end) - Date.parse(start)) / 1000)));
+}
+
+export function formatRate(bytes: number | null) {
+  if (bytes == null) return '—';
+  if (bytes < 1024) return Math.round(bytes) + ' B/s';
+  const rate = formatBytes(bytes);
+  return rate.slice(0, -1) + ' ' + rate.slice(-1) + 'iB/s';
+}
+
+export function formatSeconds(seconds: number): string {
   if (seconds < 60) return seconds + ' 秒';
   const minutes = Math.floor(seconds / 60);
   if (minutes < 60) return minutes + ' 分钟';

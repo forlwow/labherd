@@ -1,7 +1,7 @@
 import { Anchor, Badge, Card, Divider, Group, Stack, Text } from '@mantine/core';
 import { Link } from 'react-router';
 import type { Node } from '../api/types';
-import { formatBytes, formatPercent } from '../utils/format';
+import { formatBytes, formatPercent, formatRate } from '../utils/format';
 import { isDiskNearlyFull } from '../utils/usage';
 import { DiskList } from './DiskList';
 import { GpuRow } from './GpuRow';
@@ -19,6 +19,16 @@ function SectionLabel({ children }: { children: string }) {
 export function NodeCard({ node, hideLight = false }: { node: Node; hideLight?: boolean }) {
   const { host } = node;
   const isOnline = node.status === 'online';
+  const network = host.networks
+    ?.filter((n) => n.receive_bytes_per_second != null && n.transmit_bytes_per_second != null)
+    .sort(
+      (a, b) =>
+        Math.max(b.receive_bytes_per_second!, b.transmit_bytes_per_second!) -
+        Math.max(a.receive_bytes_per_second!, a.transmit_bytes_per_second!),
+    )[0];
+  const device = host.block_devices
+    ?.filter((b) => b.busy_ratio != null)
+    .sort((a, b) => b.busy_ratio! - a.busy_ratio!)[0];
   const nearlyFullCount = host.disks.filter(isDiskNearlyFull).length;
 
   return (
@@ -61,6 +71,24 @@ export function NodeCard({ node, hideLight = false }: { node: Node; hideLight?: 
           </Group>
         </Group>
 
+        {isOnline && (network || device || host.io_wait_ratio != null) && (
+          <Group gap="md" fz="xs" c="dimmed">
+            {network && (
+              <span title="收发峰值最高的网卡">
+                {network.device} ↓ {formatRate(network.receive_bytes_per_second)} ↑{' '}
+                {formatRate(network.transmit_bytes_per_second)}
+              </span>
+            )}
+            {device && (
+              <span title="繁忙时间占比最高的块设备">
+                {device.device} 繁忙 {formatPercent(device.busy_ratio)}
+              </span>
+            )}
+            {host.io_wait_ratio != null && (
+              <span>CPU 等待 I/O {formatPercent(host.io_wait_ratio)}</span>
+            )}
+          </Group>
+        )}
         <Stack gap={6}>
           <Group justify="space-between">
             <SectionLabel>GPU</SectionLabel>

@@ -27,6 +27,7 @@ export function withoutLiveData(node: Node): Node {
   return {
     ...node,
     processes_at: null,
+    host: { ...node.host, networks: [], block_devices: [], io_wait_ratio: null },
     gpus: node.gpus.map((gpu) => ({ ...gpu, processes: null, load: 'unknown', load_since: null })),
   };
 }
