@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc"
@@ -86,7 +87,8 @@ func runSession(ctx context.Context, cfg Config, log *slog.Logger, seq *uint64) 
 
 	// 握手期间 ctx 被取消时直接断开，不必等待 HelloAck。
 	stopWatch := context.AfterFunc(ctx, cancel)
-	err = handshake(stream, cfg, log)
+	var ack atomic.Pointer[agentv1.OpenSessionResponse]
+	err = handshake(stream, cfg, log, &ack)
 	stopWatch()
 	if err != nil {
 		if ctx.Err() != nil {
@@ -98,7 +100,7 @@ func runSession(ctx context.Context, cfg Config, log *slog.Logger, seq *uint64) 
 	// gRPC 允许一个协程 Send、另一个协程 Recv 同时进行。
 	// 接收协程处理 Controller 的回复，流结束时把原因交给主循环。
 	recvErr := make(chan error, 1)
-	go func() { recvErr <- receive(stream, log) }()
+	go func() { recvErr <- receive(stream, log, &ack) }()
 
 	ticker := time.NewTicker(cfg.Interval)
 	defer ticker.Stop()
@@ -107,7 +109,7 @@ func runSession(ctx context.Context, cfg Config, log *slog.Logger, seq *uint64) 
 	if cfg.Processes != nil && len(cfg.GPUs) != 0 {
 		processCtx, stop := context.WithCancel(ctx)
 		defer stop()
-		snapshots = watchProcesses(processCtx, cfg, log)
+		snapshots = watchProcesses(processCtx, cfg, log, &ack)
 	}
 	for {
 		select {
@@ -131,9 +133,13 @@ func runSession(ctx context.Context, cfg Config, log *slog.Logger, seq *uint64) 
 				}
 				return fmt.Errorf("send processes: %w", err)
 			}
-		case now := <-ticker.C:
+		case <-ticker.C:
 			*seq++
+			// 必须在采集前取确认。定时器可能已在等待，使用实际开始时刻。
+			ref := ack.Load().GetSampleRef()
+			now := time.Now()
 			sample := cfg.Sampler.Sample(ctx, now)
+			sample.SampleRef = ref
 			sample.CollectionMs = new(uint64(max(0, time.Since(now).Milliseconds())))
 			if err := stream.Send(metricsBatch(*seq, sample)); err != nil {
 				// 流断开后 Send 只返回 io.EOF，真正的原因由 Recv 得到。
@@ -153,14 +159,15 @@ func runSession(ctx context.Context, cfg Config, log *slog.Logger, seq *uint64) 
 }
 
 // watchProcesses 与指标采集互不阻塞。只有主循环向 gRPC 流写入消息。
-func watchProcesses(ctx context.Context, cfg Config, log *slog.Logger) <-chan *agentv1.ProcessSnapshot {
+func watchProcesses(ctx context.Context, cfg Config, log *slog.Logger, ack *atomic.Pointer[agentv1.OpenSessionResponse]) <-chan *agentv1.ProcessSnapshot {
 	out := make(chan *agentv1.ProcessSnapshot)
 	go func() {
 		ticker := time.NewTicker(5 * time.Second)
 		defer ticker.Stop()
 		failed := false
-		for {
-			snapshot := &agentv1.ProcessSnapshot{CollectedAt: timestamppb.Now()}
+		for seq := uint64(1); ; seq++ {
+			ref := ack.Load().GetSampleRef()
+			snapshot := &agentv1.ProcessSnapshot{CollectedAt: timestamppb.Now(), SampleRef: ref, Seq: seq}
 			processes, err := cfg.Processes(ctx, cfg.GPUs)
 			if err != nil {
 				snapshot.Unavailable = true
@@ -203,16 +210,17 @@ func closeSession(stream agentv1.AgentService_OpenSessionClient, recvErr <-chan 
 }
 
 // handshake 发送 Hello 并等待 HelloAck。
-func handshake(stream agentv1.AgentService_OpenSessionClient, cfg Config, log *slog.Logger) error {
+func handshake(stream agentv1.AgentService_OpenSessionClient, cfg Config, log *slog.Logger, latest *atomic.Pointer[agentv1.OpenSessionResponse]) error {
 	err := stream.Send(&agentv1.OpenSessionRequest{
 		Payload: &agentv1.OpenSessionRequest_Hello{Hello: &agentv1.Hello{
-			NodeId:       cfg.NodeID,
-			InstanceId:   cfg.InstanceID,
-			Hostname:     cfg.Hostname,
-			AgentVersion: cfg.AgentVersion,
-			Host:         cfg.Host,
-			Gpus:         cfg.GPUs,
-			Ip:           cfg.IP,
+			NodeId:            cfg.NodeID,
+			InstanceId:        cfg.InstanceID,
+			Hostname:          cfg.Hostname,
+			AgentVersion:      cfg.AgentVersion,
+			Host:              cfg.Host,
+			Gpus:              cfg.GPUs,
+			Ip:                cfg.IP,
+			SupportsSampleRef: true,
 		}},
 	})
 	if err != nil && !errors.Is(err, io.EOF) {
@@ -231,6 +239,7 @@ func handshake(stream agentv1.AgentService_OpenSessionClient, cfg Config, log *s
 	if ack == nil {
 		return errors.New("first response is not hello ack")
 	}
+	latest.Store(resp)
 
 	skew := time.Since(ack.GetServerTime().AsTime())
 	if skew > maxClockSkew || skew < -maxClockSkew {
@@ -243,7 +252,7 @@ func handshake(stream agentv1.AgentService_OpenSessionClient, cfg Config, log *s
 }
 
 // receive 读取 Controller 的回复，直到流结束，并返回结束的原因。
-func receive(stream agentv1.AgentService_OpenSessionClient, log *slog.Logger) error {
+func receive(stream agentv1.AgentService_OpenSessionClient, log *slog.Logger, latest *atomic.Pointer[agentv1.OpenSessionResponse]) error {
 	for {
 		resp, err := stream.Recv()
 		if errors.Is(err, io.EOF) {
@@ -255,8 +264,12 @@ func receive(stream agentv1.AgentService_OpenSessionClient, log *slog.Logger) er
 
 		switch p := resp.GetPayload().(type) {
 		case *agentv1.OpenSessionResponse_MetricsAck:
-			// 缓冲还没有实现，确认暂时只记录日志。
+			latest.Store(resp)
 			log.Debug("metrics acked", "acked_seq", p.MetricsAck.GetAckedSeq())
+		case nil:
+			if resp.GetSampleRef() != "" {
+				latest.Store(resp)
+			}
 		case *agentv1.OpenSessionResponse_HelloAck:
 			log.Warn("unexpected hello ack ignored")
 		default:

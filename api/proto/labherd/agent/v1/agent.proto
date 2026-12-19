@@ -69,6 +69,10 @@ message Hello {
   // 节点 IP，仅用于显示：实验室习惯用 IP 认服务器。
   // Agent 用 -advertise-ip 手动指定时填写；为空时由 Controller 填入连接的来源地址。
   string ip = 7;
+
+  // 为 true 时，支持此机制的 Controller 只允许引用本会话有效确认的采样参与实时判定。
+  // 旧 Agent 缺省为 false，沿用采样时间检查。
+  bool supports_sample_ref = 8;
 }
 
 // HostInfo 是主机不随时间变化的信息。
@@ -139,8 +143,12 @@ message MetricsSample {
   // 每张 GPU 一项；没有 GPU 时为空。
   repeated GpuMetrics gpus = 3;
 
-  // 从本轮定时器触发到采集结束的毫秒数，含调度等待，不含发送时间。旧 Agent 不提供。
+  // 从采样时刻到采集结束的毫秒数，不含发送时间。早期 Agent 含定时器调度等待或不提供。
   optional uint64 collection_ms = 4;
+
+  // 采集开始前收到的最近一次确认标识。重发时保留原值，禁止用新会话的标识替换。
+  // 旧 Controller 不下发标识时留空。
+  string sample_ref = 5;
 }
 
 // HostMetrics 是主机级指标。
@@ -256,6 +264,12 @@ message ProcessSnapshot {
 
   // 本次未能取得完整清单。此时不能把空列表当作没有进程。
   bool unavailable = 3;
+
+  // 开始查询进程前收到的最近一次确认标识。旧 Controller 不下发时留空。
+  string sample_ref = 4;
+
+  // 本会话从 1 递增的快照序号，失败快照也递增。旧 Agent 不提供。
+  uint64 seq = 5;
 }
 
 // GpuProcess 是一个进程在一张 GPU 上的占用。
@@ -333,6 +347,11 @@ message OpenSessionResponse {
     // 对 MetricsBatch 的确认。
     MetricsAck metrics_ack = 2;
   }
+
+  // 随 HelloAck 和 MetricsAck 下发的不透明标识，只在当前会话短期有效，可重复。
+  // 指标确认间隔较长时也会单独发送，此时 payload 为空，不确认任何指标批次。
+  // Agent 在采集前保存并随样本回传。与持久化确认序号无关，未协商时留空。
+  string sample_ref = 3;
 }
 
 // HelloAck 表示 Controller 已接受会话。

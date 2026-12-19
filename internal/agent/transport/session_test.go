@@ -32,6 +32,7 @@ type fakeController struct {
 	closeAfter int
 	// rejectNext 模拟 Controller 收到批次后因磁盘写满拒收并关闭流。
 	rejectNext atomic.Bool
+	withRefs   bool
 }
 
 func (f *fakeController) OpenSession(stream agentv1.AgentService_OpenSessionServer) error {
@@ -41,7 +42,12 @@ func (f *fakeController) OpenSession(stream agentv1.AgentService_OpenSessionServ
 	}
 	f.hellos <- first.GetHello()
 
+	var ref string
+	if f.withRefs {
+		ref = "hello"
+	}
 	err = stream.Send(&agentv1.OpenSessionResponse{
+		SampleRef: ref,
 		Payload: &agentv1.OpenSessionResponse_HelloAck{HelloAck: &agentv1.HelloAck{
 			ServerTime: timestamppb.Now(),
 		}},
@@ -67,7 +73,11 @@ func (f *fakeController) OpenSession(stream agentv1.AgentService_OpenSessionServ
 		if f.rejectNext.Swap(false) {
 			return status.Error(codes.ResourceExhausted, "storage full")
 		}
+		if f.withRefs {
+			ref = "metrics"
+		}
 		err = stream.Send(&agentv1.OpenSessionResponse{
+			SampleRef: ref,
 			Payload: &agentv1.OpenSessionResponse_MetricsAck{MetricsAck: &agentv1.MetricsAck{
 				AckedSeq: batch.GetSeq(),
 			}},
@@ -167,7 +177,7 @@ func TestRun_SendsHelloThenSequentialBatches(t *testing.T) {
 			t.Fatalf("seq = %d, want %d", got, want)
 		}
 		samples := batch.GetSamples()
-		if len(samples) != 1 || samples[0].CollectionMs == nil || samples[0].GetHost().GetLoad1() != 1.5 {
+		if len(samples) != 1 || samples[0].CollectionMs == nil || samples[0].GetHost().GetLoad1() != 1.5 || samples[0].GetSampleRef() != "" {
 			t.Fatalf("samples = %v, want one sample from the sampler", samples)
 		}
 	}
@@ -175,6 +185,41 @@ func TestRun_SendsHelloThenSequentialBatches(t *testing.T) {
 	cancel()
 	if err := waitResult(t, done); err != nil {
 		t.Errorf("Run after cancel = %v, want nil", err)
+	}
+}
+
+func TestRun_ReferencesSessionAcks(t *testing.T) {
+	t.Parallel()
+	f := newFake(0)
+	f.withRefs = true
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	done := runAsync(ctx, testConfig(startFake(t, f)))
+	select {
+	case h := <-f.hellos:
+		if !h.GetSupportsSampleRef() {
+			t.Fatal("missing sample ref support")
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	for {
+		select {
+		case b := <-f.batches:
+			ref := b.GetSamples()[0].GetSampleRef()
+			if b.GetSeq() == 1 && ref != "hello" {
+				t.Fatalf("first ref = %q", ref)
+			}
+			if ref == "metrics" {
+				cancel()
+				if err := waitResult(t, done); err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+		case <-ctx.Done():
+			t.Fatal("metrics ack never echoed")
+		}
 	}
 }
 
@@ -269,18 +314,21 @@ func TestWatchProcesses_FailureAndEmpty(t *testing.T) {
 	t.Parallel()
 	for _, fail := range []bool{false, true} {
 		cfg := testConfig("unused")
+		var ack atomic.Pointer[agentv1.OpenSessionResponse]
+		ack.Store(&agentv1.OpenSessionResponse{SampleRef: "before"})
 		cfg.Processes = func(context.Context, []*agentv1.GpuInfo) ([]*agentv1.GpuProcess, error) {
+			ack.Store(&agentv1.OpenSessionResponse{SampleRef: "during"})
 			if fail {
 				return nil, errors.New("failed")
 			}
 			return nil, nil
 		}
 		ctx, cancel := context.WithCancel(t.Context())
-		snapshots := watchProcesses(ctx, cfg, slog.New(slog.DiscardHandler))
+		snapshots := watchProcesses(ctx, cfg, slog.New(slog.DiscardHandler), &ack)
 		select {
 		case s := <-snapshots:
 			cancel()
-			if s.GetUnavailable() != fail || s.GetCollectedAt() == nil || len(s.GetProcesses()) != 0 {
+			if s.GetUnavailable() != fail || s.GetCollectedAt() == nil || len(s.GetProcesses()) != 0 || s.GetSeq() != 1 || s.GetSampleRef() != "before" {
 				t.Fatalf("snapshot: %v", s)
 			}
 		case <-time.After(2 * time.Second):
