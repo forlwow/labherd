@@ -16,7 +16,7 @@ import { Link } from 'react-router';
 import type { Node } from '../../api/types';
 import {
   formatBytes,
-  formatDuration,
+  formatSeconds,
   formatGiB,
   formatPercent,
   shortGpuModel,
@@ -26,6 +26,7 @@ import {
   GPU_LOAD_COLOR,
   GPU_LOAD_LABEL,
   gpuLoad,
+  idleDurationMs,
   nodeLabel,
   sortDisksByFree,
   visibleProcesses,
@@ -63,10 +64,7 @@ function gpuRows(nodes: Node[]) {
         live && gpu.memory_used_bytes != null && gpu.memory_total_bytes > 0
           ? Math.max(0, gpu.memory_total_bytes - gpu.memory_used_bytes)
           : null;
-      const idle =
-        load === 'free' && gpu.load_since
-          ? Math.max(0, Date.parse(node.last_seen_at) - Date.parse(gpu.load_since))
-          : null;
+      const idle = idleDurationMs(gpu, node.last_seen_at);
       const computing = live ? gpu.processes?.some((p) => !p.graphics_only) : null;
       return {
         node,
@@ -273,9 +271,7 @@ export function GpuOverview({
                         </Badge>
                       </Table.Td>
                       <Table.Td>
-                        {idle != null && gpu.load_since
-                          ? formatDuration(gpu.load_since, node.last_seen_at)
-                          : '—'}
+                        {idle != null ? formatSeconds(Math.floor(idle / 1000)) : '—'}
                       </Table.Td>
                       <Table.Td>
                         {owners || '—'}

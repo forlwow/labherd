@@ -167,3 +167,48 @@ it('shows device rates, link usage, host pressure and sample timing', async () =
     expect(screen.getByText(value)).toBeInTheDocument();
   expect(screen.getByText(/请检查两端时钟/)).toBeInTheDocument();
 });
+
+it.each([
+  ['failed', /GPU 进程采集失败/],
+  ['stale', /进程快照已过期/],
+  ['waiting', /正在等待本次连接的首份进程快照/],
+  ['future', /进程采样时间超前/],
+] as const)('explains a %s snapshot without showing an idle GPU', async (status, message) => {
+  const node = makeNode({
+    processes_at: null,
+    processes_status: status,
+    sample_status: 'fresh',
+    gpus: [{ ...makeGpu(0, 0, 0), load: 'unknown', processes: null }],
+  });
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json(node)));
+  renderRoute('/nodes/gpu-01');
+  expect(await screen.findByText(message)).toBeInTheDocument();
+  expect(screen.queryByText('当前没有 GPU 进程')).toBeNull();
+  expect(screen.queryByText('空闲')).toBeNull();
+});
+
+it('keeps a valid skewed snapshot and marks expired metrics on the next poll', async () => {
+  vi.useFakeTimers();
+  const node = makeNode({
+    sample_received_at: '2026-11-09T09:00:30Z',
+    processes_received_at: '2026-11-09T09:00:31Z',
+    freshness_source: 'session',
+    processes_status: 'fresh',
+    sample_status: 'fresh',
+    gpus: [makeGpu(0, 0, 0)],
+  });
+  const stale = { ...node, sample_status: 'stale', gpus: [{ ...node.gpus[0], load: 'unknown' }] };
+  vi.stubGlobal(
+    'fetch',
+    vi.fn().mockResolvedValueOnce(Response.json(node)).mockResolvedValueOnce(Response.json(stale)),
+  );
+  renderRoute('/nodes/gpu-01');
+  await act(async () => vi.advanceTimersByTimeAsync(100));
+  expect(screen.getByText('Controller 会话计时')).toBeInTheDocument();
+  expect(screen.getByText(/可能存在时钟偏差/)).toBeInTheDocument();
+  expect(screen.getAllByText(/· 有效/)).toHaveLength(2);
+  expect(screen.getByText('空闲')).toBeInTheDocument();
+  await act(async () => vi.advanceTimersByTimeAsync(5000));
+  expect(screen.getByText(/GPU 指标已过期/)).toBeInTheDocument();
+  expect(screen.queryByText('空闲')).toBeNull();
+});

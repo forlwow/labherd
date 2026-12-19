@@ -137,3 +137,19 @@ it('filters individual GPUs using full snapshots and sorts available memory', as
   await user.type(screen.getByLabelText('剩余显存 ≥ GiB'), '24');
   expect(screen.getByText('没有符合条件的 GPU')).toBeInTheDocument();
 });
+
+it('uses the session duration for both idle displays and filters across clock changes', async () => {
+  const user = userEvent.setup();
+  const idle = makeGpu(0, 0, 0);
+  idle.load_since = '2026-11-09T09:00:30Z';
+  idle.load_duration_ms = 125000;
+  const unknown = { ...makeGpu(1, 0, 0), load: 'unknown' as const, processes: null };
+  stubNodes([makeNode({ gpus: [idle, unknown], sampled_at: '2026-11-09T08:59:30Z' })]);
+  renderRoute('/');
+  expect(await screen.findByText('已空闲 2 分钟')).toBeInTheDocument();
+  expect(screen.getByText('空闲 GPU').nextSibling).toHaveTextContent('1 / 2');
+  await user.click(screen.getByText('GPU 总览'));
+  await user.type(screen.getByLabelText('空闲 ≥ 分钟'), '2');
+  expect(screen.getAllByRole('row')).toHaveLength(2);
+  expect(screen.getByText('2 分钟')).toBeInTheDocument();
+});

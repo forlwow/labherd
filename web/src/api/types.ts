@@ -2,6 +2,7 @@
 // 字段名保持接口中的小写下划线；读不到或尚无采样的数值为 null。
 
 export type NodeStatus = 'online' | 'lost' | 'offline';
+export type SampleStatus = 'waiting' | 'fresh' | 'stale' | 'failed' | 'future' | 'disconnected';
 
 export interface Disk {
   mount_point: string;
@@ -66,6 +67,7 @@ export interface GpuProcess {
 export interface Gpu {
   load: 'free' | 'partial' | 'busy' | 'low' | 'unknown';
   load_since: string | null;
+  load_duration_ms?: number | null;
   processes: GpuProcess[] | null;
   uuid: string;
   index: number;
@@ -94,6 +96,11 @@ export interface Node {
   sample_received_at?: string | null;
   collection_ms?: number | null;
   processes_at: string | null;
+  processes_sampled_at?: string | null;
+  processes_received_at?: string | null;
+  sample_status?: SampleStatus;
+  processes_status?: SampleStatus;
+  freshness_source?: 'session' | 'timestamp';
 
   host: Host;
   gpus: Gpu[];
