@@ -1,10 +1,11 @@
 import { Badge, Progress, Text, Tooltip } from '@mantine/core';
 import type { Gpu } from '../api/types';
-import { formatDuration, formatGiB, formatPercent, shortGpuModel } from '../utils/format';
+import { formatSeconds, formatGiB, formatPercent, shortGpuModel } from '../utils/format';
 import {
   GPU_LOAD_COLOR,
   GPU_LOAD_LABEL,
   gpuLoad,
+  idleDurationMs,
   visibleProcesses,
   computeOwners,
 } from '../utils/usage';
@@ -24,9 +25,9 @@ export function GpuRow({
   const processes = visibleProcesses(gpu, hideLight);
   const hidden = (gpu.processes?.length ?? 0) - processes.length;
   const owners = computeOwners(processes);
+  const idle = idleDurationMs(gpu, lastSeen);
   const summary =
-    owners ||
-    (load === 'free' && gpu.load_since ? '已空闲 ' + formatDuration(gpu.load_since, lastSeen) : '');
+    owners || (idle != null ? '已空闲 ' + formatSeconds(Math.floor(idle / 1000)) : '');
   const note = [summary, hidden > 0 && `已隐藏 ${hidden} 个轻量进程`].filter(Boolean).join(' · ');
   const color = GPU_LOAD_COLOR[load];
   const memRatio =

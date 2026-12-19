@@ -12,7 +12,7 @@ import {
 import type { ReactNode } from 'react';
 import { Link, useParams } from 'react-router';
 import { ApiError } from '../../api/client';
-import type { Node } from '../../api/types';
+import type { Node, SampleStatus } from '../../api/types';
 import { useNode } from '../../api/useNode';
 import { StatusBadge } from '../../components/StatusBadge';
 import { ProcessFilter } from '../../components/ProcessFilter';
@@ -54,6 +54,21 @@ function Field({ label, value }: { label: string; value: ReactNode }) {
   );
 }
 
+const SAMPLE_LABELS: Record<SampleStatus, string> = {
+  fresh: '有效',
+  waiting: '等待采样',
+  stale: '已过期',
+  future: '采样时间超前',
+  failed: '采集失败',
+  disconnected: '连接中断',
+};
+
+function receipt(at?: string | null, status?: SampleStatus) {
+  return [at && formatClock(Date.parse(at)), status && SAMPLE_LABELS[status]]
+    .filter(Boolean)
+    .join(' · ');
+}
+
 function HostInfo({ node }: { node: Node }) {
   const { host } = node;
   const swap =
@@ -68,6 +83,7 @@ function HostInfo({ node }: { node: Node }) {
     node.sample_received_at && node.sampled_at
       ? Date.parse(node.sample_received_at) - Date.parse(node.sampled_at)
       : null;
+  const processesAt = node.processes_sampled_at ?? node.processes_at;
   const memory =
     host.memory_used_bytes === null
       ? formatBytes(host.memory_total_bytes)
@@ -104,18 +120,35 @@ function HostInfo({ node }: { node: Node }) {
       <Field label="Agent 版本" value={node.agent_version} />
       <Field label="节点 ID" value={node.node_id} />
       <Field label="连接时间" value={new Date(node.connected_at).toLocaleString('zh-CN')} />
-      <Field label="指标采样" value={node.sampled_at && formatAgo(node.sampled_at)} />
-      <Field label="进程采样" value={node.processes_at && formatAgo(node.processes_at)} />
+      <Field label="指标采样" value={node.sampled_at && formatClock(Date.parse(node.sampled_at))} />
+      <Field label="进程采样" value={processesAt && formatClock(Date.parse(processesAt))} />
+      <Field label="指标接收" value={receipt(node.sample_received_at, node.sample_status)} />
+      {node.gpus.length > 0 && node.processes_status && (
+        <Field
+          label="进程快照接收"
+          value={receipt(node.processes_received_at, node.processes_status)}
+        />
+      )}
       <Field
         label="采集耗时"
         value={node.collection_ms == null ? '—' : node.collection_ms + ' ms'}
       />
       <Field label="接收与采样时间差" value={gapMs == null ? '—' : gapMs + ' ms'} />
       <Field label="最后消息" value={formatAgo(node.last_seen_at)} />
+      {node.freshness_source && (
+        <Field
+          label="时效判定"
+          value={
+            node.freshness_source === 'session'
+              ? 'Controller 会话计时'
+              : 'Agent 采样时间（兼容模式）'
+          }
+        />
+      )}
       {gapMs != null && Math.abs(gapMs) > 5000 && (
         <Text size="sm" c="orange" style={{ gridColumn: '1 / -1' }}>
           指标接收与采样时间相差 {(Math.abs(gapMs) / 1000).toFixed(1)}{' '}
-          秒。请检查两端时钟同步、采集耗时和传输延迟。
+          秒，可能存在时钟偏差。时间差也包含采集和传输耗时。请检查两端时钟同步。
         </Text>
       )}
     </SimpleGrid>
@@ -188,6 +221,18 @@ export function NodeDetailPage() {
         <HostInfo node={node} />
       </Section>
       <Section title={`GPU（${node.gpus.length}）`}>
+        {node.gpus.length > 0 && node.sample_status === 'stale' && (
+          <Text size="sm" c="orange">
+            GPU 指标已过期，显示的是上次读数，暂时无法判断是否空闲。
+          </Text>
+        )}
+        {node.sample_status === 'fresh' &&
+          node.processes_status === 'fresh' &&
+          node.gpus.some((g) => g.load === 'unknown') && (
+            <Text size="sm" c="orange">
+              部分 GPU 缺少有效利用率或显存数据，请检查驱动和 Agent 采集日志。
+            </Text>
+          )}
         <GpuTable gpus={node.gpus} />
       </Section>
       {node.gpus.length > 0 && (

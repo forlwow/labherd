@@ -58,6 +58,13 @@ type Node struct {
 	Processes *agentv1.ProcessSnapshot
 	// ProcessesReceivedAt 包括采集失败的快照，不随指标或心跳更新。
 	ProcessesReceivedAt time.Time
+	// FreshnessSource 是会话确认计时（session）或旧版采样时间检查（timestamp）。
+	FreshnessSource string
+	// SampleStatus 与 ProcessesStatus 由读取时刻决定，与节点在线状态分开。
+	SampleStatus    string
+	ProcessesStatus string
+	// ProcessesSampledAt 保留最近一次快照的原始时间，过期后不返回进程列表。
+	ProcessesSampledAt time.Time
 	// GPUStates 按 UUID 索引。缺失表示无法判断。
 	GPUStates map[string]GPUState
 }
@@ -154,8 +161,10 @@ func (r *Registry) Connect(parent context.Context, hello *agentv1.Hello) (*Sessi
 	s := &Session{r: r, nodeID: hello.GetNodeId(), id: r.nextID, cancel: cancel}
 	e.processesFrom = time.Time{}
 	e.sampleFrom = time.Time{}
+	e.node.FreshnessSource = "timestamp"
 	if hello.GetSupportsSampleRef() {
 		s.refs = &sampleRefs{}
+		e.node.FreshnessSource = "session"
 	} else if lastSample != nil && lastSample.GetSampleRef() == "" {
 		e.sampleFrom = lastSample.GetCollectedAt().AsTime()
 	}
@@ -279,10 +288,21 @@ func (r *Registry) view(e *entry, now time.Time) Node {
 	default:
 		n.Status = StatusLost
 	}
-	if n.Status != StatusOnline || !fresh(e.processesFrom, now) || n.Processes.GetUnavailable() {
+	n.SampleStatus = sampleStatus(e.sampleFrom, n.ConnectedAt, now)
+	n.ProcessesStatus = sampleStatus(e.processesFrom, n.ConnectedAt, now)
+	if n.Processes != nil {
+		n.ProcessesSampledAt = n.Processes.GetCollectedAt().AsTime()
+		if n.ProcessesStatus == "fresh" && n.Processes.GetUnavailable() {
+			n.ProcessesStatus = "failed"
+		}
+	}
+	if n.Status != StatusOnline {
+		n.SampleStatus, n.ProcessesStatus = "disconnected", "disconnected"
+	}
+	if n.ProcessesStatus != "fresh" {
 		n.Processes = nil
 	}
-	if n.Processes == nil || !fresh(e.sampleFrom, now) {
+	if n.Processes == nil || n.SampleStatus != "fresh" {
 		n.GPUStates = nil
 	}
 	return n

@@ -26,7 +26,7 @@ import (
 type sampler struct{}
 
 func (sampler) Sample(_ context.Context, now time.Time) *agentv1.MetricsSample {
-	s := &agentv1.MetricsSample{CollectedAt: timestamppb.New(now)}
+	s := &agentv1.MetricsSample{CollectedAt: timestamppb.New(now.Add(-30 * time.Second))}
 	for _, id := range []string{"a", "b"} {
 		s.Gpus = append(s.Gpus, &agentv1.GpuMetrics{Uuid: id, UtilizationRatio: proto.Float64(0), MemoryUsedBytes: proto.Uint64(1)})
 	}
@@ -74,8 +74,12 @@ func TestGPU_Processes(t *testing.T) {
 					continue
 				}
 				var n struct {
-					SampledAt *time.Time `json:"sampled_at"`
-					GPUs      []struct {
+					SampledAt           *time.Time `json:"sampled_at"`
+					ProcessesReceivedAt *time.Time `json:"processes_received_at"`
+					ProcessesStatus     string     `json:"processes_status"`
+					SampleStatus        string     `json:"sample_status"`
+					FreshnessSource     string     `json:"freshness_source"`
+					GPUs                []struct {
 						Load      string
 						Processes []map[string]any
 					}
@@ -83,19 +87,22 @@ func TestGPU_Processes(t *testing.T) {
 				if err := json.Unmarshal(w.Body.Bytes(), &n); err != nil {
 					t.Fatal(err)
 				}
-				if n.SampledAt == nil || len(n.GPUs) != 2 {
+				if n.SampledAt == nil || n.ProcessesReceivedAt == nil || len(n.GPUs) != 2 {
 					continue
+				}
+				if n.SampleStatus != "fresh" || n.FreshnessSource != "session" {
+					t.Fatalf("missing session timing: %s", w.Body)
 				}
 				b, a := n.GPUs[0], n.GPUs[1]
 				if fail {
-					if a.Processes != nil || a.Load != "unknown" {
+					if a.Processes != nil || a.Load != "unknown" || n.ProcessesStatus != "failed" {
 						t.Fatalf("query failure: %s", w.Body)
 					}
 				} else {
 					if a.Processes == nil {
 						continue
 					}
-					if b.Load != "free" || b.Processes == nil || len(b.Processes) != 0 || a.Load != "low" || len(a.Processes) != 1 {
+					if n.ProcessesStatus != "fresh" || b.Load != "free" || b.Processes == nil || len(b.Processes) != 0 || a.Load != "low" || len(a.Processes) != 1 {
 						t.Fatalf("gpu mapping: %s", w.Body)
 					}
 					p := a.Processes[0]

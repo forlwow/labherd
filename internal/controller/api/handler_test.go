@@ -3,6 +3,7 @@ package api
 import (
 	"encoding/json"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -27,6 +28,31 @@ func (f fakeLister) Get(nodeID string) (registry.Node, bool) {
 		}
 	}
 	return registry.Node{}, false
+}
+
+func TestNodeJSON_Freshness(t *testing.T) {
+	t.Parallel()
+	n := testNodes()[0]
+	n.GPUStates = map[string]registry.GPUState{"GPU-a": {Load: "free", Since: n.LastSeenAt.Add(-time.Minute)}}
+	n.LastSample.Gpus[1].UtilizationRatio = new(math.NaN())
+	n.LastSample.Gpus[1].PowerWatts = new(math.Inf(1))
+	n.FreshnessSource, n.SampleStatus, n.ProcessesStatus = "session", "fresh", "fresh"
+	n.ProcessesReceivedAt, n.ProcessesSampledAt = testTime, testTime.Add(30*time.Second)
+	n.Processes = &agentv1.ProcessSnapshot{CollectedAt: timestamppb.New(n.ProcessesSampledAt)}
+	got := toNodeJSON(n)
+	if got.FreshnessSource != "session" || got.SampleStatus != "fresh" || got.ProcessesStatus != "fresh" ||
+		!got.ProcessesReceivedAt.Equal(testTime) || !got.ProcessesAt.Equal(n.ProcessesSampledAt) ||
+		*got.GPUs[0].LoadDurationMS != 60000 || got.GPUs[1].LoadDurationMS != nil || got.GPUs[1].UtilizationRatio != nil {
+		t.Fatal(got)
+	}
+	if _, err := json.Marshal(got); err != nil {
+		t.Fatal(err)
+	}
+	n.Processes, n.GPUStates, n.ProcessesStatus = nil, nil, "stale"
+	got = toNodeJSON(n)
+	if got.ProcessesAt != nil || !got.ProcessesSampledAt.Equal(n.ProcessesSampledAt) || got.GPUs[0].Processes != nil || got.GPUs[0].LoadDurationMS != nil {
+		t.Fatal(got)
+	}
 }
 
 var testTime = time.Date(2026, 11, 5, 10, 0, 0, 0, time.UTC)

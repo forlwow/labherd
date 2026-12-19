@@ -6,9 +6,17 @@ import { visibleProcesses } from '../../utils/usage';
 export function ProcessTable({ node, hideLight }: { node: Node; hideLight: boolean }) {
   const at = node.processes_at;
   if (!at) {
+    const reason = {
+      waiting: '正在等待本次连接的首份进程快照',
+      failed: 'GPU 进程采集失败，请检查 nvidia-smi 和 Agent 日志',
+      stale: '进程快照已过期，请检查采集和上报是否中断',
+      future: '进程采样时间超前，请检查节点时钟',
+      disconnected: '暂无有效进程快照',
+      fresh: '暂无有效进程快照',
+    }[node.processes_status ?? 'disconnected'];
     return (
       <Text c="dimmed" size="sm">
-        暂无有效进程快照，无法确认 GPU 是否空闲。
+        {reason}，无法确认 GPU 是否空闲。
       </Text>
     );
   }

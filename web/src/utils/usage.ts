@@ -23,12 +23,27 @@ export function gpuLoad(gpu: Gpu): Gpu['load'] {
   return gpu.processes == null ? 'unknown' : (gpu.load ?? 'unknown');
 }
 
+// 新版用 Controller 的单调时钟计时。仅在旧接口上用两个时间戳相减。
+export function idleDurationMs(gpu: Gpu, lastSeen: string) {
+  if (gpuLoad(gpu) !== 'free') return null;
+  if (gpu.load_duration_ms != null) return gpu.load_duration_ms;
+  return gpu.load_since ? Math.max(0, Date.parse(lastSeen) - Date.parse(gpu.load_since)) : null;
+}
+
 export function withoutLiveData(node: Node): Node {
   return {
     ...node,
     processes_at: null,
+    processes_status: 'disconnected',
+    sample_status: 'disconnected',
     host: { ...node.host, networks: [], block_devices: [], io_wait_ratio: null },
-    gpus: node.gpus.map((gpu) => ({ ...gpu, processes: null, load: 'unknown', load_since: null })),
+    gpus: node.gpus.map((gpu) => ({
+      ...gpu,
+      processes: null,
+      load: 'unknown',
+      load_since: null,
+      load_duration_ms: null,
+    })),
   };
 }
 

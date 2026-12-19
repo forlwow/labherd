@@ -178,3 +178,27 @@ func TestRegistry_InvalidGPUData(t *testing.T) {
 		t.Fatal(n)
 	}
 }
+
+func TestRegistry_SampleDiagnostics(t *testing.T) {
+	t.Parallel()
+	r, c := newTestRegistry()
+	s, _ := r.Connect(t.Context(), hello("a", "1"))
+	check := func(sample, processes string) {
+		t.Helper()
+		n := mustGet(t, r, "a")
+		if n.FreshnessSource != "timestamp" || n.SampleStatus != sample || n.ProcessesStatus != processes {
+			t.Fatal(n)
+		}
+	}
+	check("waiting", "waiting")
+	s.RecordBatch(testBatch(1, sampleAt(c.t.Add(10*time.Second))))
+	s.RecordProcesses(&agentv1.ProcessSnapshot{CollectedAt: timestamppb.New(c.t), Unavailable: true})
+	check("future", "failed")
+	c.advance(6 * time.Second)
+	check("fresh", "failed")
+	s.Touch()
+	c.advance(10 * time.Second)
+	check("fresh", "stale")
+	s.Close(nil)
+	check("disconnected", "disconnected")
+}
