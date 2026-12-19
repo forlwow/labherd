@@ -163,9 +163,12 @@ type Hello struct {
 	Gpus []*GpuInfo `protobuf:"bytes,6,rep,name=gpus,proto3" json:"gpus,omitempty"`
 	// 节点 IP，仅用于显示：实验室习惯用 IP 认服务器。
 	// Agent 用 -advertise-ip 手动指定时填写；为空时由 Controller 填入连接的来源地址。
-	Ip            string `protobuf:"bytes,7,opt,name=ip,proto3" json:"ip,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Ip string `protobuf:"bytes,7,opt,name=ip,proto3" json:"ip,omitempty"`
+	// 为 true 时，支持此机制的 Controller 只允许引用本会话有效确认的采样参与实时判定。
+	// 旧 Agent 缺省为 false，沿用采样时间检查。
+	SupportsSampleRef bool `protobuf:"varint,8,opt,name=supports_sample_ref,json=supportsSampleRef,proto3" json:"supports_sample_ref,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *Hello) Reset() {
@@ -245,6 +248,13 @@ func (x *Hello) GetIp() string {
 		return x.Ip
 	}
 	return ""
+}
+
+func (x *Hello) GetSupportsSampleRef() bool {
+	if x != nil {
+		return x.SupportsSampleRef
+	}
+	return false
 }
 
 // HostInfo 是主机不随时间变化的信息。
@@ -527,8 +537,11 @@ type MetricsSample struct {
 	Host *HostMetrics `protobuf:"bytes,2,opt,name=host,proto3" json:"host,omitempty"`
 	// 每张 GPU 一项；没有 GPU 时为空。
 	Gpus []*GpuMetrics `protobuf:"bytes,3,rep,name=gpus,proto3" json:"gpus,omitempty"`
-	// 从本轮定时器触发到采集结束的毫秒数，含调度等待，不含发送时间。旧 Agent 不提供。
-	CollectionMs  *uint64 `protobuf:"varint,4,opt,name=collection_ms,json=collectionMs,proto3,oneof" json:"collection_ms,omitempty"`
+	// 从采样时刻到采集结束的毫秒数，不含发送时间。早期 Agent 含定时器调度等待或不提供。
+	CollectionMs *uint64 `protobuf:"varint,4,opt,name=collection_ms,json=collectionMs,proto3,oneof" json:"collection_ms,omitempty"`
+	// 采集开始前收到的最近一次确认标识。重发时保留原值，禁止用新会话的标识替换。
+	// 旧 Controller 不下发标识时留空。
+	SampleRef     string `protobuf:"bytes,5,opt,name=sample_ref,json=sampleRef,proto3" json:"sample_ref,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -589,6 +602,13 @@ func (x *MetricsSample) GetCollectionMs() uint64 {
 		return *x.CollectionMs
 	}
 	return 0
+}
+
+func (x *MetricsSample) GetSampleRef() string {
+	if x != nil {
+		return x.SampleRef
+	}
+	return ""
 }
 
 // HostMetrics 是主机级指标。
@@ -1088,7 +1108,11 @@ type ProcessSnapshot struct {
 	// 一个进程使用多张 GPU 时，每张 GPU 各一项。
 	Processes []*GpuProcess `protobuf:"bytes,2,rep,name=processes,proto3" json:"processes,omitempty"`
 	// 本次未能取得完整清单。此时不能把空列表当作没有进程。
-	Unavailable   bool `protobuf:"varint,3,opt,name=unavailable,proto3" json:"unavailable,omitempty"`
+	Unavailable bool `protobuf:"varint,3,opt,name=unavailable,proto3" json:"unavailable,omitempty"`
+	// 开始查询进程前收到的最近一次确认标识。旧 Controller 不下发时留空。
+	SampleRef string `protobuf:"bytes,4,opt,name=sample_ref,json=sampleRef,proto3" json:"sample_ref,omitempty"`
+	// 本会话从 1 递增的快照序号，失败快照也递增。旧 Agent 不提供。
+	Seq           uint64 `protobuf:"varint,5,opt,name=seq,proto3" json:"seq,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1142,6 +1166,20 @@ func (x *ProcessSnapshot) GetUnavailable() bool {
 		return x.Unavailable
 	}
 	return false
+}
+
+func (x *ProcessSnapshot) GetSampleRef() string {
+	if x != nil {
+		return x.SampleRef
+	}
+	return ""
+}
+
+func (x *ProcessSnapshot) GetSeq() uint64 {
+	if x != nil {
+		return x.Seq
+	}
+	return 0
 }
 
 // GpuProcess 是一个进程在一张 GPU 上的占用。
@@ -1386,7 +1424,10 @@ type OpenSessionResponse struct {
 	//
 	//	*OpenSessionResponse_HelloAck
 	//	*OpenSessionResponse_MetricsAck
-	Payload       isOpenSessionResponse_Payload `protobuf_oneof:"payload"`
+	Payload isOpenSessionResponse_Payload `protobuf_oneof:"payload"`
+	// 随 HelloAck 和 MetricsAck 下发的不透明标识，只在当前会话短期有效，可重复。
+	// Agent 在采集前保存并随样本回传。与持久化确认序号无关，未协商时留空。
+	SampleRef     string `protobuf:"bytes,3,opt,name=sample_ref,json=sampleRef,proto3" json:"sample_ref,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1444,6 +1485,13 @@ func (x *OpenSessionResponse) GetMetricsAck() *MetricsAck {
 		}
 	}
 	return nil
+}
+
+func (x *OpenSessionResponse) GetSampleRef() string {
+	if x != nil {
+		return x.SampleRef
+	}
+	return ""
 }
 
 type isOpenSessionResponse_Payload interface {
@@ -1577,7 +1625,7 @@ const file_labherd_agent_v1_agent_proto_rawDesc = "" +
 	"\theartbeat\x18\x02 \x01(\v2\x1b.labherd.agent.v1.HeartbeatH\x00R\theartbeat\x12:\n" +
 	"\ametrics\x18\x03 \x01(\v2\x1e.labherd.agent.v1.MetricsBatchH\x00R\ametrics\x12A\n" +
 	"\tprocesses\x18\x04 \x01(\v2!.labherd.agent.v1.ProcessSnapshotH\x00R\tprocessesB\t\n" +
-	"\apayload\"\xf1\x01\n" +
+	"\apayload\"\xa1\x02\n" +
 	"\x05Hello\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12\x1f\n" +
 	"\vinstance_id\x18\x02 \x01(\tR\n" +
@@ -1586,7 +1634,8 @@ const file_labherd_agent_v1_agent_proto_rawDesc = "" +
 	"\ragent_version\x18\x04 \x01(\tR\fagentVersion\x12.\n" +
 	"\x04host\x18\x05 \x01(\v2\x1a.labherd.agent.v1.HostInfoR\x04host\x12-\n" +
 	"\x04gpus\x18\x06 \x03(\v2\x19.labherd.agent.v1.GpuInfoR\x04gpus\x12\x0e\n" +
-	"\x02ip\x18\a \x01(\tR\x02ip\"\xe6\x01\n" +
+	"\x02ip\x18\a \x01(\tR\x02ip\x12.\n" +
+	"\x13supports_sample_ref\x18\b \x01(\bR\x11supportsSampleRef\"\xe6\x01\n" +
 	"\bHostInfo\x12\x0e\n" +
 	"\x02os\x18\x01 \x01(\tR\x02os\x12%\n" +
 	"\x0ekernel_version\x18\x02 \x01(\tR\rkernelVersion\x12\x1b\n" +
@@ -1603,12 +1652,14 @@ const file_labherd_agent_v1_agent_proto_rawDesc = "" +
 	"\x0fpending_batches\x18\x01 \x01(\rR\x0ependingBatches\"[\n" +
 	"\fMetricsBatch\x12\x10\n" +
 	"\x03seq\x18\x01 \x01(\x04R\x03seq\x129\n" +
-	"\asamples\x18\x02 \x03(\v2\x1f.labherd.agent.v1.MetricsSampleR\asamples\"\xef\x01\n" +
+	"\asamples\x18\x02 \x03(\v2\x1f.labherd.agent.v1.MetricsSampleR\asamples\"\x8e\x02\n" +
 	"\rMetricsSample\x12=\n" +
 	"\fcollected_at\x18\x01 \x01(\v2\x1a.google.protobuf.TimestampR\vcollectedAt\x121\n" +
 	"\x04host\x18\x02 \x01(\v2\x1d.labherd.agent.v1.HostMetricsR\x04host\x120\n" +
 	"\x04gpus\x18\x03 \x03(\v2\x1c.labherd.agent.v1.GpuMetricsR\x04gpus\x12(\n" +
-	"\rcollection_ms\x18\x04 \x01(\x04H\x00R\fcollectionMs\x88\x01\x01B\x10\n" +
+	"\rcollection_ms\x18\x04 \x01(\x04H\x00R\fcollectionMs\x88\x01\x01\x12\x1d\n" +
+	"\n" +
+	"sample_ref\x18\x05 \x01(\tR\tsampleRefB\x10\n" +
 	"\x0e_collection_ms\"\x8f\x05\n" +
 	"\vHostMetrics\x122\n" +
 	"\x15cpu_utilization_ratio\x18\x01 \x01(\x01R\x13cpuUtilizationRatio\x12\x14\n" +
@@ -1671,11 +1722,14 @@ const file_labherd_agent_v1_agent_proto_rawDesc = "" +
 	"\x12_utilization_ratioB\x14\n" +
 	"\x12_memory_used_bytesB\x16\n" +
 	"\x14_temperature_celsiusB\x0e\n" +
-	"\f_power_watts\"\xae\x01\n" +
+	"\f_power_watts\"\xdf\x01\n" +
 	"\x0fProcessSnapshot\x12=\n" +
 	"\fcollected_at\x18\x01 \x01(\v2\x1a.google.protobuf.TimestampR\vcollectedAt\x12:\n" +
 	"\tprocesses\x18\x02 \x03(\v2\x1c.labherd.agent.v1.GpuProcessR\tprocesses\x12 \n" +
-	"\vunavailable\x18\x03 \x01(\bR\vunavailable\"\x85\x04\n" +
+	"\vunavailable\x18\x03 \x01(\bR\vunavailable\x12\x1d\n" +
+	"\n" +
+	"sample_ref\x18\x04 \x01(\tR\tsampleRef\x12\x10\n" +
+	"\x03seq\x18\x05 \x01(\x04R\x03seq\"\x85\x04\n" +
 	"\n" +
 	"GpuProcess\x12\x19\n" +
 	"\bgpu_uuid\x18\x01 \x01(\tR\agpuUuid\x12\x10\n" +
@@ -1705,11 +1759,13 @@ const file_labherd_agent_v1_agent_proto_rawDesc = "" +
 	"\x06labels\x18\x05 \x03(\v2'.labherd.agent.v1.Container.LabelsEntryR\x06labels\x1a9\n" +
 	"\vLabelsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x9c\x01\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xbb\x01\n" +
 	"\x13OpenSessionResponse\x129\n" +
 	"\thello_ack\x18\x01 \x01(\v2\x1a.labherd.agent.v1.HelloAckH\x00R\bhelloAck\x12?\n" +
 	"\vmetrics_ack\x18\x02 \x01(\v2\x1c.labherd.agent.v1.MetricsAckH\x00R\n" +
-	"metricsAckB\t\n" +
+	"metricsAck\x12\x1d\n" +
+	"\n" +
+	"sample_ref\x18\x03 \x01(\tR\tsampleRefB\t\n" +
 	"\apayload\"m\n" +
 	"\bHelloAck\x12$\n" +
 	"\x0elast_acked_seq\x18\x01 \x01(\x04R\flastAckedSeq\x12;\n" +
