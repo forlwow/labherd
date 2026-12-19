@@ -282,3 +282,30 @@ func TestPeerIP(t *testing.T) {
 		}
 	}
 }
+
+func TestServer_RefreshesSampleRefWithoutMetrics(t *testing.T) {
+	t.Parallel()
+	ts := startServer(t)
+	stream := ts.open(t)
+	h := helloReq()
+	h.GetHello().SupportsSampleRef = true
+	mustSend(t, stream, h)
+	first := mustRecv(t, stream).GetSampleRef()
+	before, _ := ts.reg.Get("node-1")
+	refresh := mustRecv(t, stream)
+	after, _ := ts.reg.Get("node-1")
+	if first == "" || refresh.GetSampleRef() == "" || first == refresh.GetSampleRef() ||
+		refresh.GetPayload() != nil || before.LastSeenAt != after.LastSeenAt {
+		t.Fatalf("unexpected refresh %v or heartbeat", refresh)
+	}
+	req := metricsReq(1)
+	m := req.GetMetrics().GetSamples()[0]
+	m.SampleRef = refresh.GetSampleRef()
+	m.CollectedAt = timestamppb.New(time.Now().Add(-time.Minute))
+	mustSend(t, stream, req)
+	resp := mustRecv(t, stream)
+	n, _ := ts.reg.Get("node-1")
+	if resp.GetMetricsAck().GetAckedSeq() != 1 || resp.GetSampleRef() == "" || n.LastSample == nil {
+		t.Fatal(resp, n)
+	}
+}

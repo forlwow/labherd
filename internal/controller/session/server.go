@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/peer"
@@ -62,6 +63,7 @@ func (s *Server) serve(
 	// 还没有存储，不知道之前确认到哪里，所以 last_acked_seq 恒为 0。
 	// 按协议，Agent 会因此重发全部缓冲，重复数据由存储层去重。
 	err := stream.Send(&agentv1.OpenSessionResponse{
+		SampleRef: sess.SampleRef(),
 		Payload: &agentv1.OpenSessionResponse_HelloAck{HelloAck: &agentv1.HelloAck{
 			LastAckedSeq: 0,
 			ServerTime:   timestamppb.Now(),
@@ -82,9 +84,24 @@ func (s *Server) serve(
 	reqs := make(chan recvResult)
 	go recvLoop(stream, reqs)
 
+	// 指标暂停或间隔较长时，进程快照仍能独立证明时效。下行消息不刷新在线状态。
+	const refInterval = 2 * time.Second
+	var refresh *time.Timer
+	var tick <-chan time.Time
+	if hello.GetSupportsSampleRef() {
+		refresh = time.NewTimer(refInterval)
+		defer refresh.Stop()
+		tick = refresh.C
+	}
 	for {
 		var r recvResult
 		select {
+		case <-tick:
+			if err := stream.Send(&agentv1.OpenSessionResponse{SampleRef: sess.SampleRef()}); err != nil {
+				return err
+			}
+			refresh.Reset(refInterval)
+			continue
 		case <-ctx.Done():
 			if errors.Is(context.Cause(ctx), registry.ErrSuperseded) {
 				log.Info("session superseded by a newer one")
@@ -112,6 +129,9 @@ func (s *Server) serve(
 		case *agentv1.OpenSessionRequest_Metrics:
 			if err := handleMetrics(stream, sess, log, p.Metrics); err != nil {
 				return err
+			}
+			if refresh != nil {
+				refresh.Reset(refInterval)
 			}
 		case *agentv1.OpenSessionRequest_Processes:
 			sess.RecordProcesses(p.Processes)
@@ -175,6 +195,7 @@ func handleMetrics(
 	log.Debug("metrics received", "seq", batch.GetSeq(), "sample_count", len(batch.GetSamples()))
 
 	return stream.Send(&agentv1.OpenSessionResponse{
+		SampleRef: sess.SampleRef(),
 		Payload: &agentv1.OpenSessionResponse_MetricsAck{MetricsAck: &agentv1.MetricsAck{
 			AckedSeq: batch.GetSeq(),
 		}},
