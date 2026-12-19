@@ -1,6 +1,7 @@
 package api
 
 import (
+	"math"
 	"time"
 
 	agentv1 "github.com/forlwow/labherd/gen/labherd/agent/v1"
@@ -28,10 +29,15 @@ type nodeJSON struct {
 	LastSeenAt     time.Time  `json:"last_seen_at"`
 	DisconnectedAt *time.Time `json:"disconnected_at"`
 	// SampledAt 是最近一次采样的时刻；尚未收到指标时为 null。
-	SampledAt        *time.Time `json:"sampled_at"`
-	SampleReceivedAt *time.Time `json:"sample_received_at"`
-	CollectionMS     *uint64    `json:"collection_ms"`
-	ProcessesAt      *time.Time `json:"processes_at"`
+	SampledAt           *time.Time `json:"sampled_at"`
+	SampleReceivedAt    *time.Time `json:"sample_received_at"`
+	CollectionMS        *uint64    `json:"collection_ms"`
+	ProcessesAt         *time.Time `json:"processes_at"`
+	ProcessesSampledAt  *time.Time `json:"processes_sampled_at"`
+	ProcessesReceivedAt *time.Time `json:"processes_received_at"`
+	FreshnessSource     string     `json:"freshness_source"`
+	SampleStatus        string     `json:"sample_status"`
+	ProcessesStatus     string     `json:"processes_status"`
 
 	Host hostJSON  `json:"host"`
 	GPUs []gpuJSON `json:"gpus"`
@@ -100,6 +106,7 @@ type gpuJSON struct {
 	PowerWatts         *float64      `json:"power_watts"`
 	Load               string        `json:"load"`
 	LoadSince          *time.Time    `json:"load_since"`
+	LoadDurationMS     *int64        `json:"load_duration_ms"`
 	Processes          []processJSON `json:"processes"`
 }
 
@@ -119,14 +126,17 @@ type processJSON struct {
 func toNodeJSON(n registry.Node) nodeJSON {
 	h := n.Host
 	out := nodeJSON{
-		NodeID:       n.NodeID,
-		InstanceID:   n.InstanceID,
-		Hostname:     n.Hostname,
-		AgentVersion: n.AgentVersion,
-		Status:       string(n.Status),
-		ConnectedAt:  n.ConnectedAt,
-		LastSeenAt:   n.LastSeenAt,
-		IP:           n.IP,
+		NodeID:          n.NodeID,
+		InstanceID:      n.InstanceID,
+		Hostname:        n.Hostname,
+		AgentVersion:    n.AgentVersion,
+		Status:          string(n.Status),
+		ConnectedAt:     n.ConnectedAt,
+		LastSeenAt:      n.LastSeenAt,
+		FreshnessSource: n.FreshnessSource,
+		SampleStatus:    n.SampleStatus,
+		ProcessesStatus: n.ProcessesStatus,
+		IP:              n.IP,
 		Host: hostJSON{
 			OS:               h.GetOs(),
 			KernelVersion:    h.GetKernelVersion(),
@@ -162,6 +172,12 @@ func toNodeJSON(n registry.Node) nodeJSON {
 	}
 
 	byGPU := make(map[string][]processJSON)
+	if !n.ProcessesReceivedAt.IsZero() {
+		out.ProcessesReceivedAt = &n.ProcessesReceivedAt
+	}
+	if !n.ProcessesSampledAt.IsZero() {
+		out.ProcessesSampledAt = &n.ProcessesSampledAt
+	}
 	if n.Processes != nil {
 		at := n.Processes.GetCollectedAt().AsTime()
 		out.ProcessesAt = &at
@@ -193,16 +209,26 @@ func toNodeJSON(n registry.Node) nodeJSON {
 		}
 		if state, ok := n.GPUStates[g.GetUuid()]; ok {
 			gj.Load, gj.LoadSince = state.Load, &state.Since
+			// 两个时刻都带有 Controller 的单调时钟读数。浏览器只拿到墙上时间。
+			gj.LoadDurationMS = new(max(0, n.LastSeenAt.Sub(state.Since).Milliseconds()))
 		}
 		if m, ok := gpuMetrics[g.GetUuid()]; ok {
-			gj.UtilizationRatio = m.UtilizationRatio
+			gj.UtilizationRatio = finite(m.UtilizationRatio)
 			gj.MemoryUsedBytes = m.MemoryUsedBytes
-			gj.TemperatureCelsius = m.TemperatureCelsius
-			gj.PowerWatts = m.PowerWatts
+			gj.TemperatureCelsius = finite(m.TemperatureCelsius)
+			gj.PowerWatts = finite(m.PowerWatts)
 		}
 		out.GPUs = append(out.GPUs, gj)
 	}
 	return out
+}
+
+// 单张卡的非有限读数不能让整个节点列表编码失败。
+func finite(v *float64) *float64 {
+	if v != nil && (math.IsNaN(*v) || math.IsInf(*v, 0)) {
+		return nil
+	}
+	return v
 }
 
 // fillHostMetrics 填入采样中的主机指标。

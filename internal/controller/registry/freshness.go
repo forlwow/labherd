@@ -60,3 +60,16 @@ func fresh(start, now time.Time) bool {
 	age := now.Sub(start)
 	return !start.IsZero() && age >= -5*time.Second && age <= sampleTTL
 }
+
+func sampleStatus(start, connected, now time.Time) string {
+	switch {
+	case fresh(start, now):
+		return "fresh"
+	case start.IsZero() && now.Sub(connected) <= sampleTTL:
+		return "waiting"
+	case start.After(now):
+		return "future"
+	default:
+		return "stale"
+	}
+}
