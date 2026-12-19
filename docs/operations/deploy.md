@@ -142,7 +142,7 @@ sudo systemctl enable --now labherd-agent
 
 ## 5. 升级
 
-仓库根目录的 [update.sh](../../update.sh) 按组件更新。先确认变更范围。兼容当前 API 的页面修复只更新网页，后端变更更新 Controller，采集逻辑变更再更新 Agent。网页更新不重启服务，Controller 升级会短暂中断监控，Agent 由 systemd 重新拉起。
+仓库根目录的 [update.sh](../../update.sh) 按组件更新。先确认变更范围。兼容当前 API 的页面修复只更新网页，后端变更更新 Controller，采集逻辑变更再更新 Agent。网页更新不重启服务，Controller 升级会短暂中断监控。Agent 遇到服务暂不可用或资源耗尽会在进程内退避重连，旧版 Agent（至 rc.6）由 systemd 重新拉起。
 
 ### 首次启用和 Controller 升级
 

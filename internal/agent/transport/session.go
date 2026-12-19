@@ -60,8 +60,12 @@ type Config struct {
 // Run 建立一条会话并周期性发送指标，直到 ctx 被取消或会话出错。
 //
 // ctx 被取消时返回 nil；其他情况返回导致会话结束的错误。
-// 断线重连不在这里处理，由调用方决定是否重新调用 Run。
+// 需要跨会话保持序号和退避重连时使用 RunWithRetry。
 func Run(ctx context.Context, cfg Config, log *slog.Logger) error {
+	return runSession(ctx, cfg, log, new(uint64))
+}
+
+func runSession(ctx context.Context, cfg Config, log *slog.Logger, seq *uint64) error {
 	conn, err := grpc.NewClient(cfg.ControllerAddr,
 		grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
@@ -105,7 +109,6 @@ func Run(ctx context.Context, cfg Config, log *slog.Logger) error {
 		defer stop()
 		snapshots = watchProcesses(processCtx, cfg, log)
 	}
-	var seq uint64
 	for {
 		select {
 		case <-ctx.Done():
@@ -123,13 +126,16 @@ func Run(ctx context.Context, cfg Config, log *slog.Logger) error {
 			if err := stream.Send(&agentv1.OpenSessionRequest{
 				Payload: &agentv1.OpenSessionRequest_Processes{Processes: snapshot},
 			}); err != nil {
+				if errors.Is(err, io.EOF) {
+					return <-recvErr
+				}
 				return fmt.Errorf("send processes: %w", err)
 			}
 		case now := <-ticker.C:
-			seq++
+			*seq++
 			sample := cfg.Sampler.Sample(ctx, now)
 			sample.CollectionMs = new(uint64(max(0, time.Since(now).Milliseconds())))
-			if err := stream.Send(metricsBatch(seq, sample)); err != nil {
+			if err := stream.Send(metricsBatch(*seq, sample)); err != nil {
 				// 流断开后 Send 只返回 io.EOF，真正的原因由 Recv 得到。
 				if errors.Is(err, io.EOF) {
 					err = <-recvErr
@@ -141,7 +147,7 @@ func Run(ctx context.Context, cfg Config, log *slog.Logger) error {
 				}
 				return err
 			}
-			logSample(log, seq, sample)
+			logSample(log, *seq, sample)
 		}
 	}
 }
@@ -215,6 +221,9 @@ func handshake(stream agentv1.AgentService_OpenSessionClient, cfg Config, log *s
 
 	// Send 返回 io.EOF 时，这里的 Recv 会拿到真正的错误。
 	resp, err := stream.Recv()
+	if errors.Is(err, io.EOF) {
+		return ErrSessionClosed
+	}
 	if err != nil {
 		return fmt.Errorf("receive hello ack: %w", err)
 	}

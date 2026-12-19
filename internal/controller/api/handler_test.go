@@ -50,7 +50,7 @@ func testNodes() fakeLister {
 				Host: &agentv1.HostMetrics{
 					CpuUtilizationRatio:  0.5,
 					MemoryAvailableBytes: 48 * gib,
-					Disks:                []*agentv1.DiskUsage{{MountPoint: "/", TotalBytes: 100, AvailableBytes: 40}},
+					Disks:                []*agentv1.DiskUsage{{MountPoint: "/", TotalBytes: 100, AvailableBytes: 0}},
 				},
 				Gpus: []*agentv1.GpuMetrics{
 					// GPU-b 读不到温度与功耗。
@@ -105,6 +105,10 @@ func TestHandler_ListNodes(t *testing.T) {
 		t.Errorf("unexpected online node: %v", online)
 	}
 	host := online["host"].(map[string]any)
+	disks := host["disks"].([]any)
+	if len(disks) != 1 || disks[0].(map[string]any)["available_bytes"] != float64(0) {
+		t.Fatalf("full disk missing or reported as unknown: %v", disks)
+	}
 	// 已用内存 = 64 GiB - 48 GiB。
 	if host["memory_used_bytes"] != float64(16<<30) || host["cpu_utilization_ratio"] != 0.5 {
 		t.Errorf("unexpected host: %v", host)

@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -29,6 +30,8 @@ type fakeController struct {
 	ended chan error
 	// closeAfter > 0 时，收到这么多个批次后主动结束会话。
 	closeAfter int
+	// rejectNext 模拟 Controller 收到批次后因磁盘写满拒收并关闭流。
+	rejectNext atomic.Bool
 }
 
 func (f *fakeController) OpenSession(stream agentv1.AgentService_OpenSessionServer) error {
@@ -61,6 +64,9 @@ func (f *fakeController) OpenSession(stream agentv1.AgentService_OpenSessionServ
 			continue
 		}
 		f.batches <- batch
+		if f.rejectNext.Swap(false) {
+			return status.Error(codes.ResourceExhausted, "storage full")
+		}
 		err = stream.Send(&agentv1.OpenSessionResponse{
 			Payload: &agentv1.OpenSessionResponse_MetricsAck{MetricsAck: &agentv1.MetricsAck{
 				AckedSeq: batch.GetSeq(),
@@ -179,6 +185,41 @@ func TestRun_ReturnsErrSessionClosedWhenControllerEnds(t *testing.T) {
 	err := waitResult(t, runAsync(t.Context(), testConfig(addr)))
 	if !errors.Is(err, ErrSessionClosed) {
 		t.Errorf("err = %v, want ErrSessionClosed", err)
+	}
+}
+
+func TestRunWithRetry_StorageRecovers(t *testing.T) {
+	t.Parallel()
+	f := newFake(0)
+	f.rejectNext.Store(true)
+	cfg := testConfig(startFake(t, f))
+	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- RunWithRetry(ctx, cfg, slog.New(slog.DiscardHandler)) }()
+	var lastSeq uint64
+	for range 2 {
+		select {
+		case hello := <-f.hellos:
+			if hello.GetInstanceId() != cfg.InstanceID {
+				t.Fatalf("instance changed: %v", hello)
+			}
+		case err := <-done:
+			t.Fatalf("agent stopped before registration: %v", err)
+		}
+		select {
+		case batch := <-f.batches:
+			if batch.GetSeq() <= lastSeq {
+				t.Fatalf("seq %d after %d", batch.GetSeq(), lastSeq)
+			}
+			lastSeq = batch.GetSeq()
+		case err := <-done:
+			t.Fatalf("agent stopped before sending: %v", err)
+		}
+	}
+	cancel()
+	if err := waitResult(t, done); err != nil {
+		t.Fatal(err)
 	}
 }
 
