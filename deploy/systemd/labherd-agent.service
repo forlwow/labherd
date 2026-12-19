@@ -12,7 +12,7 @@ User=labherd
 Group=labherd
 EnvironmentFile=/etc/labherd/agent.env
 ExecStart=/usr/local/bin/labherd-agent -controller ${LABHERD_CONTROLLER_ADDR} $LABHERD_AGENT_ARGS
-# 与 Controller 断开后 Agent 会退出，由 systemd 重新拉起（Agent 内置退避重连之前的过渡做法）
+# Controller 暂不可用或拒收时 Agent 自行退避重连。进程退出时仍由 systemd 重新拉起。
 Restart=always
 RestartSec=5
 NoNewPrivileges=yes

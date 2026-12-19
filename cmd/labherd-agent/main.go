@@ -122,7 +122,7 @@ func run(output io.Writer) error {
 		"excluded_mounts", excluded,
 	)
 
-	if err := transport.Run(ctx, cfg, log); err != nil {
+	if err := transport.RunWithRetry(ctx, cfg, log); err != nil {
 		return err
 	}
 	log.Info("agent stopped")
