@@ -266,6 +266,10 @@ func receive(stream agentv1.AgentService_OpenSessionClient, log *slog.Logger, la
 		case *agentv1.OpenSessionResponse_MetricsAck:
 			latest.Store(resp)
 			log.Debug("metrics acked", "acked_seq", p.MetricsAck.GetAckedSeq())
+		case nil:
+			if resp.GetSampleRef() != "" {
+				latest.Store(resp)
+			}
 		case *agentv1.OpenSessionResponse_HelloAck:
 			log.Warn("unexpected hello ack ignored")
 		default:

@@ -1426,6 +1426,7 @@ type OpenSessionResponse struct {
 	//	*OpenSessionResponse_MetricsAck
 	Payload isOpenSessionResponse_Payload `protobuf_oneof:"payload"`
 	// 随 HelloAck 和 MetricsAck 下发的不透明标识，只在当前会话短期有效，可重复。
+	// 指标确认间隔较长时也会单独发送，此时 payload 为空，不确认任何指标批次。
 	// Agent 在采集前保存并随样本回传。与持久化确认序号无关，未协商时留空。
 	SampleRef     string `protobuf:"bytes,3,opt,name=sample_ref,json=sampleRef,proto3" json:"sample_ref,omitempty"`
 	unknownFields protoimpl.UnknownFields
