@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"os"
@@ -18,17 +19,25 @@ import (
 	agentv1 "github.com/forlwow/labherd/gen/labherd/agent/v1"
 	"github.com/forlwow/labherd/internal/agent/collector"
 	"github.com/forlwow/labherd/internal/agent/transport"
+	"github.com/forlwow/labherd/internal/common/logging"
 	"github.com/forlwow/labherd/internal/common/version"
 )
 
 func main() {
-	if err := run(); err != nil {
+	// 日志接收端关闭 stderr 管道时，写入失败不能终止服务。
+	signal.Ignore(syscall.SIGPIPE)
+	output := logging.New(os.Stderr)
+	err := run(output)
+	if err != nil {
 		slog.Error("agent exited", "err", err)
+	}
+	output.Stop()
+	if err != nil {
 		os.Exit(1)
 	}
 }
 
-func run() error {
+func run(output io.Writer) error {
 	hostname, err := os.Hostname()
 	if err != nil {
 		return fmt.Errorf("get hostname: %w", err)
@@ -58,7 +67,7 @@ func run() error {
 	if err := level.UnmarshalText([]byte(*logLevel)); err != nil {
 		return fmt.Errorf("parse log level: %w", err)
 	}
-	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
+	log := slog.New(slog.NewTextHandler(output, &slog.HandlerOptions{Level: level}))
 	slog.SetDefault(log)
 
 	hostInfo, err := collector.ReadHostInfo()

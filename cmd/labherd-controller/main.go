@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -17,6 +18,7 @@ import (
 	"google.golang.org/grpc"
 
 	agentv1 "github.com/forlwow/labherd/gen/labherd/agent/v1"
+	"github.com/forlwow/labherd/internal/common/logging"
 	"github.com/forlwow/labherd/internal/common/version"
 	"github.com/forlwow/labherd/internal/controller/api"
 	"github.com/forlwow/labherd/internal/controller/registry"
@@ -26,13 +28,20 @@ import (
 )
 
 func main() {
-	if err := run(); err != nil {
+	// 日志接收端关闭 stderr 管道时，写入失败不能终止服务。
+	signal.Ignore(syscall.SIGPIPE)
+	output := logging.New(os.Stderr)
+	err := run(output)
+	if err != nil {
 		slog.Error("controller exited", "err", err)
+	}
+	output.Stop()
+	if err != nil {
 		os.Exit(1)
 	}
 }
 
-func run() error {
+func run(output io.Writer) error {
 	listenAddr := flag.String("listen", ":9090", "gRPC listen address for agents")
 	httpAddr := flag.String("http-listen", ":8080", "HTTP listen address for the web UI and API")
 	lostTimeout := flag.Duration("lost-timeout", 10*time.Second, "mark a node lost after this long without messages")
@@ -48,7 +57,7 @@ func run() error {
 	if err := level.UnmarshalText([]byte(*logLevel)); err != nil {
 		return fmt.Errorf("parse log level: %w", err)
 	}
-	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
+	log := slog.New(slog.NewTextHandler(output, &slog.HandlerOptions{Level: level}))
 	slog.SetDefault(log)
 
 	ui, hasUI := web.Dist()
