@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"syscall"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -70,6 +71,44 @@ func TestNewHost_FailsWithoutProcStat(t *testing.T) {
 	t.Parallel()
 	if _, err := newHost(fstest.MapFS{}, fakeStatfs, nil); err == nil {
 		t.Error("want error, got nil")
+	}
+}
+
+func TestHost_FullDiskAndRecovery(t *testing.T) {
+	t.Parallel()
+	var failure error
+	var available uint64
+	h, err := newHost(fakeRoot(), func(path string) (diskSpace, error) {
+		if path == "/data" {
+			return diskSpace{totalBytes: 1000, availableBytes: available}, failure
+		}
+		return diskSpace{totalBytes: 2000, availableBytes: 500}, nil
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range []struct {
+		free uint64
+		err  error
+	}{
+		{400, nil}, {0, nil}, {0, syscall.ENOSPC}, {0, syscall.EDQUOT}, {250, nil},
+	} {
+		available, failure = step.free, step.err
+		s := &agentv1.MetricsSample{}
+		if err := h.Collect(t.Context(), s); !errors.Is(err, failure) {
+			t.Fatalf("collect = %v, want %v", err, failure)
+		}
+		disks := s.GetHost().GetDisks()
+		if s.GetHost().GetLoad1() != 0.5 || len(disks) == 0 || disks[0].GetAvailableBytes() != 500 {
+			t.Fatalf("unaffected metrics lost: %v", s)
+		}
+		if failure != nil {
+			if len(disks) != 1 {
+				t.Fatalf("failed mount retained: %v", disks)
+			}
+		} else if len(disks) != 2 || disks[1].GetMountPoint() != "/data" || disks[1].GetAvailableBytes() != available {
+			t.Fatalf("want /data with %d free, got %v", available, disks)
+		}
 	}
 }
 
