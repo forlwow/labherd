@@ -56,6 +56,8 @@ type Node struct {
 	SampleReceivedAt time.Time
 	// Processes 仅在当前会话有完整且未过期的快照时提供。
 	Processes *agentv1.ProcessSnapshot
+	// ProcessesReceivedAt 包括采集失败的快照，不随指标或心跳更新。
+	ProcessesReceivedAt time.Time
 	// GPUStates 按 UUID 索引。缺失表示无法判断。
 	GPUStates map[string]GPUState
 }
@@ -74,11 +76,13 @@ type Registry struct {
 type entry struct {
 	node Node // Status 字段不使用，读取时由 status 计算
 
-	lastSeq   uint64 // 最近一次接受的指标批次序号，作用域为 Agent 实例。
-	sessionID uint64 // 当前会话的编号，用于识别已被取代的旧会话
-	connected bool
-	cleanExit bool
-	cancel    context.CancelCauseFunc
+	lastSeq       uint64 // 最近一次接受的指标批次序号，作用域为 Agent 实例。
+	sampleFrom    time.Time
+	processesFrom time.Time
+	sessionID     uint64 // 当前会话的编号，用于识别已被取代的旧会话
+	connected     bool
+	cleanExit     bool
+	cancel        context.CancelCauseFunc
 }
 
 // New 返回空的注册表。会话超过 timeout 没有收到消息时，节点视为失联。
@@ -93,6 +97,7 @@ func New(timeout time.Duration) *Registry {
 // Session 是注册表中的一条会话。会话结束时必须调用 Close。
 type Session struct {
 	r      *Registry
+	refs   *sampleRefs
 	nodeID string
 	id     uint64
 	cancel context.CancelCauseFunc
@@ -146,7 +151,15 @@ func (r *Registry) Connect(parent context.Context, hello *agentv1.Hello) (*Sessi
 	e.cleanExit = false
 	e.cancel = cancel
 
-	return &Session{r: r, nodeID: hello.GetNodeId(), id: r.nextID, cancel: cancel}, ctx
+	s := &Session{r: r, nodeID: hello.GetNodeId(), id: r.nextID, cancel: cancel}
+	e.processesFrom = time.Time{}
+	e.sampleFrom = time.Time{}
+	if hello.GetSupportsSampleRef() {
+		s.refs = &sampleRefs{}
+	} else if lastSample != nil && lastSample.GetSampleRef() == "" {
+		e.sampleFrom = lastSample.GetCollectedAt().AsTime()
+	}
+	return s, ctx
 }
 
 // Touch 记录收到了该会话的一条消息。
@@ -164,28 +177,37 @@ func (s *Session) RecordBatch(batch *agentv1.MetricsBatch) {
 		return
 	}
 	sample := samples[len(samples)-1]
-	if !sample.GetCollectedAt().IsValid() {
-		return
-	}
 	s.update(func(e *entry, now time.Time) {
 		e.node.LastSeenAt = now
 		last := e.node.LastSample
 		seq := batch.GetSeq()
-		if seq != 0 && seq <= e.lastSeq {
+		if (seq != 0 || s.refs != nil) && seq <= e.lastSeq {
 			return
 		}
-		if last != nil && !sample.GetCollectedAt().AsTime().After(last.GetCollectedAt().AsTime()) {
+		start := s.sampleStart(sample.GetSampleRef(), sample.GetCollectedAt())
+		if s.refs != nil && !fresh(start, now) {
+			return
+		}
+		if !sample.GetCollectedAt().IsValid() {
+			e.sampleFrom = time.Time{}
+			e.node.GPUStates = nil
+			return
+		}
+		if s.refs == nil && last != nil && !sample.GetCollectedAt().AsTime().After(last.GetCollectedAt().AsTime()) {
 			// 缺少有效序号时只能按时间排序。已编号的新样本回拨后必须重新确认进程。
 			if seq == 0 {
 				return
 			}
 			e.node.Processes = nil
+			e.node.ProcessesReceivedAt = time.Time{}
+			e.processesFrom = time.Time{}
 			e.node.GPUStates = nil
 		}
 		if seq > 0 {
 			e.lastSeq = seq
 		}
 		e.expireGPUStates(now)
+		e.sampleFrom = start
 		e.node.LastSample = sample
 		e.node.SampleReceivedAt = now
 		e.updateGPUStates(now)
@@ -213,7 +235,11 @@ func (s *Session) update(fn func(e *entry, now time.Time)) {
 	if !ok || e.sessionID != s.id || !e.connected {
 		return
 	}
-	fn(e, r.now())
+	now := r.now()
+	if now.Sub(e.node.LastSeenAt) > r.timeout {
+		e.node.GPUStates = nil
+	}
+	fn(e, now)
 }
 
 // List 返回所有节点，按 NodeID 排序。
@@ -253,10 +279,10 @@ func (r *Registry) view(e *entry, now time.Time) Node {
 	default:
 		n.Status = StatusLost
 	}
-	if n.Status != StatusOnline || !fresh(n.Processes.GetCollectedAt(), now) || n.Processes.GetUnavailable() {
+	if n.Status != StatusOnline || !fresh(e.processesFrom, now) || n.Processes.GetUnavailable() {
 		n.Processes = nil
 	}
-	if n.Processes == nil || !fresh(n.LastSample.GetCollectedAt(), now) {
+	if n.Processes == nil || !fresh(e.sampleFrom, now) {
 		n.GPUStates = nil
 	}
 	return n

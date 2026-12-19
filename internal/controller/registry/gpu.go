@@ -1,9 +1,8 @@
 package registry
 
 import (
+	"math"
 	"time"
-
-	"google.golang.org/protobuf/types/known/timestamppb"
 
 	agentv1 "github.com/forlwow/labherd/gen/labherd/agent/v1"
 )
@@ -14,24 +13,32 @@ type GPUState struct {
 	Since time.Time
 }
 
-// 快照每 5 秒采集一次，超过三个周期或时间明显超前时不再判空闲。
-func fresh(ts *timestamppb.Timestamp, now time.Time) bool {
-	if !ts.IsValid() {
-		return false
-	}
-	age := now.Sub(ts.AsTime())
-	return age >= -5*time.Second && age <= 15*time.Second
-}
-
 // RecordProcesses 替换整个快照，空列表清除旧进程，失败快照使空闲判断立即失效。
 func (s *Session) RecordProcesses(snapshot *agentv1.ProcessSnapshot) {
 	s.update(func(e *entry, now time.Time) {
 		e.node.LastSeenAt = now
 		last := e.node.Processes
-		if last != nil && snapshot.GetCollectedAt().AsTime().Before(last.GetCollectedAt().AsTime()) {
+		ts := snapshot.GetCollectedAt()
+		start := s.sampleStart(snapshot.GetSampleRef(), ts)
+		if s.refs != nil {
+			if snapshot.GetSeq() <= last.GetSeq() || !fresh(start, now) {
+				return
+			}
+		} else if last != nil && ts.IsValid() {
+			// 相同时刻只允许失败撤销成功，重发成功不能覆盖失败。
+			order := ts.AsTime().Compare(last.GetCollectedAt().AsTime())
+			if order < 0 || (order == 0 && (!snapshot.GetUnavailable() || last.GetUnavailable())) {
+				return
+			}
+		}
+		if !ts.IsValid() {
+			e.processesFrom = time.Time{}
+			e.node.GPUStates = nil
 			return
 		}
 		e.expireGPUStates(now)
+		e.processesFrom = start
+		e.node.ProcessesReceivedAt = now
 		e.node.Processes = snapshot
 		e.updateGPUStates(now)
 	})
@@ -39,14 +46,14 @@ func (s *Session) RecordProcesses(snapshot *agentv1.ProcessSnapshot) {
 
 // 收到新消息前检查上一轮是否中断，避免把长时间无数据计为空闲。
 func (e *entry) expireGPUStates(now time.Time) {
-	if !fresh(e.node.LastSample.GetCollectedAt(), now) || !fresh(e.node.Processes.GetCollectedAt(), now) {
+	if !fresh(e.sampleFrom, now) || !fresh(e.processesFrom, now) {
 		e.node.GPUStates = nil
 	}
 }
 
 func (e *entry) updateGPUStates(now time.Time) {
 	n := &e.node
-	if !fresh(n.LastSample.GetCollectedAt(), now) || !fresh(n.Processes.GetCollectedAt(), now) || n.Processes.GetUnavailable() {
+	if !fresh(e.sampleFrom, now) || !fresh(e.processesFrom, now) || n.Processes.GetUnavailable() {
 		n.GPUStates = nil
 		return
 	}
@@ -67,8 +74,11 @@ func (e *entry) updateGPUStates(now time.Time) {
 		if total[id] == 0 || g.UtilizationRatio == nil || g.MemoryUsedBytes == nil {
 			continue
 		}
-		mem := float64(g.GetMemoryUsedBytes()) / float64(total[id])
 		util := g.GetUtilizationRatio()
+		if math.IsNaN(util) || util < 0 || util > 1 || g.GetMemoryUsedBytes() > total[id] {
+			continue
+		}
+		mem := float64(g.GetMemoryUsedBytes()) / float64(total[id])
 		load := "partial"
 		switch {
 		case computing[id] && util < 0.1:
