@@ -1,0 +1,46 @@
+.wrap {
+  overflow-wrap: anywhere;
+}
+
+.env {
+  max-width: 100%;
+}
+
+.details {
+  margin-top: var(--mantine-spacing-sm);
+  font-size: var(--mantine-font-size-sm);
+}
+
+.details summary,
+.references summary {
+  width: fit-content;
+  cursor: pointer;
+  color: var(--mantine-color-anchor);
+}
+
+.details dl {
+  margin: var(--mantine-spacing-sm) 0 0;
+  padding-top: var(--mantine-spacing-xs);
+  border-top: 1px solid var(--mantine-color-default-border);
+}
+
+.details dl div {
+  display: grid;
+  grid-template-columns: 5.5rem minmax(0, 1fr);
+  column-gap: var(--mantine-spacing-xs);
+  padding-block: 3px;
+}
+
+.details dt {
+  color: var(--mantine-color-dimmed);
+}
+
+.details dd {
+  margin: 0;
+  font-family: var(--mantine-font-family-monospace);
+  white-space: pre-wrap;
+}
+
+.references {
+  font-size: var(--mantine-font-size-sm);
+}

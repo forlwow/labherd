@@ -15,7 +15,7 @@ func TestWithReleases_SwitchAndFallback(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = root.Close() }()
-	h := WithReleases(root, ".", Handler(testFS(), true))
+	h := WithReleases(root, ".", testFS())
 	check := func(url, body, source string) {
 		t.Helper()
 		rec := get(t, h, http.MethodGet, url)
@@ -47,7 +47,7 @@ func TestWithReleases_SwitchAndFallback(t *testing.T) {
 	if rec.Body.String() != "second" {
 		t.Fatalf("stale index after switch: code=%d body=%q", rec.Code, rec.Body)
 	}
-	other := WithReleases(root, "other", Handler(testFS(), true))
+	other := WithReleases(root, "other", testFS())
 	if got := get(t, other, http.MethodGet, "/").Body.String(); got != "<html>app</html>" {
 		t.Fatalf("different controller version served %q", got)
 	}
@@ -62,6 +62,10 @@ func TestWithReleases_SwitchAndFallback(t *testing.T) {
 	must(root.Remove("second/index.html"))
 	check("/", "<html>app</html>", "embedded")
 	must(root.Remove("current"))
+	must(root.WriteFile("first/assets/app-1a2b.js", []byte("older"), 0o600))
+	check("/", "<html>app</html>", "embedded")
+	check("/assets/app-1a2b.js", "console.log(1)", "embedded")
+	check("/assets/first.js", "first", "previous")
 	must(os.Symlink(filepath.Join(base, "first"), filepath.Join(base, "current")))
 	check("/", "<html>app</html>", "embedded")
 }

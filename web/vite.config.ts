@@ -7,6 +7,8 @@ const controller = process.env.LABHERD_CONTROLLER_HTTP ?? 'http://localhost:8080
 
 export default defineConfig({
   plugins: [react()],
+  // Keep Vite's output graph independent of the checksums collected from disk.
+  build: { manifest: 'vite-assets.json' },
   server: {
     proxy: {
       '/api': controller,

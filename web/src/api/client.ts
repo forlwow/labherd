@@ -11,8 +11,11 @@ export class ApiError extends Error {
   }
 }
 
-async function getJSON<T>(path: string, signal?: AbortSignal): Promise<T> {
-  const resp = await fetch(path, { signal, headers: { Accept: 'application/json' } });
+export async function requestJSON<T>(path: string, options: RequestInit): Promise<T> {
+  const resp = await fetch(path, {
+    ...options,
+    headers: { Accept: 'application/json', ...options.headers },
+  });
   if (!resp.ok) {
     let message = `${resp.status} ${resp.statusText}`;
     try {
@@ -27,10 +30,10 @@ async function getJSON<T>(path: string, signal?: AbortSignal): Promise<T> {
 }
 
 export async function fetchNodes(signal?: AbortSignal): Promise<Node[]> {
-  const body = await getJSON<NodeListResponse>('/api/v1/nodes', signal);
+  const body = await requestJSON<NodeListResponse>('/api/v1/nodes', { signal });
   return body.nodes;
 }
 
 export function fetchNode(nodeId: string, signal?: AbortSignal): Promise<Node> {
-  return getJSON<Node>(`/api/v1/nodes/${encodeURIComponent(nodeId)}`, signal);
+  return requestJSON<Node>(`/api/v1/nodes/${encodeURIComponent(nodeId)}`, { signal });
 }

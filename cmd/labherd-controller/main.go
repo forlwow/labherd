@@ -98,7 +98,7 @@ func run(output io.Writer) error {
 			return fmt.Errorf("open web directory: %w", err)
 		}
 		defer func() { _ = root.Close() }()
-		pages = webui.WithReleases(root, version.Version, pages)
+		pages = webui.WithReleases(root, version.Version, ui)
 	}
 
 	// 两个端口都先监听：任何一个被占用时直接退出，而不是启动一半。

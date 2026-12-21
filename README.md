@@ -4,7 +4,7 @@ LabHerd：实验室服务器资源监控与调度系统。
 
 ## 功能
 
-通过只读网页或 [个人 CLI](docs/components/cli.md) 查看节点、GPU 和各盘余量。CLI 还可以用个人账号核对目标机的执行条件。
+网页默认免登录查看节点、GPU 和各盘余量。启用[个人工作区](docs/components/workspace.md)后，可登录管理自己的项目。[个人 CLI](docs/components/cli.md) 还可以用个人账号核对目标机的执行条件。
 
 ## 架构
 

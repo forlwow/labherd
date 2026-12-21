@@ -174,7 +174,9 @@ git pull --ff-only
 LABHERD_SSH=ssh.exe ./update.sh web user@server /srv/labherd
 ```
 
-脚本构建当前工作区（含未提交的前端改动），只发送 `web/dist`。部署机无需 Node.js。脚本解压并检查入口资源，原子切换目录，然后通过 HTTP 比对网页与资源内容。检查失败则恢复原指向。成功后刷新浏览器。涉及新 API 时请先升级 Controller。
+脚本构建当前工作区（含未提交的前端改动），只发送 `web/dist`。部署机无需 Node.js。开发机和部署机请同步使用新版脚本。涉及新 API 时请先升级 Controller。
+
+构建会生成两份清单。`vite-assets.json` 记录 Vite 应输出的脚本、样式和依赖，`labherd-assets.json` 记录产物的 SHA-256，包括按需加载的项目页和图标。打包前、解压后和切回上一版前都要核对清单。切换目录后，通过 HTTP 逐项比对内容和来源，发现来自其他版本的替代资源也会回滚。早期没有清单的内嵌页和回退目标仍按入口检查。成功后刷新浏览器。
 
 ```bash
 # 以下命令在部署机仓库根目录运行

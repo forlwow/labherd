@@ -10,6 +10,15 @@ afterEach(() => {
   window.localStorage.clear();
 });
 
+// 会话查询与节点轮询独立，不能消耗为下一次节点采样准备的响应。
+function stubPolling(nodeRequest: () => Promise<Response>) {
+  vi.stubGlobal('fetch', (url: string) =>
+    url === '/api/v1/workspace/session'
+      ? Promise.resolve(Response.json({ enabled: false, user: null }))
+      : nodeRequest(),
+  );
+}
+
 describe('NodeDetailPage', () => {
   it('shows host info, gpus and all disks', async () => {
     const fetchMock = vi.fn().mockResolvedValue(Response.json(makeNode()));
@@ -105,7 +114,7 @@ it('recovers on the next poll after a temporary 404 without retrying immediately
     .mockResolvedValueOnce(Response.json(makeNode()))
     .mockResolvedValueOnce(Response.json({ error: 'node not found' }, { status: 404 }))
     .mockResolvedValueOnce(Response.json(makeNode({ ip: '10.0.0.8' })));
-  vi.stubGlobal('fetch', fetchMock);
+  stubPolling(fetchMock);
   renderRoute('/nodes/gpu-01');
   const advance = async (ms: number) => {
     await act(async () => {
@@ -198,8 +207,7 @@ it('keeps a valid skewed snapshot and marks expired metrics on the next poll', a
     gpus: [makeGpu(0, 0, 0)],
   });
   const stale = { ...node, sample_status: 'stale', gpus: [{ ...node.gpus[0], load: 'unknown' }] };
-  vi.stubGlobal(
-    'fetch',
+  stubPolling(
     vi.fn().mockResolvedValueOnce(Response.json(node)).mockResolvedValueOnce(Response.json(stale)),
   );
   renderRoute('/nodes/gpu-01');

@@ -1,6 +1,7 @@
 package webui
 
 import (
+	"io/fs"
 	"net/http"
 	"os"
 	"path"
@@ -9,15 +10,17 @@ import (
 
 // WithReleases 每次请求重新解析 current，在原子切换目录后立即提供新页面。
 // 仅允许读取选中的构建目录，禁止通过软链接访问挂载点外的文件。
-func WithReleases(root *os.Root, version string, embedded http.Handler) http.Handler {
+func WithReleases(root *os.Root, version string, files fs.FS) http.Handler {
+	embedded := Handler(files, files != nil)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		name := strings.TrimPrefix(path.Clean("/"+r.URL.Path), "/")
 		asset := strings.HasPrefix(name, "assets/")
 		if serveRelease(w, r, root, version+"/current", name, asset) {
 			return
 		}
-		// 切换前刚拿到旧 HTML 的浏览器仍需加载旧的哈希资源。
-		if asset && serveRelease(w, r, root, version+"/previous", name, true) {
+		// 切回内嵌页面后，同名资源也要来自内嵌构建。旧标签页仍可
+		// 从 previous 加载只在上一版出现的哈希资源。
+		if asset && (files == nil || !isFile(files, name)) && serveRelease(w, r, root, version+"/previous", name, true) {
 			return
 		}
 		w.Header().Set("X-LabHerd-Web", "embedded")

@@ -2,6 +2,7 @@
 
 import argparse
 import fcntl
+import hashlib
 import io
 import json
 import os
@@ -22,6 +23,8 @@ ENV = Path(".env")
 VERSION = re.compile(r"v\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?")
 SETTING = re.compile(r"^LABHERD_VERSION=([^\s#]+)", re.M)
 HTTP = build_opener(ProxyHandler({}))
+MANIFEST = "labherd-assets.json"
+VITE_MANIFEST = "vite-assets.json"
 
 
 def compose(*args):
@@ -90,16 +93,76 @@ def assets(html):
     return paths
 
 
+def valid_file(name):
+    return re.fullmatch(r"(?:assets/)?[a-zA-Z0-9_][a-zA-Z0-9_.-]*", name) and ".." not in name
+
+
+def read_manifest(raw, html):
+    files = json.loads(raw)
+    if not isinstance(files, dict) or MANIFEST in files or any(
+            not valid_file(key) or not isinstance(value, str) or not re.fullmatch("[0-9a-f]{64}", value)
+            for key, value in files.items()):
+        raise ValueError("网页文件清单无效")
+    if VITE_MANIFEST not in files or MANIFEST.encode() not in html or files.get("index.html") != hashlib.sha256(html).hexdigest() or any(
+            path[1:] not in files for path in assets(html)):
+        raise ValueError("网页入口与文件清单不一致")
+    return files
+
+
+def check_outputs(raw, files):
+    # A file may have disappeared before the checksum list was created.
+    graph = json.loads(raw)
+    if not isinstance(graph, dict) or "index.html" not in graph:
+        raise ValueError("缺少 Vite 网页入口")
+    for chunk in graph.values():
+        if not isinstance(chunk, dict) or not isinstance(chunk.get("file"), str) or chunk["file"] not in files:
+            raise ValueError("网页清单缺少 Vite 构建产物")
+        for key in ("imports", "dynamicImports", "css", "assets"):
+            refs = chunk.get(key, [])
+            expected = graph if key in ("imports", "dynamicImports") else files
+            if not isinstance(refs, list) or any(not isinstance(ref, str) or ref not in expected for ref in refs):
+                raise ValueError("网页清单缺少 Vite 构建依赖")
+
+
+def verify_build(folder):
+    files = read_manifest((folder / MANIFEST).read_bytes(), (folder / "index.html").read_bytes())
+    paths = list(folder.rglob("*"))
+    if any(p.is_symlink() for p in paths):
+        raise ValueError("网页构建中不允许符号链接")
+    if {p.relative_to(folder).as_posix() for p in paths if p.is_file()} != set(files) | {MANIFEST}:
+        raise ValueError("网页文件缺失或包含清单外的文件，请重新构建")
+    for name, digest in files.items():
+        if hashlib.sha256((folder / name).read_bytes()).hexdigest() != digest:
+            raise ValueError(f"网页文件校验失败 {name}")
+    check_outputs((folder / VITE_MANIFEST).read_bytes(), files)
+
+
 def check(url, release=None):
     if not isinstance(json.loads(get(url + "/api/v1/nodes")[0])["nodes"], list):
         raise ValueError("节点 API 不可用")
     html, source = get(url + "/")
     if release and (source != "current" or html != (release / "index.html").read_bytes()):
         raise ValueError("线上页面与目标构建不一致")
-    for path in assets(html):
-        data, origin = get(url + path)
-        if not data or (release and (origin != "current" or data != (release / path[1:]).read_bytes())):
-            raise ValueError(f"资源校验失败 {path}")
+    if MANIFEST.encode() in html or (release and (release / MANIFEST).exists()):
+        raw, origin = get(url + "/" + MANIFEST)
+        if origin != source or (release and raw != (release / MANIFEST).read_bytes()):
+            raise ValueError("线上文件清单与目标构建不一致")
+        files = read_manifest(raw, html)
+    else:
+        # Old embedded builds and earlier rollback targets predate the manifest.
+        files = {path[1:]: None for path in assets(html)}
+    for name, digest in files.items():
+        if name == "index.html":
+            continue
+        data, origin = get(url + "/" + name)
+        # Pre-manifest Controllers looked up hashed assets in previous first,
+        # even when restoring the embedded page. Keep their entry-only check.
+        legacy_reset = not release and digest is None and source == "embedded" and origin == "previous"
+        if (not data or (origin != source and not legacy_reset) or (digest and hashlib.sha256(data).hexdigest() != digest)
+                or (release and data != (release / name).read_bytes())):
+            raise ValueError(f"资源校验失败 {name}")
+        if name == VITE_MANIFEST:
+            check_outputs(data, files)
     return source
 
 
@@ -185,6 +248,7 @@ def upgrade(args, old, url, image):
 
 def pack():
     dist = DEPLOY.parent / "web/dist"
+    verify_build(dist)
     # 完成打包后再发送，接收端用 ZIP 目录和 CRC 检测截断。
     data = io.BytesIO()
     with ZipFile(data, "w", ZIP_DEFLATED) as archive:
@@ -199,13 +263,14 @@ def pack():
 
 def unpack(folder):
     with ZipFile(io.BytesIO(sys.stdin.buffer.read())) as archive:
-        for name in archive.namelist():
-            if not re.fullmatch(r"(?:assets/)?[\w.-]+", name) or name.startswith(".") or ".." in name:
+        names = archive.namelist()
+        if len(names) != len(set(names)) or MANIFEST not in names:
+            raise ValueError("网页更新包缺少文件清单或包含重名文件，请使用新版脚本重新构建")
+        for name in names:
+            if not valid_file(name):
                 raise ValueError(f"不支持的网页文件 {name}")
         archive.extractall(folder)
-    for path in assets((folder / "index.html").read_bytes()):
-        if not (folder / path[1:]).stat().st_size:
-            raise ValueError(f"缺少资源 {path}")
+    verify_build(folder)
     for path in [folder, *folder.rglob("*")]:
         path.chmod(0o755 if path.is_dir() else 0o644)
 
@@ -235,6 +300,15 @@ def web(command, base, url, image):
         print("当前已使用内嵌页面")
         return
     target = last if command == "web-rollback" else None
+    if target:
+        if Path(target).name != target or target in (".", "..") or (base / target).is_symlink():
+            raise ValueError("网页回滚目录无效")
+        folder = base / target
+        html = (folder / "index.html").read_bytes()
+        if (folder / MANIFEST).exists() or (folder / VITE_MANIFEST).exists() or MANIFEST.encode() in html:
+            verify_build(folder)
+        else:
+            assets(html)
     if command == "web-install":
         folder = Path(tempfile.mkdtemp(prefix="release-", dir=base))
         try:
