@@ -7,12 +7,14 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
 from urllib.request import build_opener, ProxyHandler
+from urllib.error import HTTPError
 from zipfile import ZipFile, ZIP_DEFLATED, BadZipFile
 
 DEPLOY = Path(__file__).resolve().parent
@@ -32,7 +34,48 @@ def endpoint():
     host, port = address.rsplit(":", 1)
     if host in ("", "0.0.0.0", "[::]"):
         host = "127.0.0.1"
-    return f"http://{host}:{int(port)}", service["image"]
+    return f"http://{host}:{int(port)}", service["image"], service.get("environment", {}).get("LABHERD_DATABASE_URL")
+
+
+def workspace_check(url, database_url):
+    """Use the running Controller's own database configuration and migration set."""
+    try:
+        enabled = json.loads(get(url + "/api/v1/workspace/session")[0])["enabled"]
+    except HTTPError as exc:
+        exc.close()
+        if exc.code != 404:
+            raise
+        enabled = False  # Older monitoring-only Controller.
+    if enabled is False and not database_url:
+        print("个人工作区未启用")
+        return
+    if enabled is not True or not database_url:
+        raise ValueError("工作区配置与运行状态不一致，请检查数据库配置和 Controller 版本")
+    try:
+        # Compare locally. Never include the database URL in arguments or diagnostics.
+        cid = compose("ps", "-q", "controller")
+        env = subprocess.check_output(
+            ["docker", "inspect", "-f", "{{json .Config.Env}}", cid], text=True, timeout=5)
+        if "LABHERD_DATABASE_URL=" + database_url not in json.loads(env):
+            raise ValueError("运行中的 Controller 数据库配置与 Compose 不一致，请核对配置并重建容器")
+        probe = subprocess.run(
+            ["docker", "compose", "exec", "-T", "controller", "/usr/local/bin/labherd-controller",
+             "-workspace", "check"], capture_output=True, text=True, timeout=12)
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError("工作区检查超时，请检查数据库连接和容器状态") from exc
+    except subprocess.CalledProcessError as exc:
+        raise ValueError("无法读取 Controller 容器配置，请检查容器状态") from exc
+    status = probe.stdout.strip()
+    if status == "ready" and probe.returncode == 0:
+        print("个人工作区检查通过，数据库连接、迁移和事务试写正常")
+        return
+    messages = {
+        "disabled": "运行中的 Controller 未启用工作区",
+        "migration_required": "工作区需要迁移或修复表结构，请先备份并核对版本",
+        "unavailable": "工作区无法连接或访问数据库，请检查配置和数据库状态",
+        "write_failed": "工作区试写失败，请检查磁盘空间、配额和数据库权限",
+    }
+    raise ValueError(messages.get(status, "无法确认工作区状态，请检查 Controller 版本和容器状态"))
 
 
 def get(url):
@@ -79,6 +122,36 @@ def running_image(cid):
     return subprocess.check_output(["docker", "inspect", "-f", "{{.Config.Image}}", cid], text=True).strip()
 
 
+def save_config(path, content, validate=False):
+    # 从创建起只允许部署用户读取，包括升级回滚时使用的备份。
+    file = tempfile.NamedTemporaryFile(dir=".", prefix=".update-", mode="w", delete=False)
+    staged = Path(file.name)
+    try:
+        with file:
+            file.write(content)
+            file.flush()
+            os.fsync(file.fileno())
+        if validate:
+            compose("--env-file", str(staged), "config", "--quiet")
+        staged.replace(path)
+    finally:
+        staged.unlink(missing_ok=True)
+
+
+def workspace_config(old):
+    keys = ("COMPOSE_FILE", "LABHERD_DB_ADMIN_PASSWORD", "LABHERD_DB_PASSWORD")
+    for key in keys:
+        if key in os.environ or re.search(rf"^\s*(?:export\s+)?{key}\s*[=:]", old, re.M):
+            raise ValueError(f"{key} 已设置，请保留原配置和数据库密码")
+    if ENV.is_symlink():
+        raise ValueError("请在实际 .env 文件所在目录手动配置工作区")
+    config = (old.rstrip("\n") + "\n\nCOMPOSE_FILE=compose.yaml:workspace.yaml\n"
+              f"LABHERD_DB_ADMIN_PASSWORD={secrets.token_hex(32)}\n"
+              f"LABHERD_DB_PASSWORD={secrets.token_hex(32)}\n")
+    save_config(ENV, config, validate=True)
+    print("工作区配置已写入 .env，尚未启动数据库或重建 Controller")
+
+
 def upgrade(args, old, url, image):
     if not VERSION.fullmatch(args.version):
         raise ValueError("请指定具体版本，例如 v0.1.0-rc.5")
@@ -97,12 +170,9 @@ def upgrade(args, old, url, image):
     subprocess.run(["docker", "image", "inspect", image, target], check=True, stdout=subprocess.DEVNULL)
     Path("web").mkdir(exist_ok=True)
     backup = Path(".update-backup")
-    staged = Path(".update-env")
-    shutil.copy2(ENV, backup)
-    shutil.copy2(ENV, staged)
-    staged.write_text(SETTING.sub("LABHERD_VERSION=" + args.version, old))
+    save_config(backup, old)
+    save_config(ENV, SETTING.sub("LABHERD_VERSION=" + args.version, old))
     try:
-        staged.replace(ENV)
         start(url, target)
     except BaseException:
         print("升级失败，正在恢复原配置和镜像", file=sys.stderr)
@@ -195,6 +265,8 @@ def web(command, base, url, image):
 def main():
     parser = argparse.ArgumentParser(prog="./update.sh", description="组件更新。开发机用 ./update.sh web 用户@主机 [远端目录]，Agent 用 ./update.sh agent 版本 [-K]")
     commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("workspace-config", help="首次启用工作区时生成本机 .env 配置，不启动服务")
+    commands.add_parser("workspace-check", help="检查当前工作区的配置、数据库迁移和试写")
     controller = commands.add_parser("controller", help="按版本升级或回退 Controller")
     controller.add_argument("version")
     controller.add_argument("--local", action="store_true", help="使用已加载的本地镜像")
@@ -214,11 +286,22 @@ def main():
         if len(versions) != 1 or not VERSION.fullmatch(versions[0]):
             raise ValueError("请在 .env 中设置唯一的 LABHERD_VERSION=vX.Y.Z，可带预发布后缀")
         os.environ.pop("LABHERD_VERSION", None)
-        url, image = endpoint()
+        if args.command == "workspace-config":
+            workspace_config(old)
+            return
+        url, image, database_url = endpoint()
         if not image.endswith(":" + versions[0]):
             raise ValueError("Compose 镜像与 .env 不一致")
         if args.command == "controller":
             upgrade(args, old, url, image)
+            # Optional workspace failures must not roll back working monitoring.
+            if database_url:
+                try:
+                    workspace_check(url, database_url)
+                except (OSError, ValueError, KeyError) as exc:
+                    raise SystemExit(f"监控检查通过，已保留当前 Controller。个人工作区检查失败，{exc}") from exc
+        elif args.command == "workspace-check":
+            workspace_check(url, database_url)
         else:
             web(args.command, Path("web") / versions[0], url, image)
 

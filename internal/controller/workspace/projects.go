@@ -1,12 +1,18 @@
 package workspace
 
 import (
+	"context"
 	"errors"
+	"net/http"
 	"path"
 	"regexp"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // The browser can supply project metadata, never an owner, account or runner.
@@ -21,6 +27,12 @@ type projectInput struct {
 	Command       string  `json:"command"`
 	Archived      bool    `json:"archived"`
 	Revision      int64   `json:"revision"`
+}
+
+type project struct {
+	projectInput
+	ID        string    `json:"id"`
+	UpdatedAt time.Time `json:"updated_at"`
 }
 
 func validText(value string, maxLen int) bool {
@@ -86,7 +98,196 @@ func (p *projectInput) validate() string {
 var (
 	idPattern       = regexp.MustCompile(`^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$`)
 	errStale        = errors.New("stale revision")
+	errArchived     = errors.New("cannot link archived resource")
+	errMissingLink  = errors.New("resource not available")
+	errLegacy       = errors.New("missing resource selection")
 	errOutputSource = errors.New("输出目录不能等于或包含源码目录")
 	errDataSource   = errors.New("数据集目录不能等于或包含源码目录")
 	errDataOutput   = errors.New("数据集目录和输出目录不能相同或相互包含")
 )
+
+// Keep resolved names and paths in responses for existing clients. Linked
+// projects store only the identifier, so an edit to a resource is visible everywhere.
+const projectFields = `name, source_path,
+    COALESCE((SELECT e.name FROM environments e WHERE e.user_id=projects.user_id AND e.id=projects.environment_id), environment),
+    COALESCE((SELECT d.path FROM datasets d WHERE d.user_id=projects.user_id AND d.id=projects.dataset_id), dataset_path),
+    output_path, command, archived, revision, id, updated_at,
+    COALESCE(environment_id::text,''), COALESCE(dataset_id::text,'')`
+
+func readProject(row pgx.Row) (project, error) {
+	var p project
+	err := row.Scan(&p.Name, &p.SourcePath, &p.Environment, &p.DatasetPath,
+		&p.OutputPath, &p.Command, &p.Archived, &p.Revision, &p.ID, &p.UpdatedAt, &p.EnvironmentID, &p.DatasetID)
+	return p, err
+}
+
+func listProjects(ctx context.Context, db rowsQuerier, userID string) ([]project, error) {
+	rows, err := db.Query(ctx, "SELECT "+projectFields+" FROM projects WHERE user_id=$1 ORDER BY archived, updated_at DESC, id", userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []project{}
+	for rows.Next() {
+		p, err := readProject(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+type projectList struct {
+	Projects     []project  `json:"projects"`
+	Environments []resource `json:"environments"`
+	Datasets     []resource `json:"datasets"`
+}
+
+func (s *Store) list(ctx context.Context, userID string) (projectList, error) {
+	var result projectList
+	// All three lists describe one snapshot, including archived projects and resources.
+	opts := pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}
+	err := pgx.BeginTxFunc(ctx, s.db, opts, func(tx pgx.Tx) error {
+		var err error
+		result.Projects, err = listProjects(ctx, tx, userID)
+		if err != nil {
+			return err
+		}
+		result.Environments, err = listResources(ctx, tx, userID, environments)
+		if err != nil {
+			return err
+		}
+		result.Datasets, err = listResources(ctx, tx, userID, datasets)
+		return err
+	})
+	return result, err
+}
+
+func resolveLink(ctx context.Context, tx pgx.Tx, userID string, kind resourceKind, previous string, selected *string, manual string) (string, error) {
+	if selected == nil {
+		// An old editor must not silently detach resources it cannot display.
+		if previous != "" {
+			return "", errLegacy
+		}
+		return manual, nil
+	}
+	if *selected == "" || (*selected == previous && kind == environments) {
+		return manual, nil
+	}
+	// A concurrent archive must serialize with a new link. Keep existing links intact.
+	query := "SELECT archived, name FROM environments WHERE user_id=$1 AND id=$2 FOR SHARE"
+	if kind == datasets {
+		// Recheck unchanged references too. A shared dataset can move while a
+		// project is being edited. Serialize with the dataset path update.
+		query = "SELECT archived, path FROM datasets WHERE user_id=$1 AND id=$2 FOR SHARE"
+	}
+	var archived bool
+	var dir string
+	err := tx.QueryRow(ctx, query, userID, *selected).Scan(&archived, &dir)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", errMissingLink
+	}
+	if err != nil {
+		return "", err
+	}
+	if archived && *selected != previous {
+		return "", errArchived
+	}
+	return dir, nil
+}
+
+func (s *Store) save(ctx context.Context, userID, id string, p projectInput) (project, error) {
+	var saved project
+	opts := pgx.TxOptions{IsoLevel: pgx.ReadCommitted}
+	err := pgx.BeginTxFunc(ctx, s.db, opts, func(tx pgx.Tx) error {
+		var previousEnv, previousData string
+		if id != "" {
+			var rev int64
+			if err := tx.QueryRow(ctx, `SELECT revision,COALESCE(environment_id::text,''),COALESCE(dataset_id::text,'')
+                FROM projects WHERE user_id=$1 AND id=$2 FOR UPDATE`, userID, id).
+				Scan(&rev, &previousEnv, &previousData); err != nil {
+				return err
+			}
+			if p.Revision != rev {
+				return errStale
+			}
+		}
+		if _, err := resolveLink(ctx, tx, userID, environments, previousEnv, p.EnvironmentID, p.Environment); err != nil {
+			return err
+		}
+		dataPath, err := resolveLink(ctx, tx, userID, datasets, previousData, p.DatasetID, p.DatasetPath)
+		if err != nil {
+			return err
+		}
+		if err := pathConflict(p.SourcePath, dataPath, p.OutputPath); err != nil {
+			return err
+		}
+		args := []any{userID, p.Name, p.SourcePath, p.Environment, p.DatasetPath, p.OutputPath, p.Command, p.EnvironmentID, p.DatasetID}
+		var row pgx.Row
+		if id == "" {
+			row = tx.QueryRow(ctx, `INSERT INTO projects
+                (user_id,name,source_path,environment,dataset_path,output_path,command,environment_id,dataset_id)
+                VALUES ($1,$2,$3,$4,$5,$6,$7,NULLIF($8,'')::uuid,NULLIF($9,'')::uuid) RETURNING `+projectFields, args...)
+		} else {
+			args = append(args, id, p.Archived, p.Revision)
+			row = tx.QueryRow(ctx, `UPDATE projects SET name=$2,source_path=$3,environment=$4,dataset_path=$5,
+                output_path=$6,command=$7,environment_id=NULLIF($8,'')::uuid,dataset_id=NULLIF($9,'')::uuid,
+                archived=$11,revision=revision+1,updated_at=now()
+                WHERE user_id=$1 AND id=$10 AND revision=$12 RETURNING `+projectFields, args...)
+		}
+		saved, err = readProject(row)
+		return err
+	})
+	return saved, err
+}
+
+func (h *handler) projects(w http.ResponseWriter, r *http.Request, userID string) {
+	if r.Method == http.MethodGet || r.Method == http.MethodHead {
+		list, err := h.store.list(r.Context(), userID)
+		if err != nil {
+			h.unavailable(w, err)
+			return
+		}
+		respond(w, http.StatusOK, list)
+		return
+	}
+	h.saveProject(w, r, userID)
+}
+
+func (h *handler) saveProject(w http.ResponseWriter, r *http.Request, userID string) {
+	id := r.PathValue("id")
+	var input projectInput
+	if !decode(r, &input) || !validRevision(id, input.Revision, input.Archived) {
+		fail(w, http.StatusBadRequest, "项目请求格式不正确")
+		return
+	}
+	if message := input.validate(); message != "" {
+		fail(w, http.StatusBadRequest, message)
+		return
+	}
+	p, err := h.store.save(r.Context(), userID, id, input)
+	var pgErr *pgconn.PgError
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		fail(w, http.StatusNotFound, "项目不存在")
+	case errors.Is(err, errMissingLink):
+		fail(w, http.StatusNotFound, "所选环境或数据集不存在")
+	case errors.Is(err, errOutputSource), errors.Is(err, errDataSource), errors.Is(err, errDataOutput):
+		fail(w, http.StatusBadRequest, err.Error())
+	case errors.Is(err, errArchived):
+		fail(w, http.StatusConflict, "所选资源已归档，请恢复后再选择")
+	case errors.Is(err, errLegacy):
+		fail(w, http.StatusConflict, "请刷新至新版工作区后再编辑关联资源的项目")
+	case errors.Is(err, errStale):
+		fail(w, http.StatusConflict, "项目已被更新，请重新打开后再修改")
+	case errors.As(err, &pgErr) && pgErr.Code == "23505":
+		fail(w, http.StatusConflict, "已有同名项目，请检查已归档项目或更换名称")
+	case err != nil:
+		h.unavailable(w, err)
+	case id == "":
+		respond(w, http.StatusCreated, p)
+	default:
+		respond(w, http.StatusOK, p)
+	}
+}

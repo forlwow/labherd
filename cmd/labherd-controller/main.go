@@ -48,7 +48,7 @@ func run(output io.Writer) error {
 	lostTimeout := flag.Duration("lost-timeout", 10*time.Second, "mark a node lost after this long without messages")
 	logLevel := flag.String("log-level", "info", "log level: debug, info, warn, error")
 	showVersion := flag.Bool("version", false, "show version and exit")
-	action := flag.String("workspace", "", "local maintenance: migrate, create-user, reset-password, disable-user, enable-user")
+	action := flag.String("workspace", "", "local maintenance: check, migrate, create-user, reset-password, disable-user, enable-user")
 	username := flag.String("username", "", "workspace account for maintenance")
 	role := flag.String("role", "user", "new account role: user or viewer")
 	flag.Parse()
@@ -65,6 +65,9 @@ func run(output io.Writer) error {
 	slog.SetDefault(log)
 
 	var store *workspace.Store
+	if *action == "check" {
+		return checkWorkspace(os.Getenv("LABHERD_DATABASE_URL"))
+	}
 	if url := os.Getenv("LABHERD_DATABASE_URL"); url != "" || *action != "" {
 		var err error
 		store, err = workspace.Open(url)
@@ -164,5 +167,24 @@ func run(output io.Writer) error {
 		return fmt.Errorf("serve grpc: %w", err)
 	}
 	log.Info("controller stopped")
+	return nil
+}
+
+func checkWorkspace(url string) error {
+	if url == "" {
+		fmt.Println("disabled")
+		return nil
+	}
+	status := "unavailable"
+	if store, err := workspace.Open(url); err == nil {
+		defer store.Close()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		status = store.Check(ctx)
+	}
+	fmt.Println(status)
+	if status != "ready" {
+		return errors.New("workspace check failed")
+	}
 	return nil
 }

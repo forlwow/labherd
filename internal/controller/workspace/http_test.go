@@ -14,7 +14,7 @@ import (
 func TestHandler_MonitorOnly(t *testing.T) {
 	t.Parallel()
 	h := Handler(nil, slog.New(slog.DiscardHandler))
-	for _, endpoint := range []string{"session", "environments", "datasets", "login", "logout"} {
+	for _, endpoint := range []string{"session", "projects", "environments", "datasets", "login", "logout"} {
 		w := httptest.NewRecorder()
 		method := http.MethodGet
 		if endpoint == "login" || endpoint == "logout" {
@@ -49,6 +49,7 @@ func TestHandler_RejectsUnsafeRequests(t *testing.T) {
 		{"login", "", "workspace", "application/json", `{}{}`, 400},
 		{"login", "", "workspace", "application/json", strings.Repeat(" ", 17000) + "{}", 400},
 		{"logout", "http://example.com:99", "workspace", "application/json", "{}", 403},
+		{"projects", "http://example.com", "workspace", "application/json", "{}", 401},
 		{"datasets", "http://example.com", "workspace", "application/json", "{}", 401},
 		{"environments", "http://example.com", "workspace", "application/json", "{}", 401},
 		{"datasets", "http://other.invalid", "workspace", "application/json", "{}", 403},

@@ -5,6 +5,7 @@
 | 组件 | 部署位置 | 方式 | 来源 |
 |---|---|---|---|
 | Controller（含网页） | 一台所有 GPU 服务器都能访问的机器 | Docker Compose | `ghcr.io/forlwow/labherd-controller:<版本>` |
+| PostgreSQL（个人工作区可选） | Controller 同机 | Docker Compose | `postgres:17-alpine` |
 | Agent | 每台 GPU 服务器 | systemd，由 Ansible 批量安装 | GitHub Releases 中的 `labherd-agent-linux-amd64` |
 | 个人 CLI（可选） | 发起检查的开发机 | 个人账号直接运行 | GitHub Releases 中的 `labherd-linux-amd64`，见 [CLI 手册](../components/cli.md) |
 
@@ -17,7 +18,7 @@ Agent 不放进容器：它要读取宿主机的 `/proc`、磁盘挂载和 `nvid
 | 9090/tcp | Agent → Controller | gRPC 双向流 |
 | 8080/tcp | 浏览器 → Controller | 网页与 HTTP 接口 |
 
-> M1 没有登录和传输加密，只能部署在实验室内网。
+> 监控默认免登录。网页通过 HTTP 传输，只向可信内网开放。启用工作区后，网页密码、会话和项目内容在传输中仍未加密。请使用独立密码。
 
 ## 2. 发版
 
@@ -55,7 +56,9 @@ docker compose logs -f   # 看到 listening 日志即启动成功
 
 浏览器打开 `http://<Controller IP>:8080`。
 
-Compose 使用宿主机网络，以便 Controller 看到 Agent 的真实源 IP。如果机器上有防火墙，放行 9090 与 8080。
+Controller 使用宿主机网络，以便看到 Agent 的真实源 IP。防火墙只需向 Agent 放行 9090，向可信终端放行 8080。
+
+需要网页登录和项目管理时，使用完整仓库，按[个人工作区手册](../components/workspace.md)配置数据库、迁移和建号。数据库只映射本机回环端口。保持默认监控模式无需数据库。
 
 **拉不到镜像时**（校园网访问 ghcr 慢或中断）：在能访问的机器上中转。
 
@@ -156,6 +159,8 @@ git pull --ff-only
 ```
 
 首次从旧版迁移需升级到支持外部网页的镜像并使用新版 Compose 文件。脚本先拉取目标镜像，备份配置到 `deploy/compose/.update-backup`，原子替换版本号，只重建 Controller。脚本核对容器镜像、节点 API 响应、HTML 和入口资源，启动或检查失败时自动恢复原配置和本地旧镜像。检查通过后还需等 Agent 重新上线，按第 6 节确认节点数。重复指定运行版本只做检查。
+
+启用工作区后，升级前请先按[工作区手册](../components/workspace.md#备份和升级)备份和迁移。监控与网页通过检查后，脚本单独验证工作区。仅工作区检查失败时返回非零退出码并保留正常的监控服务，排除故障后可运行 `./update.sh workspace-check` 复查。
 
 手动回退时将目标换成旧版本。原镜像仍在本机或按第 3 节离线导入后，可直接运行 `./update.sh controller v0.1.0-rc.4 --local`。不要在升级期间清理旧镜像。没有完整仓库时仍可手工编辑 `.env` 并执行 `docker compose pull controller && docker compose up -d controller`。
 

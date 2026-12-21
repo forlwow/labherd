@@ -1,7 +1,139 @@
 # 个人工作区
 
-监控默认免登录。个人工作区按需使用 PostgreSQL 保存资料。
+监控默认免登录。启用工作区后，网页右上角会显示“登录”。普通账号在“我的项目”中管理自己的项目、Conda 环境和数据集。只读账号只能看监控。账号不会获得 Linux、SSH 或 Docker 权限。
+
+**网页使用内网 HTTP，密码、会话和项目内容在传输中可能被窃听或篡改。** 仅向可信网段开放。请为网页单独设置密码，不要复用服务器密码，也不要在项目中保存令牌、私钥或其他凭据。
+
+## 首次启用
+
+只在 Controller 主机执行。先按[部署手册](../operations/deploy.md)安装支持工作区的 Controller 和配套网页。以下命令假定在完整仓库根目录，使用 Bash、Python 3、Docker Compose v2，已有 `deploy/compose/.env` 且其中填写了具体的镜像版本。只看监控可以跳过整节。Agent 无需升级或安装 PostgreSQL。
+
+**第一步，准备数据库。** 以下配置命令只需运行一次。它保留镜像版本和已有监听参数，生成两个独立的随机密码，将 `.env` 权限设为 `600`。遇到已有的工作区密码或自定义 `COMPOSE_FILE` 时会停止。已经配置过的机器从 `cd deploy/compose` 继续。
+
+```bash
+./update.sh workspace-config
+cd deploy/compose
+docker compose config --quiet
+docker compose pull postgres
+docker compose up -d --wait postgres
+docker compose run --rm --no-deps -T controller -workspace migrate
+```
+
+每步成功后再继续。额外的 [Compose 文件](../../deploy/compose/workspace.yaml)将 PostgreSQL 17 端口绑定到 `127.0.0.1:15432`。端口冲突时在 `.env` 中设置 `LABHERD_DB_PORT`。数据保存在命名卷 `workspace_data`。[PostgreSQL 官方镜像](https://hub.docker.com/_/postgres)仅在空卷上运行[初始化脚本](../../deploy/compose/init-workspace.sh)，为 Controller 创建普通数据库角色和专用 schema。已有卷请保留原密码，修改环境变量不会修改库内密码。
+
+**第二步，创建首个账号。** 将 `researcher` 换成自己的网页用户名。终端输入一行独立密码，长度为 12～72 字节。密码通过标准输入传递。没有默认账号，也没有公开注册入口。
+
+```bash
+(
+  set -euo pipefail
+  IFS= read -r -s -p '网页密码 ' web_password
+  printf '\n'
+  printf '%s\n' "$web_password" | docker compose run --rm --no-deps -T controller \
+    -workspace create-user -username researcher -role user
+)
+```
+
+用户名区分大小写，长度为 1～48 个字符，可用英文字母、数字、下划线、点和短横线。首字符限字母、数字或下划线。需要只读账号时将角色改为 `viewer`。
+
+**第三步，应用配置并验证。** 重建 Controller 会短暂中断监控。Agent 会自动重连。以下命令使用默认端口。
+
+```bash
+docker compose up -d --no-deps controller
+curl -fsS --retry 5 --retry-connrefused http://127.0.0.1:8080/api/v1/workspace/session
+curl -fsS http://127.0.0.1:8080/api/v1/nodes
+../../update.sh workspace-check
+```
+
+匿名请求返回 `{"enabled":true,"user":null}` 只表示入口已启用。打开原监控页，确认设备重新上线。登录后新建一个项目并刷新页面，确认项目保留。退出后直接访问 `/projects` 应提示登录。
+
+## 项目与可复用资源
+
+例如，两个实验使用相同的 Conda 环境和训练图片，只需登记一次。
+
+1. 打开“我的项目 → 环境”，新建环境并填写开发机上的 Conda 环境名，例如 `vision-cu12`。可在说明中记录 Python 和 PyTorch 版本。
+2. 在“数据集”中新建一条记录，填写名称和目录，例如 `训练图片` 和 `/data/datasets/images`。
+3. 在“项目”中新建或编辑项目。填写名称和源码目录，从下拉框选择环境和数据集，再保存。另一个项目可直接选择同一组资源。每个项目可选一个环境和一个数据集，两项均可留空。
+
+也可以在项目编辑器中点“＋ 新建”。新资源保存后自动选中，项目草稿保留。即使随后取消项目编辑，已保存的资源仍可复用。
+
+**草稿只在当前页面内存中。** 编辑项目、环境和数据集时，只有提交相应表单才会发送该表单的内容。浏览器离线或暂时无法确认会话时隐藏个人内容，重连并确认同一账号后可继续编辑，不会自动提交。取消、刷新、离开项目页、会话失效、权限被拒绝或切换账号都会丢弃草稿。
+
+保存成功后若列表刷新失败，页面保留已确认的更改，可稍后重试刷新。提交过程中断线且未收到响应时，请先核实列表再决定是否重试。
+
+使用项目卡片上的“复制”可预填新项目。副本保留源码目录、启动命令、手填值和仍可选的资源关联，清空输出目录及已归档的资源关联。请核对项目名称、输出目录和命令中的硬编码路径，再点“保存项目”。不会复制实际文件。
+
+**修改前先看关联项目。** 展开资源卡片可查看关联项目，包括已归档的项目。更改环境名或数据集目录后，所有关联项目都会读到新值。只想修改一个项目时，在该项目中改选“手动填写，仅用于此项目”，会带入当前值，保存后独立维护。选“暂不设置”可清空该项。归档资源后，原有项目保留关联，其他项目须等资源恢复后才能选择它。每个账号下，同一类记录的名称须唯一，归档后仍保留名称。
+
+目录按开发机上的 Linux 绝对路径填写，例如 `/data/projects/vision`，不要填写根目录、尾部斜杠或 `..`。实验配置、CUDA 算子源码和可选的预训练权重可放在源码目录中。实验结果和检查点使用同一输出目录。输出目录和单行启动命令可选。Controller 只登记信息，不读取或同步文件、安装环境或启动训练。
+
+源码目录下可以有各自独立的 `datasets/` 和 `outputs/` 子目录。数据集和输出目录不能重合或相互包含，也不能等于或包含源码目录。更改共享数据集的路径时，所有关联项目都要满足这些条件，包括已归档的项目。检查只比较路径中的目录名，无法判断开发机上的符号链接或实际挂载。
+
+旧的归档项目如果有目录冲突，可以点“修正并恢复”。修改路径后点“保存并恢复”，即可沿用原项目和已有的资源关联。
+
+## 工作区检查
+
+在部署机仓库根目录运行 `./update.sh workspace-check`。脚本核对入口状态、Compose 与运行容器的数据库配置，并在 Controller 容器内执行 `-workspace check`。直接运行二进制时使用 `./bin/labherd-controller -workspace check`，传入服务使用的数据库环境变量。
+
+检查会核对迁移记录与读取所需的表和列，在一个独立事务内试写账号、会话、项目、环境与数据集，随后回滚。不会自动迁移或保存测试记录。试写只反映检查时的状态，无法保证后续写入或磁盘容量。
+
+| 诊断结果 | 含义 |
+|---|---|
+| `disabled` | 未配置工作区，仅监控 |
+| `ready` | 连接、迁移记录、读取所需列、试写和回滚通过 |
+| `unavailable` | 无法访问数据库或检查超时 |
+| `migration_required` | 缺少迁移、表或列，核对备份和版本后处理 |
+| `write_failed` | 试写失败，检查磁盘空间、配额和权限 |
+
+后面三种状态返回非零退出码。检查不会让正在运行的监控退出。通过 Compose 启用工作区时，升级 Controller 后自动检查，失败时保留已通过监控检查的版本，修复后单独重试。旧镜像可能没有检查命令，回退到只读版本时请一并核对 Compose 配置。
+
+## 账号维护
+
+会话有效期为 12 小时，每个账号最多保留 8 个。退出只撤销当前会话。重置密码、停用或重新启用会撤销该账号所有会话，保留项目。在 `deploy/compose` 下，重置密码可复用建号命令，将 `create-user` 改为 `reset-password`，去掉 `-role user`。停用或启用时按需选一条执行。
+
+```bash
+docker compose run --rm --no-deps -T controller -workspace disable-user -username researcher
+docker compose run --rm --no-deps -T controller -workspace enable-user -username researcher
+```
+
+## 备份和升级
+
+在 `deploy/compose` 下备份到仓库外的可用磁盘。备份包含项目资料和密码摘要，排除已登录会话。将备份、`.env` 和 `.update-backup` 视为敏感文件。不要分享 `docker compose config` 的完整输出。
+
+```bash
+(
+  set -euo pipefail
+  umask 077
+  backup="$HOME/labherd-$(date +%Y%m%d-%H%M%S).dump"
+  docker compose exec -T postgres pg_dump -U postgres -d labherd \
+    --exclude-table-data=workspace.sessions -Fc > "$backup"
+  docker compose exec -T postgres pg_restore -l < "$backup" >/dev/null
+  printf '备份已写入 %s\n' "$backup"
+)
+```
+
+恢复演练使用单独的空数据库，确保已创建 `workspace` 角色。使用 `pg_restore --exit-on-error` 恢复后核对项目和用户数、会话表为空。切换到新库时还需设置该库的角色搜索路径，参考初始化脚本。不要在生产卷上运行 `docker compose down -v` 或直接执行删除表的回退脚本。
+
+日常升级沿用仓库根目录的 `./update.sh controller <版本>`。脚本只更新 Controller，不迁移数据库。已启用工作区的旧版本首次升级到可复用资源时，需要执行 [0002 迁移](../../migrations/0002_project_resources.up.sql)。原项目的手填环境名和数据集目录保持原样，不自动按名称或路径关联。需要复用时，在项目编辑器中选已有资源或用“＋ 新建”登记当前值，再保存项目。
+
+备份完成后，从仓库根目录执行以下命令。输入包含新迁移的已发布版本，使用该版本的 Controller 执行迁移，成功后再切换服务。首次启用时按上面的“首次启用”操作即可。
+
+```bash
+(
+  set -euo pipefail
+  read -r -p '目标 Controller 版本 ' target
+  test -n "$target"
+  cd deploy/compose
+  LABHERD_VERSION="$target" docker compose pull controller
+  LABHERD_VERSION="$target" docker compose run --rm --no-deps -T controller -workspace migrate
+  cd ../..
+  ./update.sh controller "$target"
+)
+```
+
+重复迁移会跳过已应用的脚本。回退镜像不会撤销表结构变更。故障处理见[运行手册](../operations/runbook.md#个人工作区不可用)。
 
 ## 本机开发
 
-直接运行二进制时，给维护命令和服务进程提供同一个 `LABHERD_DATABASE_URL`，指向独立开发库，数据库角色须能在目标 schema 中建表。使用 `./bin/labherd-controller -workspace migrate` ，通过 `-workspace create-user -username researcher -role user` 从标准输入读取独立密码并创建账号，再正常启动 Controller。未提供连接串时只启用监控。设计依据见 [ADR 0011](../adr/0011-personal-workspace.md)。
+直接运行二进制时，给维护命令和服务进程提供同一个 `LABHERD_DATABASE_URL`，指向独立开发库，数据库角色须能在目标 schema 中建表。使用 `./bin/labherd-controller -workspace migrate` 和上述账号参数，再正常启动 Controller。未提供连接串时只启用监控。设计依据见 [ADR 0011](../adr/0011-personal-workspace.md)。
+
+本地 CI 在有 Docker 和已缓存的 `postgres:17-alpine` 时使用一次性数据库。运行 `LABHERD_REQUIRE_POSTGRES_TEST=1 make ci` 可要求必须执行数据库验收。测试不会连接部署库。
