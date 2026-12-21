@@ -1,6 +1,6 @@
 # 0004. 前端 API 使用 connect-go，与 Agent 共用 proto
 
-- 状态：推迟（M1 使用 net/http + JSON）
+- 状态为推迟。M1 使用 net/http + JSON，工作区沿用该方案的理由见 [ADR 0011 提案](0011-personal-workspace.md)。
 - 日期：2026-09-23，2026-11-05 更新
 
 ## 背景

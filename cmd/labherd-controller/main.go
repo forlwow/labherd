@@ -24,6 +24,7 @@ import (
 	"github.com/forlwow/labherd/internal/controller/registry"
 	"github.com/forlwow/labherd/internal/controller/session"
 	"github.com/forlwow/labherd/internal/controller/webui"
+	"github.com/forlwow/labherd/internal/controller/workspace"
 	"github.com/forlwow/labherd/web"
 )
 
@@ -47,6 +48,9 @@ func run(output io.Writer) error {
 	lostTimeout := flag.Duration("lost-timeout", 10*time.Second, "mark a node lost after this long without messages")
 	logLevel := flag.String("log-level", "info", "log level: debug, info, warn, error")
 	showVersion := flag.Bool("version", false, "show version and exit")
+	action := flag.String("workspace", "", "local maintenance: migrate, create-user, reset-password, disable-user, enable-user")
+	username := flag.String("username", "", "workspace account for maintenance")
+	role := flag.String("role", "user", "new account role: user or viewer")
 	flag.Parse()
 	if *showVersion {
 		fmt.Printf("labherd-controller: %s\n", version.Version)
@@ -59,6 +63,29 @@ func run(output io.Writer) error {
 	}
 	log := slog.New(slog.NewTextHandler(output, &slog.HandlerOptions{Level: level}))
 	slog.SetDefault(log)
+
+	var store *workspace.Store
+	if url := os.Getenv("LABHERD_DATABASE_URL"); url != "" || *action != "" {
+		var err error
+		store, err = workspace.Open(url)
+		if err != nil {
+			if *action != "" {
+				return err
+			}
+			log.Error("workspace disabled", "err", err)
+		} else {
+			defer store.Close()
+		}
+	}
+	if *action != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if err := store.Admin(ctx, *action, *username, *role, os.Stdin); err != nil {
+			return err
+		}
+		fmt.Println("workspace command completed")
+		return nil
+	}
 
 	ui, hasUI := web.Dist()
 	pages := webui.Handler(ui, hasUI)
