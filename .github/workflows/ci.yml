@@ -81,7 +81,7 @@ jobs:
           cache-dependency-path: web/package-lock.json
       - name: 构建带前端页面的程序
         run: make release
-      - run: ./bin/labherd-agent -version && ./bin/labherd-controller -version
+      - run: ./bin/labherd --version && ./bin/labherd-agent -version && ./bin/labherd-controller -version
       - name: 满盘和日志管道故障测试
         run: |
           python3 -B -Werror test/integration/disk_full_test.py

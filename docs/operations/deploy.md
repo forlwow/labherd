@@ -6,6 +6,7 @@
 |---|---|---|---|
 | Controller（含网页） | 一台所有 GPU 服务器都能访问的机器 | Docker Compose | `ghcr.io/forlwow/labherd-controller:<版本>` |
 | Agent | 每台 GPU 服务器 | systemd，由 Ansible 批量安装 | GitHub Releases 中的 `labherd-agent-linux-amd64` |
+| 个人 CLI（可选） | 发起检查的开发机 | 个人账号直接运行 | GitHub Releases 中的 `labherd-linux-amd64`，见 [CLI 手册](../components/cli.md) |
 
 Agent 不放进容器：它要读取宿主机的 `/proc`、磁盘挂载和 `nvidia-smi`，容器化反而需要大量特权配置。选型理由见 [ADR 0006](../adr/0006-release-and-deploy.md)。
 
@@ -30,7 +31,7 @@ git push origin v0.1.0
 
 `release` 工作流会自动：
 
-1. 构建静态链接的 Agent 与 Controller（前端已嵌入），核对版本号与 tag 一致；
+1. 构建静态链接的 CLI、Agent 与 Controller（前端已嵌入），核对版本号与 tag 一致；
 2. 创建 GitHub Release，上传二进制和 `sha256sums.txt`；
 3. 推送镜像 `ghcr.io/forlwow/labherd-controller:v0.1.0`，正式版本同时更新 `latest`（带 `-` 的预发布版本如 `v0.2.0-rc.1` 不更新）。
 

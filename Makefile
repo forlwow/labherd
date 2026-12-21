@@ -4,7 +4,7 @@ MODULE  := github.com/forlwow/labherd
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 LDFLAGS := -s -w -X $(MODULE)/internal/common/version.Version=$(VERSION)
 BIN_DIR := bin
-CMDS    := labherd-agent labherd-controller
+CMDS    := labherd labherd-agent labherd-controller
 # web/dist 存在（已运行 make web-build）时，把前端嵌入 Controller。
 # 注意：该值在 make 启动时计算，同一次 make 中先 web-build 再 build 拿不到 webui，
 # 所以 release 通过子 make 调用 build。
