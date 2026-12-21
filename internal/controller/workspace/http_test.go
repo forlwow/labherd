@@ -87,7 +87,7 @@ func TestSessionCookie(t *testing.T) {
 		r := httptest.NewRequest(http.MethodGet, scheme+"://example.com/", nil)
 		w := httptest.NewRecorder()
 		value := strings.Repeat("x", 43)
-		setCookie(w, r, value)
+		setCookie(w, r, value, 12*time.Hour)
 		c := w.Result().Cookies()[0]
 		if !c.HttpOnly || c.Secure != (scheme == "https") || c.SameSite != http.SameSiteStrictMode ||
 			c.Path != Prefix || c.MaxAge != 43200 || c.Domain != "" {
@@ -100,6 +100,49 @@ func TestSessionCookie(t *testing.T) {
 		r.AddCookie(c)
 		if sessionToken(r) != "" {
 			t.Fatal("duplicate credentials accepted")
+		}
+		w = httptest.NewRecorder()
+		setCookie(w, r, value, 0)
+		c = w.Result().Cookies()[0]
+		if c.MaxAge != 0 || !c.Expires.After(time.Now().AddDate(10, 0, 0)) || !c.HttpOnly ||
+			c.Secure != (scheme == "https") || c.SameSite != http.SameSiteStrictMode || c.Path != Prefix {
+			t.Fatalf("missing persistent cookie: %v", c)
+		}
+		w = httptest.NewRecorder()
+		setCookie(w, r, "", 0)
+		if c := w.Result().Cookies()[0]; c.MaxAge >= 0 || c.Value != "" || c.Path != Prefix {
+			t.Fatal("logout did not clear cookie")
+		}
+	}
+}
+
+func TestOpen_OptionalExpiry(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		session, preview         string
+		wantSession, wantPreview time.Duration
+	}{
+		{"", "", 0, 0},
+		{"0", "0s", 0, 0},
+		{"12h", "0", 12 * time.Hour, 0},
+		{"", "30m", 0, 30 * time.Minute},
+		{"45s", "1h", 45 * time.Second, time.Hour},
+	} {
+		s, err := Open("postgres://localhost/example", tc.session, tc.preview)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.Close()
+		if s.sessionTTL != tc.wantSession || s.previewTTL != tc.wantPreview {
+			t.Fatalf("unexpected limits for %+v", tc)
+		}
+	}
+	for _, value := range []string{"-1s", "100ms", "1.5s", "24", "oops"} {
+		if _, err := Open("postgres://localhost/example", value, ""); err == nil || !strings.Contains(err.Error(), "LABHERD_SESSION_TTL") {
+			t.Fatalf("accepted session limit %q", value)
+		}
+		if _, err := Open("postgres://localhost/example", "", value); err == nil || !strings.Contains(err.Error(), "LABHERD_PREVIEW_TTL") {
+			t.Fatalf("accepted preview limit %q", value)
 		}
 	}
 }
@@ -120,7 +163,7 @@ func TestProjectValidation(t *testing.T) {
 
 func TestAdmin_BadConfig(t *testing.T) {
 	t.Parallel()
-	if _, err := Open("postgres://secret@%"); err == nil || strings.Contains(err.Error(), "secret") {
+	if _, err := Open("postgres://secret@%", "", ""); err == nil || strings.Contains(err.Error(), "secret") {
 		t.Fatal("invalid configuration accepted or leaked")
 	}
 	s := &Store{}

@@ -44,7 +44,7 @@ func Serve(ctx context.Context, poll Exchange, execute Execute) error {
 }
 
 func process(ctx context.Context, j Job, poll Exchange, execute Execute) (Poll, error) {
-	work, cancel := context.WithTimeout(ctx, 2*time.Hour)
+	work, cancel := context.WithCancel(ctx)
 	defer cancel()
 	done := make(chan Poll, 1)
 	go func() {

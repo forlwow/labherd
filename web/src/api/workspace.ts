@@ -5,7 +5,7 @@ export interface Account {
   id: string;
   username: string;
   role: 'user' | 'viewer';
-  expires_at: string;
+  expires_at: string | null;
 }
 
 export interface Session {

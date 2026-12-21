@@ -114,14 +114,21 @@ func sessionToken(r *http.Request) string {
 	return cookies[0].Value
 }
 
-func setCookie(w http.ResponseWriter, r *http.Request, value string) {
+func setCookie(w http.ResponseWriter, r *http.Request, value string, ttl time.Duration) {
 	// #nosec G124 -- ADR 0011 permits plain HTTP on the trusted LAN. TLS requests always set Secure.
 	c := &http.Cookie{
 		Name: cookieName, Value: value, Path: Prefix, HttpOnly: true,
-		SameSite: http.SameSiteStrictMode, Secure: r.TLS != nil, MaxAge: 12 * 60 * 60,
+		SameSite: http.SameSiteStrictMode, Secure: r.TLS != nil,
 	}
-	if value == "" {
+	switch {
+	case value == "":
 		c.MaxAge = -1
+	case ttl > 0:
+		c.MaxAge = int(ttl / time.Second)
+	default:
+		// Omitting both attributes would discard the login on browser exit.
+		// Browsers can still cap how long they retain a persistent cookie.
+		c.Expires = persistentExpiry
 	}
 	http.SetCookie(w, c)
 }
@@ -195,7 +202,7 @@ func (h *handler) login(w http.ResponseWriter, r *http.Request) {
 		h.unavailable(w, err)
 		return
 	}
-	setCookie(w, r, token)
+	setCookie(w, r, token, h.store.sessionTTL)
 	respond(w, http.StatusOK, sessionView{Enabled: true, User: &user})
 }
 
@@ -206,7 +213,7 @@ func (h *handler) logout(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	setCookie(w, r, "")
+	setCookie(w, r, "", 0)
 	respond(w, http.StatusOK, sessionView{Enabled: true})
 }
 

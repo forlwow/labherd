@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"regexp"
 	"slices"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -71,7 +72,7 @@ const jobFields = "id,state,request,result,created_at"
 // A preview belongs to the instance that inspected the source and target. Avoid
 // comparing a browser or development machine clock with database timestamps.
 const availablePreview = `state='done' AND request->>'action'='preview'
-    AND created_at>now()-interval '1 hour'
+    AND ($1::bigint=0 OR created_at>now()-$1::bigint*interval '1 second')
     AND NOT EXISTS (SELECT 1 FROM preparations used WHERE used.user_id=preparations.user_id
         AND used.request->>'preview_id'=preparations.id::text AND used.state<>'failed')`
 
@@ -110,8 +111,8 @@ func (h *handler) preparations(w http.ResponseWriter, r *http.Request, uid strin
 			return err
 		}
 		view.Runner = inv
-		rows, err := tx.Query(ctx, `SELECT `+jobFields+`,runner_id::text=$2 AND `+availablePreview+`
-            FROM preparations WHERE user_id=$1 ORDER BY sequence_no DESC LIMIT 30`, uid, rid)
+		rows, err := tx.Query(ctx, `SELECT `+jobFields+`,runner_id::text=$3 AND `+availablePreview+`
+            FROM preparations WHERE user_id=$2 ORDER BY sequence_no DESC LIMIT 30`, int64(h.store.previewTTL/time.Second), uid, rid)
 		if err != nil {
 			return err
 		}
@@ -317,7 +318,7 @@ func (h *handler) submit(w http.ResponseWriter, r *http.Request, uid string) {
 		work := runner.Work{Request: req, Source: p.SourcePath, Dataset: p.DatasetPath, Output: p.OutputPath}
 		if req.Action == "sync" {
 			prev, err := scanJob(tx.QueryRow(ctx, `SELECT `+jobFields+` FROM preparations
-                WHERE id=$1 AND user_id=$2 AND runner_id=$3 AND `+availablePreview, req.Preview, uid, rid))
+                WHERE id=$2 AND user_id=$3 AND runner_id=$4 AND `+availablePreview, int64(h.store.previewTTL/time.Second), req.Preview, uid, rid))
 			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 				return err
 			}

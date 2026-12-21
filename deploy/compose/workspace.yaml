@@ -3,6 +3,8 @@ services:
   controller:
     environment:
       LABHERD_DATABASE_URL: "postgres://workspace:${LABHERD_DB_PASSWORD:?set a random hex password}@127.0.0.1:${LABHERD_DB_PORT:-15432}/labherd?sslmode=disable"
+      LABHERD_SESSION_TTL: "${LABHERD_SESSION_TTL:-0}"
+      LABHERD_PREVIEW_TTL: "${LABHERD_PREVIEW_TTL:-0}"
   postgres:
     image: postgres:17-alpine
     restart: unless-stopped

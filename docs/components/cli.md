@@ -74,7 +74,7 @@ nodes:
 
 ## 与网页共用项目
 
-将个人配置中的 `controller` 指向与浏览器相同的服务，用同一网页账号登录。密码只从终端或标准输入读取，CLI 不保存密码。登录会在 `$XDG_CONFIG_HOME/labherd/session.json`（默认 `~/.config/labherd/session.json`）保存一份仅本人可读写的会话。会话绑定 Controller 地址，12 小时后到期。浏览器和 CLI 分别登录、分别退出。内网 HTTP 的风险见[个人工作区](workspace.md)。
+将个人配置中的 `controller` 指向与浏览器相同的服务，用同一网页账号登录。密码只从终端或标准输入读取，CLI 不保存密码。登录会在 `$XDG_CONFIG_HOME/labherd/session.json`（默认 `~/.config/labherd/session.json`）保存一份仅本人可读写的会话。会话绑定 Controller 地址，默认不按时间过期。浏览器和 CLI 分别登录、分别退出。内网 HTTP 的风险与设置见[工作区可选时限](workspace.md#可选时限)。
 
 ```bash
 labherd login --user researcher
@@ -103,7 +103,9 @@ labherd projects show demo --json
 labherd runner --source /work/demo
 ```
 
-每个 `--source` 只授权一个与项目设置完全相同的真实绝对目录。可重复指定，不接受根目录、整个家目录或经过符号链接的路径。省略时只允许检查。每个账号同一时间一个前台 Runner、一个准备任务。按 Ctrl+C 停止。切换 CLI 账号前先停止 Runner 并运行 `labherd logout`。退出该会话或会话到期后需要重新登录并启动。修改本机节点或磁盘授权后也需要重启 Runner。
+每个 `--source` 只授权一个与项目设置完全相同的真实绝对目录。可重复指定，不接受根目录、整个家目录或经过符号链接的路径。省略时只允许检查。每个账号同一时间一个前台 Runner、一个准备任务。按 Ctrl+C 停止。切换 CLI 账号前先停止 Runner 并运行 `labherd logout`。会话撤销或达到部署者设置的时限后，需要重新登录并启动。修改本机节点或磁盘授权后也需要重启 Runner。
+
+单次准备任务默认不限时。如需限制每次检查、预览或同步的最长时间，可运行 `labherd runner --source /work/demo --job-timeout 2h`。省略该选项或传入 `0` 可关闭时限。时限从每次领取任务起算，当前任务超时后 Runner 仍可领取下一个任务。连接中断、退出账号或停止 Runner 仍会中止正在进行的操作，重试前请核对目标。
 
 在第二个终端按需运行以下命令，也可以在[网页准备代码](workspace.md#从网页准备代码)。
 
@@ -126,7 +128,7 @@ labherd prepare demo
 labherd jobs --json
 ```
 
-默认只预览，不写入目标。确认 `result.storage`、`changes`、`transfer_bytes` 和 `snapshot_bytes` 后，输入该成功预览的任务 ID。预览限同一 Runner、一小时内使用，成功同步后失效。确认时沿用预览目标，不能追加选盘或选卡参数。
+默认只预览，不写入目标。确认 `result.storage`、`changes`、`transfer_bytes` 和 `snapshot_bytes` 后，输入该成功预览的任务 ID。预览默认不限时，仅同一 Runner 实例可用，成功同步后失效。确认时沿用预览目标，不能追加选盘或选卡参数。若已不在最近 30 条记录中，请重新预览。
 
 ```bash
 read -r -p '已核对的预览 ID ' preview_id

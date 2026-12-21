@@ -42,10 +42,12 @@ class WorkspaceTest(unittest.TestCase):
         self.assertEqual(result.returncode == 0, status in ("ready", "disabled"))
         self.assertNotIn("postgres://", result.stderr)
 
-    def api(self, endpoint, status=200, data=None, user=None, method=None):
+    def api(self, endpoint, status=200, data=None, user=None, method=None, runner_key=None):
         headers = {"X-LabHerd-Request": "workspace", "Content-Type": "application/json"}
         if user:
             headers.update({"Cookie": user[0], "X-LabHerd-User": user[1]})
+        if runner_key:
+            headers["X-LabHerd-Runner"] = runner_key
         request = Request(self.stack.url + "/api/v1/workspace/" + endpoint, headers=headers,
                           method=method, data=None if data is None else json.dumps(data).encode())
         try:
@@ -62,6 +64,13 @@ class WorkspaceTest(unittest.TestCase):
                 self.assertIn("SameSite=Strict", cookie)
                 self.assertNotIn("Secure", cookie)
                 self.assertNotIn("password", str(body))
+                if not self.env.get("LABHERD_SESSION_TTL"):
+                    self.assertIsNone(body["user"]["expires_at"])
+                    self.assertIn("Expires=", cookie)
+                    self.assertNotIn("Max-Age=", cookie)
+                else:
+                    self.assertIsNotNone(body["user"]["expires_at"])
+                    self.assertIn("Max-Age=21600", cookie)
                 return cookie.split(";")[0], body["user"]["id"]
             return body
 
@@ -85,6 +94,10 @@ class WorkspaceTest(unittest.TestCase):
                 break
             time.sleep(0.25)
         self.env = dict(os.environ, LABHERD_DATABASE_URL=f"postgres://postgres:{password}@{addr}/postgres?sslmode=disable")
+        self.env.pop("LABHERD_SESSION_TTL", None)
+        self.env.pop("LABHERD_PREVIEW_TTL", None)
+        if self._testMethodName == "test_optional_expiry":
+            self.env.update(LABHERD_SESSION_TTL="6h", LABHERD_PREVIEW_TTL="90m")
         if self._testMethodName == "test_project_paths":
             # Ensure dataset updates do not depend on the server's default isolation.
             self.env["LABHERD_DATABASE_URL"] += "&default_transaction_isolation=repeatable%20read"
@@ -106,6 +119,34 @@ esac
             self.smi.chmod(0o700)
         with patch.dict(os.environ, self.env):
             self.stack.start(subprocess.DEVNULL, nvidia_smi=self.smi)
+
+    def test_optional_expiry(self):
+        self.admin("migrate")
+        password = secrets.token_hex(16)
+        self.admin("create-user", "owner", password=password)
+        user = self.api("login", data=dict(username="owner", password=password))
+        self.assertIsNotNone(self.api("session", user=user)["user"]["expires_at"])
+        self.assertEqual(self.sql("SELECT expires_at-created_at FROM sessions"), "06:00:00")
+        self.stack.wait_for("/api/v1/nodes/check")
+        key = secrets.token_urlsafe(32)
+        node = dict(node_id="check", alias="test", storage=[dict(mount="/", path="/target")])
+        self.api("runner/register", 201, dict(name="example", nodes=[node]), user, runner_key=key)
+        project = self.api("projects", 201, dict(name="trial", source_path="/source"), user)
+        req = dict(action="preview", project_id=project["id"], revision=project["revision"],
+                   target=dict(node_id="check", storage="/target"))
+        job = self.api("preparations", 201, req, user)
+        self.api("runner/poll", data={}, user=user, runner_key=key)
+        self.api("runner/poll", data=dict(id=job["id"], result=dict(storage="/target", digest="digest")),
+                 user=user, runner_key=key)
+        self.sql("UPDATE preparations SET created_at=now()-interval '70 minutes'")
+        self.assertTrue(self.api("preparations", user=user)["jobs"][0]["confirmable"])
+        self.sql("UPDATE preparations SET created_at=now()-interval '2 hours'")
+        self.assertFalse(self.api("preparations", user=user)["jobs"][0].get("confirmable"))
+        self.api("preparations", 409, dict(req, action="sync", preview_id=job["id"]), user)
+        self.sql("UPDATE sessions SET expires_at=now()-interval '1 second'")
+        self.assertIsNone(self.api("session", user=user)["user"])
+        self.api("runner/poll", 401, {}, user, runner_key=key)
+        self.api("projects", 401, user=user)
 
     def test_runner(self):
         self.admin("migrate")
@@ -140,6 +181,12 @@ esac
                 return json.loads(run.stdout)
 
         cli("login", "--user", "researcher", stdin=password+"\n")
+        self.sql("UPDATE sessions SET created_at=now()-interval '30 days'")
+        # The rc.10 Controller can only scan finite, JSON-representable timestamps on rollback.
+        self.assertEqual(self.sql("SELECT count(*) FROM sessions WHERE isfinite(expires_at) "
+                                  "AND expires_at > now()+interval '100 years' "
+                                  "AND EXTRACT(YEAR FROM expires_at AT TIME ZONE 'Asia/Shanghai') <= 9999"), "3")
+        self.assertIsNone(self.api("session", user=web)["user"]["expires_at"])
         self.assertEqual((home / "labherd/session.json").stat().st_mode & 0o777, 0o600)
         self.api("preparations", 401)
         self.api("runner/poll", 400, {}, web)
@@ -230,12 +277,22 @@ esac
         self.health("ready")
         fresh = cli("prepare", "trial")
         self.assertTrue(wait_for(fresh["id"])["confirmable"])
-        self.sql("UPDATE preparations SET created_at=now()-interval '2 hours'")
-        self.assertFalse(cli("jobs")["jobs"][0].get("confirmable"))
-        self.api("preparations", 409, dict(req, action="sync", preview_id=fresh["id"]), web)
+        self.sql("UPDATE preparations SET created_at=now()-interval '30 days'")
+        self.assertTrue(cli("jobs")["jobs"][0]["confirmable"])
+        reused = cli("prepare", "trial", "--sync", fresh["id"])
+        self.assertEqual(wait_for(reused["id"])["result"]["snapshot"], str(snapshot))
         self.sql("UPDATE runners SET updated_at=now()-interval '1 minute'")
         self.assertIsNone(self.api("preparations", user=web)["runner"])
+        monitoring.stop(proc)
+        proc = subprocess.Popen([binary, "runner", "--source", src, "--job-timeout", "1ns"], env=env,
+                                stderr=subprocess.DEVNULL)
+        self.addCleanup(monitoring.stop, proc)
+        wait_for()
+        limited = wait_for(cli("prepare", "trial")["id"])
+        self.assertEqual(limited["state"], "failed")
+        self.assertIn("--job-timeout", limited["result"]["message"])
         cli("logout")
+        self.assertIsNone(self.api("preparations", user=web)["runner"])
         self.assertFalse((home / "labherd/session.json").exists())
         cli("projects", success=False)
 

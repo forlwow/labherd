@@ -25,6 +25,7 @@ func TestRun_HelpOffline(t *testing.T) {
 		{[]string{"help", "nodes"}, "--min-vram SIZE"},
 		{[]string{"nodes", "-h"}, "--min-vram SIZE"},
 		{[]string{"help", "doctor"}, "--storage PATH"},
+		{[]string{"runner", "--help"}, "--job-timeout DURATION"},
 		{[]string{"doctor", "--all", "--write-test", "--help"}, "--gpu-test IMAGE"},
 		{[]string{"help-agent"}, "result.status"},
 		{[]string{"help", "help-agent"}, "recommended_path"},

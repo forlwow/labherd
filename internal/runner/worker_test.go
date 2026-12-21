@@ -23,7 +23,10 @@ func TestServe_ReportsEachClaimOnce(t *testing.T) {
 			}
 			return nil, stop
 		}
-	}, func(context.Context, Job) (Result, error) {
+	}, func(ctx context.Context, _ Job) (Result, error) {
+		if _, limited := ctx.Deadline(); limited {
+			t.Error("unexpected deadline on an unrestricted job")
+		}
 		runs++
 		return Result{Shortfall: 1}, errors.New("full")
 	})

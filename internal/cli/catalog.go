@@ -10,6 +10,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/forlwow/labherd/internal/runner"
 )
@@ -20,6 +21,7 @@ type privateOptions struct {
 	config, controller, user, name, node, disk, gpu, sync string
 	json, check                                           bool
 	sources                                               []string
+	jobTimeout                                            time.Duration
 	values                                                map[string]string
 	paths                                                 map[string]string
 }
@@ -37,6 +39,7 @@ func privateFlags(cmd string, o *privateOptions) *flag.FlagSet {
 		fs.StringVar(&o.user, "user", "", "网页用户名 `NAME`，密码从终端或标准输入读取")
 	case "runner":
 		fs.StringVar(&o.name, "name", "personal", "实例名称 `NAME`")
+		fs.DurationVar(&o.jobTimeout, "job-timeout", 0, "单次准备任务最长时间 `DURATION`，例如 2h，默认 0 不限时")
 		fs.Func("source", "授权一个项目源码目录 `PATH`，可重复", func(v string) error { o.sources = append(o.sources, v); return nil })
 	case "prepare", "target":
 		fs.StringVar(&o.node, "node", "", "节点 ID 或别名 `NAME`")
@@ -98,6 +101,9 @@ func privateRun(ctx context.Context, cmd string, args []string, out, stderr io.W
 	})
 	if empty != "" {
 		return fmt.Errorf("--%s 不能为空", empty)
+	}
+	if o.jobTimeout < 0 {
+		return errors.New("--job-timeout 不能为负数")
 	}
 	if len(pos) > 0 && !slices.Contains([]string{"projects", "envs", "datasets", "target", "prepare"}, cmd) {
 		return fmt.Errorf("unexpected argument %q", pos[0])

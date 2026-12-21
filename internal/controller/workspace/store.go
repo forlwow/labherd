@@ -20,13 +20,36 @@ import (
 
 // Store connects lazily so a database outage cannot block the public server.
 type Store struct {
-	db *pgxpool.Pool
+	db         *pgxpool.Pool
+	sessionTTL time.Duration
+	previewTTL time.Duration
+}
+
+// Browser cookies and the database use the same precision. Never silently
+// truncate a configured limit to zero, which disables expiry.
+func parseTTL(name, value string) (time.Duration, error) {
+	if value == "" {
+		return 0, nil
+	}
+	d, err := time.ParseDuration(value)
+	if err != nil || d < 0 || d%time.Second != 0 {
+		return 0, fmt.Errorf("%s must be zero or a positive duration in whole seconds", name)
+	}
+	return d, nil
 }
 
 // Open parses the workspace configuration without contacting PostgreSQL.
-func Open(url string) (*Store, error) {
+func Open(url, sessionLimit, previewLimit string) (*Store, error) {
 	if strings.TrimSpace(url) == "" {
 		return nil, errors.New("set LABHERD_DATABASE_URL to enable the workspace")
+	}
+	sessionTTL, err := parseTTL("LABHERD_SESSION_TTL", sessionLimit)
+	if err != nil {
+		return nil, err
+	}
+	previewTTL, err := parseTTL("LABHERD_PREVIEW_TTL", previewLimit)
+	if err != nil {
+		return nil, err
 	}
 	cfg, err := pgxpool.ParseConfig(url)
 	if err != nil {
@@ -40,7 +63,7 @@ func Open(url string) (*Store, error) {
 	if err != nil {
 		return nil, errors.New("cannot configure workspace connection pool")
 	}
-	return &Store{db: db}, nil
+	return &Store{db: db, sessionTTL: sessionTTL, previewTTL: previewTTL}, nil
 }
 
 // Close releases database connections.

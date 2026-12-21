@@ -69,7 +69,16 @@ func startRunner(ctx context.Context, c *workspaceClient, cfg config, o privateO
 	}()
 	_, _ = fmt.Fprintf(stderr, "Runner 已上线，%d 个目标，%d 个授权源码目录。仅处理当前工作区的检查和同步。\n", len(inv.Nodes), len(allowed))
 	return runner.Serve(ctx, c.exchange, func(ctx context.Context, j runner.Job) (runner.Result, error) {
-		return executeJob(ctx, cfg, allowed, j)
+		if o.jobTimeout > 0 {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, o.jobTimeout)
+			defer cancel()
+		}
+		result, err := executeJob(ctx, cfg, allowed, j)
+		if err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return result, fmt.Errorf("准备任务超过 --job-timeout %s，请检查目标后重试", o.jobTimeout)
+		}
+		return result, err
 	})
 }
 
