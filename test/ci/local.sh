@@ -27,7 +27,7 @@ diff -ru gen "$scratch/gen"
 echo '运行 Go 测试、竞争检测和脚本测试'
 go test -count=1 -race -coverprofile=coverage.out ./...
 go tool cover -func=coverage.out | tail -n 1
-for suite in update diagnose_time; do
+for suite in update diagnose_time cli_probe; do
     python3 -B -Werror "test/integration/${suite}_test.py"
 done
 
