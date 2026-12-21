@@ -1,6 +1,6 @@
 # 0002. 业务数据用 PostgreSQL，时序指标用 VictoriaMetrics
 
-- 状态：已接受
+- 状态为已接受。工作区的存储范围见 [ADR 0011 提案](0011-personal-workspace.md)。
 - 日期：2026-09-23
 
 ## 背景

@@ -1,0 +1,114 @@
+// Package workspace owns the optional personal workspace. Monitoring never depends on it.
+package workspace
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"golang.org/x/crypto/bcrypt"
+
+	"github.com/forlwow/labherd/migrations"
+)
+
+// Store connects lazily so a database outage cannot block the public server.
+type Store struct {
+	db *pgxpool.Pool
+}
+
+// Open parses the workspace configuration without contacting PostgreSQL.
+func Open(url string) (*Store, error) {
+	if strings.TrimSpace(url) == "" {
+		return nil, errors.New("set LABHERD_DATABASE_URL to enable the workspace")
+	}
+	cfg, err := pgxpool.ParseConfig(url)
+	if err != nil {
+		// pgx 解析错误可能包含整个连接字符串。
+		return nil, errors.New("invalid LABHERD_DATABASE_URL")
+	}
+	cfg.MaxConns = 6
+	cfg.MinConns, cfg.MinIdleConns = 0, 0
+	cfg.ConnConfig.ConnectTimeout = 2 * time.Second
+	db, err := pgxpool.NewWithConfig(context.Background(), cfg)
+	if err != nil {
+		return nil, errors.New("cannot configure workspace connection pool")
+	}
+	return &Store{db: db}, nil
+}
+
+// Close releases database connections.
+func (s *Store) Close() { s.db.Close() }
+
+const (
+	roleUser   = "user"
+	roleViewer = "viewer"
+	hashCost   = 12
+)
+
+var usernamePattern = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,47}$`)
+
+// Admin executes a local maintenance command. Passwords are read from stdin only.
+func (s *Store) Admin(ctx context.Context, action, username, role string, input io.Reader) error {
+	if action == "migrate" {
+		return migrations.Apply(ctx, s.db)
+	}
+	if !usernamePattern.MatchString(username) {
+		return errors.New("invalid username (use 1-48 letters, digits, _, . or -)")
+	}
+	var hash []byte
+	switch action {
+	case "create-user", "reset-password":
+		if role != roleUser && role != roleViewer {
+			return errors.New("role must be user or viewer")
+		}
+		password, err := io.ReadAll(io.LimitReader(input, 75))
+		if err != nil {
+			return fmt.Errorf("read password: %w", err)
+		}
+		line := strings.TrimSuffix(strings.TrimSuffix(string(password), "\n"), "\r")
+		if len(line) < 12 || len(line) > 72 || strings.TrimSpace(line) == "" || strings.ContainsAny(line, "\r\n\x00") {
+			return errors.New("expected a single password of 12-72 bytes on stdin")
+		}
+		hash, err = bcrypt.GenerateFromPassword([]byte(line), hashCost)
+		if err != nil {
+			return fmt.Errorf("hash password: %w", err)
+		}
+	case "disable-user", "enable-user":
+	default:
+		return errors.New("unknown workspace action")
+	}
+	if action == "create-user" {
+		_, err := s.db.Exec(ctx, "INSERT INTO users (username, role, password_hash) VALUES ($1,$2,$3)", username, role, hash)
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+			return errors.New("user already exists")
+		}
+		return err
+	}
+	return pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
+		var id string
+		var err error
+		if action == "reset-password" {
+			err = tx.QueryRow(ctx, `UPDATE users SET password_hash=$2, updated_at=now()
+			    WHERE username=$1 RETURNING id`, username, hash).Scan(&id)
+		} else {
+			err = tx.QueryRow(ctx, `UPDATE users SET disabled=$2, updated_at=now()
+			    WHERE username=$1 RETURNING id`, username, action == "disable-user").Scan(&id)
+		}
+		if errors.Is(err, pgx.ErrNoRows) {
+			return errors.New("unknown user")
+		}
+		if err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, "DELETE FROM sessions WHERE user_id=$1", id)
+		return err
+	})
+}
