@@ -1,0 +1,187 @@
+package workspace
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"mime"
+	"net"
+	"net/http"
+	"sync"
+	"time"
+)
+
+// Prefix is isolated from public monitoring endpoints and scopes the session cookie.
+const Prefix = "/api/v1/workspace/"
+
+const cookieName = "labherd_session"
+
+type handler struct {
+	store *Store
+	log   *slog.Logger
+	slots chan struct{}
+	mu    sync.Mutex
+	hits  map[string]int
+	reset time.Time
+}
+
+// Handler serves the private API. A nil store explicitly advertises monitoring-only mode.
+func Handler(store *Store, log *slog.Logger) http.Handler {
+	h := &handler{store: store, log: log, slots: make(chan struct{}, 2)}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET "+Prefix+"session", h.current)
+	mux.HandleFunc("POST "+Prefix+"login", h.login)
+	mux.HandleFunc("POST "+Prefix+"logout", h.logout)
+	csrf := http.NewCrossOriginProtection()
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		if store == nil && (r.Method != http.MethodGet || r.URL.Path != Prefix+"session") {
+			fail(w, http.StatusServiceUnavailable, "个人工作区未启用")
+			return
+		}
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			kind, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+			if csrf.Check(r) != nil || r.Header.Get("X-LabHerd-Request") != "workspace" {
+				fail(w, http.StatusForbidden, "请在原页面执行操作")
+				return
+			}
+			if err != nil || kind != "application/json" {
+				fail(w, http.StatusUnsupportedMediaType, "需要 JSON 请求")
+				return
+			}
+			r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		defer cancel()
+		mux.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+func respond(w http.ResponseWriter, status int, value any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(value)
+}
+
+func fail(w http.ResponseWriter, status int, message string) {
+	respond(w, status, map[string]string{"error": message})
+}
+
+func decode(r *http.Request, target any) bool {
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	return dec.Decode(target) == nil && errors.Is(dec.Decode(new(any)), io.EOF)
+}
+
+func (h *handler) unavailable(w http.ResponseWriter, err error) {
+	// 不记录请求体、Cookie、连接串或数据库返回的字段内容。
+	h.log.Warn("workspace request failed", "cause", errorKind(err))
+	fail(w, http.StatusServiceUnavailable, "个人工作区暂不可用，请稍后重试")
+}
+
+func sessionToken(r *http.Request) string {
+	cookies := r.CookiesNamed(cookieName)
+	if len(cookies) != 1 || len(cookies[0].Value) != 43 {
+		return ""
+	}
+	return cookies[0].Value
+}
+
+func setCookie(w http.ResponseWriter, r *http.Request, value string) {
+	// #nosec G124 -- ADR 0011 permits plain HTTP on the trusted LAN. TLS requests always set Secure.
+	c := &http.Cookie{
+		Name: cookieName, Value: value, Path: Prefix, HttpOnly: true,
+		SameSite: http.SameSiteStrictMode, Secure: r.TLS != nil, MaxAge: 12 * 60 * 60,
+	}
+	if value == "" {
+		c.MaxAge = -1
+	}
+	http.SetCookie(w, c)
+}
+
+type sessionView struct {
+	Enabled bool     `json:"enabled"`
+	User    *Session `json:"user"`
+}
+
+func (h *handler) current(w http.ResponseWriter, r *http.Request) {
+	view := sessionView{Enabled: h.store != nil}
+	if token := sessionToken(r); view.Enabled && token != "" {
+		user, err := h.store.session(r.Context(), token)
+		switch {
+		case err == nil:
+			view.User = &user
+		case !errors.Is(err, errUnauthorized):
+			h.unavailable(w, err)
+			return
+		}
+	}
+	respond(w, http.StatusOK, view)
+}
+
+// Bound both remembered client addresses and concurrent password comparisons.
+func (h *handler) allowLogin(addr string, now time.Time) bool {
+	ip, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		ip = addr
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !now.Before(h.reset) {
+		h.reset = now.Add(time.Minute)
+		h.hits = make(map[string]int)
+	}
+	if h.hits[ip] >= 10 || (h.hits[ip] == 0 && len(h.hits) >= 1024) {
+		return false
+	}
+	h.hits[ip]++
+	return true
+}
+
+func (h *handler) login(w http.ResponseWriter, r *http.Request) {
+	var input struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+	}
+	if !decode(r, &input) || len(input.Password) > 72 || !usernamePattern.MatchString(input.Username) || input.Password == "" {
+		fail(w, http.StatusBadRequest, "请检查用户名和密码格式")
+		return
+	}
+	if !h.allowLogin(r.RemoteAddr, time.Now()) {
+		w.Header().Set("Retry-After", "60")
+		fail(w, http.StatusTooManyRequests, "登录过于频繁，请一分钟后重试")
+		return
+	}
+	select {
+	case h.slots <- struct{}{}:
+		defer func() { <-h.slots }()
+	default:
+		fail(w, http.StatusTooManyRequests, "登录繁忙，请稍后重试")
+		return
+	}
+	user, token, err := h.store.login(r.Context(), input.Username, input.Password)
+	if errors.Is(err, errUnauthorized) {
+		fail(w, http.StatusUnauthorized, "用户名或密码错误")
+		return
+	}
+	if err != nil {
+		h.unavailable(w, err)
+		return
+	}
+	setCookie(w, r, token)
+	respond(w, http.StatusOK, sessionView{Enabled: true, User: &user})
+}
+
+func (h *handler) logout(w http.ResponseWriter, r *http.Request) {
+	if token := sessionToken(r); token != "" {
+		if err := h.store.logout(r.Context(), token); err != nil {
+			h.unavailable(w, err)
+			return
+		}
+	}
+	setCookie(w, r, "")
+	respond(w, http.StatusOK, sessionView{Enabled: true})
+}

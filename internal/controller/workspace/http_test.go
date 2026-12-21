@@ -1,9 +1,103 @@
 package workspace
 
 import (
+	"encoding/json"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
+
+func TestHandler_MonitorOnly(t *testing.T) {
+	t.Parallel()
+	h := Handler(nil, slog.New(slog.DiscardHandler))
+	for _, endpoint := range []string{"session", "login", "logout"} {
+		w := httptest.NewRecorder()
+		method := http.MethodGet
+		if endpoint == "login" || endpoint == "logout" {
+			method = http.MethodPost
+		}
+		h.ServeHTTP(w, httptest.NewRequest(method, Prefix+endpoint, nil))
+		if endpoint == "session" {
+			var view sessionView
+			if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &view) != nil || view.Enabled || view.User != nil {
+				t.Fatal(w.Body)
+			}
+		} else if w.Code != http.StatusServiceUnavailable {
+			t.Fatal(endpoint, w.Code)
+		}
+		if w.Header().Get("Cache-Control") != "no-store" || len(w.Result().Cookies()) != 0 {
+			t.Fatal(w.Header())
+		}
+	}
+}
+
+func TestHandler_RejectsUnsafeRequests(t *testing.T) {
+	t.Parallel()
+	h := Handler(&Store{}, slog.New(slog.DiscardHandler))
+	for _, tc := range []struct {
+		path, origin, marker, content, data string
+		want                                int
+	}{
+		{"login", "http://untrusted.invalid", "workspace", "application/json", "{}", 403},
+		{"login", "", "", "application/json", "{}", 403},
+		{"login", "", "workspace", "application/x-www-form-urlencoded", "", 415},
+		{"login", "", "workspace", "application/json", `{"username":"test","role":"user"}`, 400},
+		{"login", "", "workspace", "application/json", `{}{}`, 400},
+		{"login", "", "workspace", "application/json", strings.Repeat(" ", 17000) + "{}", 400},
+		{"logout", "http://example.com:99", "workspace", "application/json", "{}", 403},
+	} {
+		r := httptest.NewRequest(http.MethodPost, "http://example.com"+Prefix+tc.path, strings.NewReader(tc.data))
+		r.Header.Set("Origin", tc.origin)
+		r.Header.Set("X-LabHerd-Request", tc.marker)
+		r.Header.Set("Content-Type", tc.content)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != tc.want {
+			t.Errorf("%s %s: got %d, want %d", tc.path, tc.origin, w.Code, tc.want)
+		}
+	}
+}
+
+func TestLoginLimit(t *testing.T) {
+	t.Parallel()
+	h := new(handler)
+	now := time.Now()
+	for range 10 {
+		if !h.allowLogin("127.0.0.1:1", now) {
+			t.Fatal("unexpected limit")
+		}
+	}
+	if h.allowLogin("127.0.0.1:2", now) || !h.allowLogin("127.0.0.2:2", now) ||
+		!h.allowLogin("127.0.0.1:2", now.Add(time.Minute)) {
+		t.Fatal("incorrect IP window")
+	}
+}
+
+func TestSessionCookie(t *testing.T) {
+	t.Parallel()
+	for _, scheme := range []string{"http", "https"} {
+		r := httptest.NewRequest(http.MethodGet, scheme+"://example.com/", nil)
+		w := httptest.NewRecorder()
+		value := strings.Repeat("x", 43)
+		setCookie(w, r, value)
+		c := w.Result().Cookies()[0]
+		if !c.HttpOnly || c.Secure != (scheme == "https") || c.SameSite != http.SameSiteStrictMode ||
+			c.Path != Prefix || c.MaxAge != 43200 || c.Domain != "" {
+			t.Fatal(c)
+		}
+		r.AddCookie(c)
+		if sessionToken(r) != value {
+			t.Fatal("missing session")
+		}
+		r.AddCookie(c)
+		if sessionToken(r) != "" {
+			t.Fatal("duplicate credentials accepted")
+		}
+	}
+}
 
 func TestAdmin_BadConfig(t *testing.T) {
 	t.Parallel()
