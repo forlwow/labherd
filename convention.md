@@ -8,6 +8,7 @@
 |---|---|---|
 | `api/proto/labherd/<服务>/v1/` | 接口定义（.proto）及其注释 | 任何实现代码 |
 | `cmd/<程序名>/` | 只有 `main.go`：读配置、组装模块、启动 | 业务逻辑 |
+| `internal/cli/` | 个人配置、节点查询、身份与执行条件检查 | 服务端认证、远程常驻服务 |
 | `internal/agent/` | Agent 专属逻辑 | — |
 | `internal/controller/` | Controller 专属逻辑 | — |
 | `internal/common/` | 两端共用的基础能力：日志、配置、版本 | 业务逻辑 |
@@ -257,7 +258,7 @@ git commit -m "feat(agent): add cpu collector interface"
 以下任一情况都应推送：
 
 - 每天结束工作前（至少一次，作为备份）；
-- 希望 CI 运行时（可先创建草稿 PR）；
+- 大更新需要运行 GitHub CI 时（可先创建草稿 PR）；
 - 准备提交审查时。
 
 首次推送需要关联远程分支，之后直接 `git push`：
@@ -279,7 +280,7 @@ gh pr ready          # 草稿 PR 完成后标记为可审查
 
 要求：
 
-- 标题符合 7.4 的格式，由 `pr-title` 检查。
+- 标题符合 7.4 的格式，使用 `test/ci/check_title.sh` 检查。
 - 按模板填写"做了什么、为什么、怎么验证的"；关联 Issue（`Closes #编号` 或 `Refs #编号`，见 7.2）；涉及设计决策的链接对应 ADR。
 - 改动使文档过时的，在**同一个 PR** 中修改文档（见 8.2）。
 - 自查清单逐项确认后打勾（`- [ ]` 改为 `- [x]`）。
@@ -287,20 +288,28 @@ gh pr ready          # 草稿 PR 完成后标记为可审查
 
 ### 7.7 CI 检查
 
-合并前必须通过以下五项检查：
-
-| 检查 | 来源 | 内容 |
-|---|---|---|
-| `lint` | `ci.yml` | golangci-lint 代码检查与格式检查 |
-| `test` | `ci.yml` | go mod tidy 检查、带竞争检测的单元测试、覆盖率 |
-| `build` | `ci.yml` | 构建全部程序，lint 与 test 通过后才执行 |
-| `web` | `ci.yml` | 前端 ESLint 与 Prettier 检查、单元测试、类型检查与构建 |
-| `check` | `pr-title.yml` | PR 标题格式 |
-
-检查失败时，在 PR 页面点击 Details 查看日志，在本地用相同命令复现（`make lint`、`make test`；前端用 `make web-lint`、`make web-test`、`make web-build`），修复后推送到**同一分支**，PR 与 CI 会自动更新，不要重新创建 PR。
+常规更新只运行本地 CI。合并前在 PR 对应提交的干净工作树中检查，记录提交、结果和未执行的环境相关测试。分支更新后重新运行。提交前可直接运行 `make ci`，默认检查当前提交标题。已有 PR 时使用实际 PR 标题。
 
 ```bash
-gh pr checks --watch      # 在终端查看检查进度
+git fetch origin main
+PR_TITLE="$(gh pr view --json title --jq .title)" make ci
+```
+
+本地入口需要 Linux、Go、golangci-lint、Buf 和生成插件（`make tools`）、Python 3、Node.js 22 和 npm。使用本地的 `origin/main` 检查接口兼容性，也可用 `LABHERD_CI_BASE` 指定基准引用。隔离满盘演练依赖 util-linux 和用户命名空间，系统禁用时会报告跳过。
+
+| 检查 | 内容 |
+|---|---|
+| 标题 | 核对类型、可选范围与描述格式 |
+| 静态检查 | Go 格式、lint 和依赖，Proto 格式、兼容性和生成文件一致性 |
+| 测试 | Go 竞争检测和覆盖率、脚本与存储故障测试 |
+| 构建 | 静态链接全部程序、嵌入网页、核对版本、运行日志故障测试 |
+| 网页 | ESLint、Prettier、单元测试、类型检查和构建 |
+
+大更新额外手动触发 GitHub CI，选取 PR 源分支。工作流按 PR 编号核对标题和提交，运行 lint、test、build、web。确认运行的提交与待合并版本一致，所有检查通过后再合并。检查失败时修复并推送到原分支后重新检查。发版工作流仍由版本 tag 触发。
+
+```bash
+gh workflow run ci.yml --ref "$(git branch --show-current)" -f pr_number="$(gh pr view --json number --jq .number)"
+gh run list --workflow ci.yml --branch "$(git branch --show-current)"
 ```
 
 ### 7.8 合并
@@ -426,5 +435,5 @@ gh release create v0.1.0 --generate-notes
 | 前端格式与检查 | `web/eslint.config.js`、Prettier | `npm run lint`、CI |
 | Issue 必填项 | `.github/ISSUE_TEMPLATE/` | 创建 Issue 时 |
 | PR 描述与自查清单 | `.github/pull_request_template.md` | 创建 PR 时 |
-| PR 标题 | `.github/workflows/pr-title.yml` | 创建或编辑 PR 时 |
-| 合并前检查 | `.github/workflows/ci.yml` + 仓库规则集 | 每次推送到 PR 时 |
+| PR 标题 | `test/ci/check_title.sh` | 本地 CI、大更新的 GitHub CI |
+| 合并前检查 | `make ci`、`.github/workflows/ci.yml` | 常规更新用本地 CI，大更新额外手动触发 GitHub CI |
