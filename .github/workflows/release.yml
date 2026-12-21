@@ -41,10 +41,12 @@ jobs:
           got="$(./bin/labherd-agent -version)"
           echo "$got"
           [ "$got" = "labherd-agent ${GITHUB_REF_NAME}" ] || { echo "::error::版本号与 tag 不一致"; exit 1; }
+          [ "$(./bin/labherd --version)" = "labherd ${GITHUB_REF_NAME}" ]
 
       - name: 打包
         run: |
           mkdir -p out
+          cp bin/labherd out/labherd-linux-amd64
           cp bin/labherd-agent out/labherd-agent-linux-amd64
           cp bin/labherd-controller out/labherd-controller-linux-amd64
           cd out && sha256sum * > sha256sums.txt && cat sha256sums.txt

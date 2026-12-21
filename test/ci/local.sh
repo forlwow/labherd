@@ -42,6 +42,7 @@ verify_version() {
     echo "$actual"
     [[ $actual == "$expected" ]] || { echo "预期版本 $expected" >&2; exit 1; }
 }
+verify_version "labherd $version" ./bin/labherd --version
 verify_version "labherd-agent $version" ./bin/labherd-agent -version
 verify_version "labherd-controller: $version" ./bin/labherd-controller -version
 python3 -B -Werror test/integration/disk_full_test.py
