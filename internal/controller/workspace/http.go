@@ -34,6 +34,17 @@ func Handler(store *Store, log *slog.Logger) http.Handler {
 	mux.HandleFunc("GET "+Prefix+"session", h.current)
 	mux.HandleFunc("POST "+Prefix+"login", h.login)
 	mux.HandleFunc("POST "+Prefix+"logout", h.logout)
+	register := func(collection string, fn func(http.ResponseWriter, *http.Request, string)) {
+		private := h.personal(fn)
+		mux.HandleFunc("GET "+Prefix+collection, private)
+		mux.HandleFunc("POST "+Prefix+collection, private)
+		mux.HandleFunc("PUT "+Prefix+collection+"/{id}", private)
+	}
+	for _, kind := range []resourceKind{environments, datasets} {
+		register(string(kind), func(w http.ResponseWriter, r *http.Request, userID string) {
+			h.resources(w, r, userID, kind)
+		})
+	}
 	csrf := http.NewCrossOriginProtection()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -184,4 +195,30 @@ func (h *handler) logout(w http.ResponseWriter, r *http.Request) {
 	}
 	setCookie(w, r, "")
 	respond(w, http.StatusOK, sessionView{Enabled: true})
+}
+
+// Every project and resource operation uses the same session and account checks.
+func (h *handler) personal(next func(http.ResponseWriter, *http.Request, string)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		ctx := r.Context()
+		token := sessionToken(r)
+		if token == "" {
+			fail(w, http.StatusUnauthorized, "请先登录")
+			return
+		}
+		user, err := h.store.session(ctx, token)
+		switch {
+		case errors.Is(err, errUnauthorized):
+			fail(w, http.StatusUnauthorized, "登录已失效，请重新登录")
+		case err != nil:
+			h.unavailable(w, err)
+		case user.Role != roleUser:
+			fail(w, http.StatusForbidden, "当前账号只能查看监控")
+		// 防止其他标签页切换用户后，旧表单以新身份提交。归属始终取自数据库。
+		case r.Header.Get("X-LabHerd-User") != user.ID:
+			fail(w, http.StatusForbidden, "当前账号已变化，请重新打开工作区")
+		default:
+			next(w, r, user.ID)
+		}
+	}
 }
