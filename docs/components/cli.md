@@ -9,12 +9,31 @@
 ```bash
 CGO_ENABLED=0 make labherd
 ./bin/labherd --version
+./bin/labherd help
+./bin/labherd help doctor
 ./bin/labherd nodes --controller http://127.0.0.1:8080
 ./bin/labherd nodes --free --model 4090 --min-vram 20G
 ./bin/labherd nodes --json
 ```
 
 `nodes` 只读取 Controller，默认地址为 `http://127.0.0.1:8080`。不需要 SSH 或个人配置。表格按 GPU 展示，磁盘按节点逐个列出。剩余显存取总量减已用，空闲时长来自 Controller。离线、失联、样本无效和缺少必要字段时不计入空闲。实时状态无法判定时不参与显存筛选。低负载但仍有计算进程的 GPU 也不计入空闲。
+
+## 命令帮助与 AI Agent
+
+运行 `labherd help` 查看常用命令。`labherd help nodes` 和 `labherd nodes --help` 等价，`doctor` 同理。帮助输出到标准输出，无需读取个人配置、访问 Controller 或连接 SSH。已发布的 rc.10 只有基础帮助，新版帮助需要更新发起端的个人 CLI。
+
+```bash
+labherd help-agent           # 给 AI Agent 阅读的操作指南
+labherd help-agent --json    # 给程序解析的命令、选项、示例和退出码
+labherd nodes --free --json
+labherd doctor --node train --purpose output --need 50G --json
+```
+
+将 `train` 换成个人配置中已授权的节点。非交互 SSH 会话若找不到命令，可用 `~/.local/bin/labherd`。网页账号、SSH 密钥和个人配置均无需粘贴到 AI 对话。
+
+机器可读指南的 `schema_version` 为 1，`cli_version` 标明程序版本。`commands` 按命令名索引。`example_argv` 是参数数组，将其中的 `NAME` 替换为已配置的目标，避免拼接 shell 字符串。`flags[].effect` 会标出临时写盘（`temporary_write`）和启动容器（`run_container`）的选项。两者都应在获得对应授权后使用。
+
+查询和诊断时分开捕获标准输出、标准错误和退出码。即使退出码为 1 或 2，仍应读取已有的 JSON 报告。默认只读检查常返回 2，表示有条件尚未验证。先报告缺失的验证项，不要自动追加试写或启动容器。退出码 0 也不能保证有空闲卡，应单独检查 `nodes[].gpus[].load` 或 `reports[].free_gpus`。
 
 ## 个人配置
 
