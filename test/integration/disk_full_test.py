@@ -28,7 +28,7 @@ def stop(proc):
 
 
 class DiskFullTest(unittest.TestCase):
-    def start(self, output):
+    def start(self, output, mounts=None):
         with socket.socket() as grpc, socket.socket() as http:
             grpc.bind(("127.0.0.1", 0))
             http.bind(("127.0.0.1", 0))
@@ -41,14 +41,19 @@ class DiskFullTest(unittest.TestCase):
             ("agent", [f"-controller={addr}", "-node-id=check", "-interval=50ms",
                        "-nvidia-smi=/bin/false"]),
         ):
-            proc = Popen([BIN / f"labherd-{role}", "-log-level=debug", *args],
+            cmd = [BIN / f"labherd-{role}", "-log-level=debug", *args]
+            if mounts and role == "agent":
+                # 在隔离命名空间中仅替换这个 PID 的挂载表。statfs 仍查实际的限容盘。
+                cmd = ["bash", "-ec", 'mount --bind "$1" "/proc/$$/mounts"; shift; exec "$@"',
+                       "test-agent", mounts, *cmd]
+            proc = Popen(cmd,
                          stderr=output, env=dict(os.environ, LABHERD_WEB_DIR=""))
             self.addCleanup(stop, proc)
             self.procs.append(proc)
             if role == "controller":
                 self.wait_for("/")
 
-    def wait_for(self, path, previous=None):
+    def wait_for(self, path, previous=None, volume=None, full=False):
         deadline = time.monotonic() + 6
         while time.monotonic() < deadline:
             for proc in self.procs:
@@ -59,6 +64,12 @@ class DiskFullTest(unittest.TestCase):
                         self.assertTrue(response.read())
                         return
                     node = json.load(response)
+                    if volume is not None:
+                        disks = node["host"]["disks"] or []
+                        if not any(d["mount_point"] == str(volume) and (d["available_bytes"] == 0) == full
+                                   for d in disks):
+                            time.sleep(0.05)
+                            continue
                     if node["status"] == "online" and node["sampled_at"] and node["sampled_at"] != previous:
                         return node["sampled_at"]
             except HTTPError as err:
