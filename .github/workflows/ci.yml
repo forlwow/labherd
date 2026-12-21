@@ -1,19 +1,28 @@
 name: ci
 
 on:
-  push:
-    branches: [main]
-  pull_request:
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: '待核对标题与提交的 PR 编号，运行分支选该 PR 的源分支'
+        required: true
+        type: string
 
 permissions:
   contents: read
+  pull-requests: read
 
-# 同一分支有新推送时，取消还在跑的旧任务
+# 同一分支重新发起检查时，取消还在跑的旧任务
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
+  check:
+    uses: ./.github/workflows/pr-title.yml
+    with:
+      pr_number: ${{ inputs.pr_number }}
+
   lint:
     runs-on: ubuntu-latest
     steps:
@@ -44,6 +53,8 @@ jobs:
         run: go test -race -coverprofile=coverage.out ./...
       - name: 部署脚本回滚测试
         run: python3 -B test/integration/update_test.py
+      - name: 时间诊断测试
+        run: python3 -B -Werror test/integration/diagnose_time_test.py
       - name: 覆盖率汇总
         run: go tool cover -func=coverage.out | tail -n 1
       - uses: actions/upload-artifact@v7
@@ -70,7 +81,8 @@ jobs:
         run: make release
       - run: ./bin/labherd-agent -version && ./bin/labherd-controller -version
       - name: 满盘和日志管道故障测试
-        run: python3 -B test/integration/disk_full_test.py
+        run: |
+          python3 -B -Werror test/integration/disk_full_test.py
 
   web:
     runs-on: ubuntu-latest
