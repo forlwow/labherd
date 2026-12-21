@@ -11,6 +11,8 @@ import (
 	"net/http"
 	"sync"
 	"time"
+
+	"github.com/forlwow/labherd/internal/controller/registry"
 )
 
 // Prefix is isolated from public monitoring endpoints and scopes the session cookie.
@@ -19,6 +21,7 @@ const Prefix = "/api/v1/workspace/"
 const cookieName = "labherd_session"
 
 type handler struct {
+	nodes *registry.Registry
 	store *Store
 	log   *slog.Logger
 	slots chan struct{}
@@ -28,8 +31,8 @@ type handler struct {
 }
 
 // Handler serves the private API. A nil store explicitly advertises monitoring-only mode.
-func Handler(store *Store, log *slog.Logger) http.Handler {
-	h := &handler{store: store, log: log, slots: make(chan struct{}, 2)}
+func Handler(store *Store, log *slog.Logger, nodes *registry.Registry) http.Handler {
+	h := &handler{store: store, log: log, nodes: nodes, slots: make(chan struct{}, 2)}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET "+Prefix+"session", h.current)
 	mux.HandleFunc("POST "+Prefix+"login", h.login)
@@ -41,6 +44,11 @@ func Handler(store *Store, log *slog.Logger) http.Handler {
 		mux.HandleFunc("PUT "+Prefix+collection+"/{id}", private)
 	}
 	register("projects", h.projects)
+	mux.HandleFunc("POST "+Prefix+"runner/register", h.personal(h.registerRunner))
+	mux.HandleFunc("POST "+Prefix+"runner/poll", h.personal(h.poll))
+	mux.HandleFunc("GET "+Prefix+"preparations", h.personal(h.preparations))
+	mux.HandleFunc("POST "+Prefix+"preparations", h.personal(h.submit))
+	mux.HandleFunc("PUT "+Prefix+"targets/{id}", h.personal(h.target))
 	for _, kind := range []resourceKind{environments, datasets} {
 		register(string(kind), func(w http.ResponseWriter, r *http.Request, userID string) {
 			h.resources(w, r, userID, kind)
@@ -64,7 +72,11 @@ func Handler(store *Store, log *slog.Logger) http.Handler {
 				fail(w, http.StatusUnsupportedMediaType, "需要 JSON 请求")
 				return
 			}
-			r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
+			limit := int64(16 << 10)
+			if r.URL.Path == Prefix+"runner/poll" || r.URL.Path == Prefix+"runner/register" {
+				limit = 128 << 10
+			}
+			r.Body = http.MaxBytesReader(w, r.Body, limit)
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 		defer cancel()

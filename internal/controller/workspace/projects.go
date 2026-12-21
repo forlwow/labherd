@@ -13,6 +13,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+
+	"github.com/forlwow/labherd/internal/runner"
 )
 
 // The browser can supply project metadata, never an owner, account or runner.
@@ -31,8 +33,9 @@ type projectInput struct {
 
 type project struct {
 	projectInput
-	ID        string    `json:"id"`
-	UpdatedAt time.Time `json:"updated_at"`
+	Target    runner.Target `json:"target"`
+	ID        string        `json:"id"`
+	UpdatedAt time.Time     `json:"updated_at"`
 }
 
 func validText(value string, maxLen int) bool {
@@ -112,12 +115,12 @@ const projectFields = `name, source_path,
     COALESCE((SELECT e.name FROM environments e WHERE e.user_id=projects.user_id AND e.id=projects.environment_id), environment),
     COALESCE((SELECT d.path FROM datasets d WHERE d.user_id=projects.user_id AND d.id=projects.dataset_id), dataset_path),
     output_path, command, archived, revision, id, updated_at,
-    COALESCE(environment_id::text,''), COALESCE(dataset_id::text,'')`
+    COALESCE(environment_id::text,''), COALESCE(dataset_id::text,''), target`
 
 func readProject(row pgx.Row) (project, error) {
 	var p project
 	err := row.Scan(&p.Name, &p.SourcePath, &p.Environment, &p.DatasetPath,
-		&p.OutputPath, &p.Command, &p.Archived, &p.Revision, &p.ID, &p.UpdatedAt, &p.EnvironmentID, &p.DatasetID)
+		&p.OutputPath, &p.Command, &p.Archived, &p.Revision, &p.ID, &p.UpdatedAt, &p.EnvironmentID, &p.DatasetID, &p.Target)
 	return p, err
 }
 

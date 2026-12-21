@@ -13,8 +13,8 @@ import (
 
 func TestHandler_MonitorOnly(t *testing.T) {
 	t.Parallel()
-	h := Handler(nil, slog.New(slog.DiscardHandler))
-	for _, endpoint := range []string{"session", "projects", "environments", "datasets", "login", "logout"} {
+	h := Handler(nil, slog.New(slog.DiscardHandler), nil)
+	for _, endpoint := range []string{"session", "projects", "environments", "datasets", "login", "logout", "runner/register", "runner/poll", "preparations", "targets"} {
 		w := httptest.NewRecorder()
 		method := http.MethodGet
 		if endpoint == "login" || endpoint == "logout" {
@@ -37,7 +37,7 @@ func TestHandler_MonitorOnly(t *testing.T) {
 
 func TestHandler_RejectsUnsafeRequests(t *testing.T) {
 	t.Parallel()
-	h := Handler(&Store{}, slog.New(slog.DiscardHandler))
+	h := Handler(&Store{}, slog.New(slog.DiscardHandler), nil)
 	for _, tc := range []struct {
 		path, origin, marker, content, data string
 		want                                int

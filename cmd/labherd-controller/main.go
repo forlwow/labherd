@@ -119,7 +119,7 @@ func run(output io.Writer) error {
 	defer grpcSrv.Stop()
 
 	mux := http.NewServeMux()
-	mux.Handle(workspace.Prefix, workspace.Handler(store, log))
+	mux.Handle(workspace.Prefix, workspace.Handler(store, log, reg))
 	mux.Handle("/api/", api.NewHandler(reg, log))
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if store != nil {

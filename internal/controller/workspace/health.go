@@ -32,6 +32,8 @@ func (s *Store) Check(ctx context.Context) string {
 		"SELECT id,username,password_hash,role,disabled,updated_at FROM users",
 		"SELECT id,user_id,token_hash,expires_at,created_at FROM sessions",
 		"SELECT " + projectFields + " FROM projects",
+		"SELECT id,user_id,session_id,secret_hash,inventory,updated_at FROM runners",
+		"SELECT sequence_no,id,user_id,runner_id,project_id,request,state,result,created_at,updated_at FROM preparations",
 		"SELECT " + environmentFields + " FROM environments",
 		"SELECT " + datasetFields + " FROM datasets",
 	} {
