@@ -1,4 +1,4 @@
-# Controller 部署。以后 PostgreSQL 与 VictoriaMetrics 也加在这里。
+# 默认仅启动监控。个人工作区额外加载 workspace.yaml。
 # 用法见 docs/operations/deploy.md：
 #   cp .env.example .env    # 按需修改
 #   docker compose up -d

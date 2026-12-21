@@ -1,0 +1,30 @@
+# 可选的个人工作区。使用 .env 中的 COMPOSE_FILE 让 update.sh 也读取此文件。
+services:
+  controller:
+    environment:
+      LABHERD_DATABASE_URL: "postgres://workspace:${LABHERD_DB_PASSWORD:?set a random hex password}@127.0.0.1:${LABHERD_DB_PORT:-15432}/labherd?sslmode=disable"
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${LABHERD_DB_PORT:-15432}:5432"
+    environment:
+      POSTGRES_DB: labherd
+      POSTGRES_PASSWORD: ${LABHERD_DB_ADMIN_PASSWORD:?set a separate database admin password}
+      LABHERD_DB_PASSWORD: ${LABHERD_DB_PASSWORD:?set a random hex password}
+    volumes:
+      - workspace_data:/var/lib/postgresql/data
+      - ./init-workspace.sh:/docker-entrypoint-initdb.d/01-workspace.sh:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "labherd"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+
+volumes:
+  workspace_data:

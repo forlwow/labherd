@@ -40,6 +40,7 @@ func Handler(store *Store, log *slog.Logger) http.Handler {
 		mux.HandleFunc("POST "+Prefix+collection, private)
 		mux.HandleFunc("PUT "+Prefix+collection+"/{id}", private)
 	}
+	register("projects", h.projects)
 	for _, kind := range []resourceKind{environments, datasets} {
 		register(string(kind), func(w http.ResponseWriter, r *http.Request, userID string) {
 			h.resources(w, r, userID, kind)
