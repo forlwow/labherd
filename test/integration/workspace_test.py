@@ -91,6 +91,22 @@ class WorkspaceTest(unittest.TestCase):
         with patch.dict(os.environ, self.env):
             self.stack.start(subprocess.DEVNULL)
 
+    def test_password_lengths(self):
+        self.admin("migrate")
+        self.admin("create-user", "writer", password="!\n")
+        credentials = {"username": "writer", "password": "!"}
+        first = self.api("login", data=credentials)
+        limit = "密" * 24  # 72 UTF-8 bytes
+        self.admin("reset-password", "writer", password=limit + "x", success=False)
+        self.assertIsNotNone(self.api("session", user=first)["user"])
+        self.admin("reset-password", "writer", password=limit + "\r\n")
+        self.assertIsNone(self.api("session", user=first)["user"])
+        self.api("login", 401, credentials)
+        self.api("login", data=dict(credentials, password=limit))
+        self.admin("reset-password", "writer", password=" 短 ")
+        self.api("login", 401, dict(credentials, password="短"))
+        self.api("login", data=dict(credentials, password=" 短 "))
+
     def test_project_paths(self):
         self.admin("migrate")
         password = secrets.token_hex(12)

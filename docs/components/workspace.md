@@ -21,7 +21,9 @@ docker compose run --rm --no-deps -T controller -workspace migrate
 
 每步成功后再继续。额外的 [Compose 文件](../../deploy/compose/workspace.yaml)将 PostgreSQL 17 端口绑定到 `127.0.0.1:15432`。端口冲突时在 `.env` 中设置 `LABHERD_DB_PORT`。数据保存在命名卷 `workspace_data`。[PostgreSQL 官方镜像](https://hub.docker.com/_/postgres)仅在空卷上运行[初始化脚本](../../deploy/compose/init-workspace.sh)，为 Controller 创建普通数据库角色和专用 schema。已有卷请保留原密码，修改环境变量不会修改库内密码。
 
-**第二步，创建首个账号。** 将 `researcher` 换成自己的网页用户名。终端输入一行独立密码，长度为 12～72 字节。密码通过标准输入传递。没有默认账号，也没有公开注册入口。
+**第二步，创建首个账号。** 将 `researcher` 换成自己的网页用户名。建号和重置密码都从标准输入读取一行独立密码。密码不能为空、全为空白或含有 NUL，最多 72 个 UTF-8 字节。首尾空格计入密码。短密码容易被猜中，建议使用较长的独立口令。没有默认账号，也没有公开注册入口。
+
+已发布的 `v0.1.0-rc.10` 在建号和改密时仍要求至少 12 字节。该限制由执行维护命令的 Controller 程序检查。已有账号无需迁移或重置密码。
 
 ```bash
 (

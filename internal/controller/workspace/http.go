@@ -158,7 +158,7 @@ func (h *handler) login(w http.ResponseWriter, r *http.Request) {
 		Username string `json:"username"`
 		Password string `json:"password"`
 	}
-	if !decode(r, &input) || len(input.Password) > 72 || !usernamePattern.MatchString(input.Username) || input.Password == "" {
+	if !decode(r, &input) || !usernamePattern.MatchString(input.Username) || !validPassword(input.Password) {
 		fail(w, http.StatusBadRequest, "请检查用户名和密码格式")
 		return
 	}
