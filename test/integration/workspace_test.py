@@ -5,9 +5,11 @@ import os
 import secrets
 import shutil
 import subprocess
+import tempfile
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request
@@ -88,8 +90,135 @@ class WorkspaceTest(unittest.TestCase):
             self.env["LABHERD_DATABASE_URL"] += "&default_transaction_isolation=repeatable%20read"
         self.stack = monitoring.DiskFullTest()
         self.addCleanup(self.stack.doCleanups)
+        self.smi = "/bin/false"
+        if self._testMethodName == "test_runner":
+            tmp = tempfile.TemporaryDirectory()
+            self.addCleanup(tmp.cleanup)
+            self.smi = Path(tmp.name) / "nvidia-smi"
+            self.smi.write_text("""#!/bin/sh
+case "$1" in
+  --query-gpu=uuid,index,*) echo 'GPU-abc, 0, Test GPU, 24000, 570.0' ;;
+  --query-gpu=uuid,utilization.gpu,*) echo 'GPU-abc, 15, 100, 45, 85' ;;
+  --query-gpu=index,uuid,*) echo '0, GPU-abc, 570.0, 8.6' ;;
+  *) exit 1 ;;
+esac
+""", encoding="utf8")
+            self.smi.chmod(0o700)
         with patch.dict(os.environ, self.env):
-            self.stack.start(subprocess.DEVNULL)
+            self.stack.start(subprocess.DEVNULL, nvidia_smi=self.smi)
+
+    def test_runner(self):
+        self.admin("migrate")
+        password = secrets.token_hex(18)
+        self.admin("create-user", "researcher", password=password)
+        self.admin("create-user", "other", password=password)
+        web = self.api("login", data=dict(username="researcher", password=password))
+        other = self.api("login", data=dict(username="other", password=password))
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        home = Path(tmp.name)
+        src = home / "source"
+        src.mkdir()
+        (src / "model.py").write_text("print('hello')", encoding="utf8")
+        dst = home / "target"
+        cfg = home / "config.yaml"
+        mount = subprocess.check_output(["findmnt", "-n", "-o", "TARGET", "-T", home], text=True).strip()
+        cfg.write_text(json.dumps({"controller": self.stack.url, "nodes": {
+            "gpu": {"id": "check", "local": True, "storage": [
+                {"mount": mount, "path": str(dst)}, {"mount": mount, "path": str(home / "output"), "uses": ["output"]}]}
+        }}), encoding="utf8")
+        env = dict(os.environ, XDG_CONFIG_HOME=tmp.name, LABHERD_CONFIG=str(cfg), LABHERD_CONTROLLER_URL="",
+                   PATH=str(self.smi.parent) + os.pathsep + os.environ["PATH"])
+        binary = monitoring.BIN / "labherd"
+
+        def cli(*args, stdin=None, success=True):
+            run = subprocess.run([binary, *args, "--json"], input=stdin, capture_output=True,
+                                 text=True, env=env, timeout=12)
+            self.assertEqual(run.returncode == 0, success, run.stderr)
+            self.assertNotIn(password, run.stderr + run.stdout)
+            if success:
+                return json.loads(run.stdout)
+
+        cli("login", "--user", "researcher", stdin=password+"\n")
+        self.assertEqual((home / "labherd/session.json").stat().st_mode & 0o777, 0o600)
+        self.api("preparations", 401)
+        self.api("runner/poll", 400, {}, web)
+        self.api("preparations", 403, user=(other[0], web[1]))
+        self.assertIsNone(cli("jobs")["runner"])
+        self.api("runner/register", 400, {"name": "missing-key", "nodes": []}, web)
+        cli("envs", "create", "my-env")
+        self.api("datasets", 201, dict(name="imgs", path=str(src / "imgs")), web)
+        p = cli("projects", "create", "trial", "--source", str(src), "--dataset", "imgs", "--env", "my-env")
+        self.assertEqual(self.api("projects", user=web)["projects"][0], p)
+        p = cli("projects", "edit", "trial", "--command", "never run a training command")
+        self.assertEqual(p["environment"], "my-env")
+        self.assertEqual(p["dataset_path"], str(src / "imgs"))
+        self.assertEqual(self.api("projects", user=other)["projects"], [])
+        cli("prepare", "trial", "--node", "gpu", success=False)
+        proc = subprocess.Popen([binary, "runner", "--source", src], env=env, stderr=subprocess.DEVNULL)
+        self.addCleanup(monitoring.stop, proc)
+
+        def wait_for(job=None):
+            for _ in range(90):
+                self.assertIsNone(proc.poll())
+                data = self.api("preparations", user=web)
+                if not job and data["runner"]:
+                    return data
+                for item in data["jobs"]:
+                    if item["id"] == job and item["state"] in ("done", "failed"):
+                        return item
+                time.sleep(0.15)
+            self.fail("runner timeout")
+
+        self.assertEqual(wait_for()["runner"]["nodes"][0]["alias"], "gpu")
+        self.assertIsNone(self.api("preparations", user=other)["runner"])
+        cli("target", "trial", "--node", "gpu", "--disk", str(home / "output"), success=False)
+        p = cli("target", "trial", "--node", "gpu", "--disk", str(dst), "--gpu", "0", "--output-disk", str(home / "output"))
+        self.assertEqual(p["target"]["gpu_uuid"], "GPU-abc")
+        self.assertEqual(self.api("projects", user=web)["projects"][0]["target"], p["target"])
+        req = dict(project_id=p["id"], revision=p["revision"], target=p["target"], action="preview")
+        self.api("preparations", 409, req, other)
+        self.api("preparations", 400, dict(req, action="exec"), web)
+        self.api("preparations", 400, dict(req, target=dict(p["target"], storage="/other")), web)
+        self.api("preparations", 400, dict(req, target=dict(p["target"], gpu_uuid="GPU-123")), web)
+        self.api("preparations", 409, dict(req, revision=1), web)
+        self.api("preparations", 400, dict(req, action="sync"), web)
+        self.api("preparations", 409, dict(req, action="sync", preview_id=p["id"]), web)
+        preview = self.api("preparations", 201, req, web)
+        result = wait_for(preview["id"])
+        self.assertEqual(result["state"], "done", result)
+        self.assertEqual(result["result"]["added"], 1)
+        self.assertFalse(dst.exists())
+        (src / "model.py").write_text("updated", encoding="utf8")
+        stale = cli("prepare", "trial", "--sync", preview["id"])
+        self.assertEqual(wait_for(stale["id"])["state"], "failed")
+        self.assertFalse(dst.exists())
+        preview = cli("prepare", "trial")
+        self.assertEqual(wait_for(preview["id"])["state"], "done")
+        # Ordering must not depend on wall-clock corrections between preview and sync.
+        self.sql("UPDATE preparations SET created_at=now()+interval '5 minutes'")
+        job = self.api("preparations", 201, dict(req, action="sync", preview_id=preview["id"]), web)
+        result = wait_for(job["id"])
+        self.assertEqual(result["state"], "done", result)
+        snapshot = Path(result["result"]["snapshot"])
+        self.assertEqual((snapshot / "model.py").read_text(encoding="utf8"), "updated")
+        self.assertEqual(cli("jobs")["jobs"][0]["id"], job["id"])
+        self.api("preparations", 409, dict(req, action="sync", preview_id=preview["id"]), web)
+        self.assertEqual(self.api("preparations", user=other)["jobs"], [])
+        checked = cli("prepare", "trial", "--check")
+        self.assertIn("report", wait_for(checked["id"])["result"])
+        self.sql("""CREATE FUNCTION reject_preparation() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN RAISE EXCEPTION 'full' USING ERRCODE='53100'; END $$;
+                    CREATE TRIGGER disk_full BEFORE INSERT ON preparations
+                    FOR EACH ROW EXECUTE FUNCTION reject_preparation()""")
+        self.api("preparations", 503, req, web)
+        self.assertTrue(cli("nodes")["nodes"])
+        self.sql("DROP TRIGGER disk_full ON preparations")
+        self.sql("UPDATE runners SET updated_at=now()-interval '1 minute'")
+        self.assertIsNone(self.api("preparations", user=web)["runner"])
+        cli("logout")
+        self.assertFalse((home / "labherd/session.json").exists())
+        cli("projects", success=False)
 
     def test_project_paths(self):
         self.admin("migrate")

@@ -28,7 +28,7 @@ def stop(proc):
 
 
 class DiskFullTest(unittest.TestCase):
-    def start(self, output, mounts=None):
+    def start(self, output, mounts=None, *, nvidia_smi="/bin/false"):
         with socket.socket() as grpc, socket.socket() as http:
             grpc.bind(("127.0.0.1", 0))
             http.bind(("127.0.0.1", 0))
@@ -39,7 +39,7 @@ class DiskFullTest(unittest.TestCase):
         for role, args in (
             ("controller", [f"-listen={addr}", f"-http-listen={http_addr}"]),
             ("agent", [f"-controller={addr}", "-node-id=check", "-interval=50ms",
-                       "-nvidia-smi=/bin/false"]),
+                       f"-nvidia-smi={nvidia_smi}"]),
         ):
             cmd = [BIN / f"labherd-{role}", "-log-level=debug", *args]
             if mounts and role == "agent":
