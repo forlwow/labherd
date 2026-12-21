@@ -46,6 +46,14 @@ func Open(url string) (*Store, error) {
 // Close releases database connections.
 func (s *Store) Close() { s.db.Close() }
 
+func errorKind(err error) string {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		return pgErr.Code
+	}
+	return fmt.Sprintf("%T", err)
+}
+
 const (
 	roleUser   = "user"
 	roleViewer = "viewer"

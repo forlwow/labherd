@@ -116,12 +116,21 @@ func run(output io.Writer) error {
 	defer grpcSrv.Stop()
 
 	mux := http.NewServeMux()
+	mux.Handle(workspace.Prefix, workspace.Handler(store, log))
 	mux.Handle("/api/", api.NewHandler(reg, log))
-	mux.Handle("/", pages)
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if store != nil {
+			// 登录和项目编辑入口不能被其他页面嵌入。
+			w.Header().Set("Content-Security-Policy", "frame-ancestors 'none'")
+		}
+		pages.ServeHTTP(w, r)
+	})
 
 	httpSrv := &http.Server{
 		Handler:           mux,
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
