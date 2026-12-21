@@ -1,38 +1,27 @@
 name: pr-title
 
 on:
-  pull_request:
-    types: [opened, edited, synchronize, reopened]
+  workflow_call:
+    inputs:
+      pr_number:
+        required: true
+        type: string
 
 permissions:
+  contents: read
   pull-requests: read
 
 jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-      # PR 标题会成为 squash 合并后 main 上的提交信息，所以必须符合规范
-      - uses: amannn/action-semantic-pull-request@v6
+      - uses: actions/checkout@v7
+      - name: 核实正在检查的提交与实际 PR 标题
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          types: |
-            feat
-            fix
-            refactor
-            perf
-            test
-            docs
-            build
-            ci
-            chore
-          scopes: |
-            agent
-            controller
-            web
-            api
-            db
-            deploy
-            ci
-            docs
-          requireScope: false
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+        run: |
+          [[ $PR_NUMBER =~ ^[1-9][0-9]*$ ]]
+          pr=$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json title,headRefOid)
+          [[ $(jq -r .headRefOid <<< "$pr") == "$GITHUB_SHA" ]]
+          bash test/ci/check_title.sh "$(jq -r .title <<< "$pr")"

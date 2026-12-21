@@ -11,11 +11,14 @@ CMDS    := labherd-agent labherd-controller
 GO_TAGS := $(if $(wildcard web/dist/index.html),webui,)
 
 .DEFAULT_GOAL := help
-.PHONY: all proto proto-lint fmt lint test tidy-check build clean hooks help tools $(CMDS) \
+.PHONY: all ci proto proto-lint fmt lint test tidy-check build clean hooks help tools $(CMDS) \
         web-install web-lint web-test web-build release
 
 # ===== 组合目标 =====
 all: fmt lint test build ## 提交前完整检查
+
+ci: ## 本地 CI，PR_TITLE 可指定待合并的标题
+	bash test/ci/local.sh
 
 # ===== 代码生成与接口检查 =====
 
