@@ -45,4 +45,5 @@ verify_version() {
 verify_version "labherd-agent $version" ./bin/labherd-agent -version
 verify_version "labherd-controller: $version" ./bin/labherd-controller -version
 python3 -B -Werror test/integration/disk_full_test.py
+python3 -B -Werror test/integration/storage_full_test.py
 echo "本地 CI 通过 $version"

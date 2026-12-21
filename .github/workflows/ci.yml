@@ -85,6 +85,7 @@ jobs:
       - name: 满盘和日志管道故障测试
         run: |
           python3 -B -Werror test/integration/disk_full_test.py
+          python3 -B -Werror test/integration/storage_full_test.py
 
   web:
     runs-on: ubuntu-latest
