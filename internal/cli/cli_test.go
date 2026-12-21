@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -146,5 +147,104 @@ func TestRun_RejectBadArgs(t *testing.T) {
 		if _, err := invoke(t, args...); err == nil {
 			t.Error(args)
 		}
+	}
+}
+
+func TestReport_Recommendation(t *testing.T) {
+	ok := check{Status: "pass"}
+	a := report{Monitor: ok, SourceRsync: ok, Probe: &probeResult{
+		GPU: ok, Docker: ok, Rsync: ok, Devices: []device{{Container: ok}},
+		Storage: []storage{{Path: "/a", Usable: 100, check: check{Status: "fail"}}, {Path: "/b", Usable: 9, check: ok}, {Path: "/c", Usable: 5, check: ok}},
+	}}
+	if c := a.summarize(options{need: 8, write: true, gpu: -1}); c.Status != "pass" || a.Recommended != "/b" {
+		t.Fatal(a, c)
+	}
+	if c := a.summarize(options{need: 10, gpu: -1}); c.Status != "fail" {
+		t.Fatal(c)
+	}
+	if c := a.summarize(options{gpu: 42}); c.Status != "fail" {
+		t.Fatal(c)
+	}
+	a.Probe.Devices[0].Container = check{Status: "unknown"}
+	if c := a.summarize(options{gpu: -1}); c.Status != "unknown" {
+		t.Fatal(c)
+	}
+}
+
+func installTools(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	for name, body := range map[string]string{
+		"nvidia-smi": "echo '0, GPU-123, 550, 8.9'; echo '1, GPU-456, 550, 8.6'",
+		"docker":     `case " $* " in *" version "*) echo 25.0.1;; *" device=GPU-123 "*) echo GPU-123;; *) exit 2;; esac`,
+		"rsync":      "exit 0",
+	} {
+		// #nosec G306 -- 仅限当前用户执行的临时测试程序。
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\n"+body+"\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	return dir
+}
+
+func TestRun_DoctorLocal(t *testing.T) {
+	serve(t, exampleNodes)
+	dir := installTools(t)
+	path := filepath.Join(dir, "new folder", "cache")
+	writeConfig(t, "nodes:\n  gpu:\n    id: work\n    local: true\n    storage:\n      - {mount: '"+testMount(t, dir)+"', path: '"+path+"'}\n")
+	out, err := invoke(t, "doctor", "--node", "gpu")
+	if !errors.Is(err, ErrUnverified) || !strings.Contains(out, "未实测") {
+		t.Fatalf("%s %v", out, err)
+	}
+	if _, err = invoke(t, "doctor", "--node", "work", "--storage", dir, "--write-test"); err == nil {
+		t.Fatal("accepted unconfigured path")
+	}
+	out, err = invoke(t, "doctor", "--node", "gpu", "--storage", path, "--write-test", "--gpu-test", "trusted", "--gpu", "0", "--json")
+	var got struct{ Reports []report }
+	if err != nil || json.Unmarshal([]byte(out), &got) != nil || len(got.Reports) != 1 || got.Reports[0].Result.Status != "pass" || got.Reports[0].Recommended != path {
+		t.Fatalf("%s %v", out, err)
+	}
+	if _, err = os.Stat(filepath.Dir(path)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unexpected leftover: %v", err)
+	}
+}
+
+func TestRun_DoctorAllUsesOnlyPersonalSSHTargets(t *testing.T) {
+	serve(t, exampleNodes)
+	dir := t.TempDir()
+	t.Setenv("SSH_LOG", filepath.Join(dir, "targets"))
+	// 以测试程序记录实际传给 SSH 的目标和固定远端命令。
+	const fakeSSH = `#!/bin/sh
+cat >/dev/null
+printf '%s\n' "$*" >> "$SSH_LOG"
+echo "connection failed" >&2
+exit 255
+`
+	// #nosec G306 -- 仅限当前用户执行的临时测试程序。
+	if err := os.WriteFile(filepath.Join(dir, "ssh"), []byte(fakeSSH), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	writeConfig(t, "nodes: {a: {id: work, ssh: first}, b: {id: missing, ssh: second}}")
+	out, err := invoke(t, "doctor", "--all", "--json")
+	var got struct{ Reports []report }
+	if err == nil || json.Unmarshal([]byte(out), &got) != nil || len(got.Reports) != 2 {
+		t.Fatalf("%s %v", out, err)
+	}
+	for _, r := range got.Reports {
+		if r.Result.Status != "fail" || !strings.Contains(r.Connection.Message, "connection failed") {
+			t.Fatal(r)
+		}
+	}
+	data, err := os.ReadFile(filepath.Clean(filepath.Join(dir, "targets")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	records := strings.Split(strings.TrimSpace(string(data)), "\n")
+	if len(records) != 2 || !strings.HasSuffix(records[0], "-- first python3 -I -B -") ||
+		!strings.HasSuffix(records[1], "-- second python3 -I -B -") ||
+		!strings.Contains(records[0], "-oStrictHostKeyChecking=yes") {
+		t.Fatal(records)
 	}
 }

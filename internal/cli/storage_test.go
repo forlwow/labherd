@@ -1,6 +1,10 @@
 package cli
 
-import "testing"
+import (
+	"os/exec"
+	"strings"
+	"testing"
+)
 
 func TestConfig_StoragePolicy(t *testing.T) {
 	for _, entry := range []string{"uses: [unknown]", "uses: [code, code]", "uses: []", "max_write: -1", "budget: {}", "max_write_bytes: 42"} {
@@ -26,4 +30,15 @@ func TestPolicies_FilterBeforeAuthorization(t *testing.T) {
 			t.Fatalf("unexpected access for %+v", option)
 		}
 	}
+}
+
+func testMount(t *testing.T, dir string) string {
+	t.Helper()
+	findMount := exec.CommandContext(t.Context(), "findmnt", "-no", "TARGET", "-T", ".")
+	findMount.Dir = dir
+	mount, err := findMount.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.TrimSpace(string(mount))
 }
