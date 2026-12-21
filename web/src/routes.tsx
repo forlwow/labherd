@@ -10,6 +10,13 @@ export const routes: RouteObject[] = [
     children: [
       { index: true, element: <NodeListPage /> },
       { path: 'nodes/:nodeID', element: <NodeDetailPage /> },
+      {
+        path: 'projects',
+        lazy: async () => {
+          const { ProjectsPage } = await import('./pages/projects/ProjectsPage');
+          return { Component: ProjectsPage };
+        },
+      },
       { path: '*', element: <NotFoundPage /> },
     ],
   },

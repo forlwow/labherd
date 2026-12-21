@@ -2,6 +2,7 @@
 
 import argparse
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
@@ -11,6 +12,7 @@ import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch, call
+from zipfile import ZipFile
 
 spec = importlib.util.spec_from_file_location("update", Path(__file__).resolve().parents[2] / "deploy/update.py")
 update = importlib.util.module_from_spec(spec)
@@ -127,6 +129,117 @@ class UpdateTest(unittest.TestCase):
         self.assertEqual(os.readlink(base / "current"), "first")
         self.assertEqual(os.readlink(base / "previous"), "older")
         self.assertEqual(list(base.glob("release-*")), [])
+
+    def web_files(self):
+        files = {"index.html": b'<meta name="labherd-assets" content="labherd-assets.json">'
+                               b'<script src="/assets/index.js"></script>',
+                 "assets/index.js": b'import("./projects.js")',
+                 "assets/projects.js": b"projects", "assets/projects.css": b".page{}", "favicon.svg": b"<svg/>"}
+        files[update.VITE_MANIFEST] = json.dumps({
+            "index.html": {"file": "assets/index.js", "dynamicImports": ["projects"]},
+            "projects": {"file": "assets/projects.js", "css": ["assets/projects.css"]},
+        }).encode()
+        files[update.MANIFEST] = json.dumps({k: hashlib.sha256(v).hexdigest() for k, v in files.items()}).encode()
+        return files
+
+    def package(self, files):
+        buf = io.BytesIO()
+        with ZipFile(buf, "w") as archive:
+            for name, data in files.items():
+                archive.writestr(name, data)
+        return argparse.Namespace(buffer=io.BytesIO(buf.getvalue()))
+
+    def test_unpack_rejects_incomplete_or_changed_lazy_assets(self):
+        for name in ("assets/projects.js", "assets/projects.css", "favicon.svg", update.MANIFEST):
+            for change in ("remove", "replace"):
+                files = self.web_files()
+                if change == "remove":
+                    del files[name]
+                else:
+                    files[name] = b"corrupt"
+                with self.subTest(name=name, change=change), tempfile.TemporaryDirectory() as tmp, \
+                        patch("sys.stdin", self.package(files)), self.assertRaises(ValueError):
+                    update.unpack(Path(tmp))
+        with patch("sys.stdin", self.package(self.web_files())):
+            update.unpack(Path("dist"))
+        Path("dist/assets/projects.js").unlink()
+        with self.assertRaises(ValueError):
+            update.verify_build(Path("dist"))
+
+    def test_rollback_when_lazy_asset_served_from_old_release(self):
+        files = self.web_files()
+        base = Path("web")
+        base.mkdir()
+        update.point(base / "current", "first")
+        update.point(base / "previous", "older")
+
+        def get(url):
+            if url == "/api/v1/nodes":
+                return b'{"nodes":[]}', None
+            return files[url[1:] or "index.html"], "previous" if url.endswith("projects.css") else "current"
+
+        with patch.object(update, "get", side_effect=get), patch("sys.stdin", self.package(files)), \
+                self.assertRaisesRegex(ValueError, "projects.css"):
+            update.web("web-install", base, "", "controller:v1.0.0")
+        self.assertEqual(os.readlink(base / "current"), "first")
+        self.assertEqual(os.readlink(base / "previous"), "older")
+        self.assertEqual(list(base.glob("release-*")), [])
+
+    def test_missing_lazy_assets_before_checksumming(self):
+        for missing in ("assets/projects.js", "assets/projects.css"):
+            files = self.web_files()
+            del files[missing]
+            hashes = json.loads(files[update.MANIFEST])
+            del hashes[missing]
+            files[update.MANIFEST] = json.dumps(hashes).encode()
+            with self.subTest(missing=missing), tempfile.TemporaryDirectory() as tmp, \
+                    patch("sys.stdin", self.package(files)), self.assertRaisesRegex(ValueError, "Vite"):
+                update.unpack(Path(tmp))
+
+    def test_rejects_damaged_rollback_before_switching_links(self):
+        base = Path("web")
+        folder = base / "older"
+        with patch("sys.stdin", self.package(self.web_files())):
+            update.unpack(folder)
+        update.point(base / "current", "first")
+        update.point(base / "previous", "older")
+        html = folder / "index.html"
+        html.write_bytes(html.read_bytes().replace(b"labherd-assets.json", b"broken.json"))
+        (folder / "assets/projects.css").unlink()
+        with patch.object(update, "get", return_value=(b"", "current")), patch.object(update, "point") as point, \
+                self.assertRaisesRegex(ValueError, "清单"):
+            update.web("web-rollback", base, "", "controller:v1.0.0")
+        point.assert_not_called()
+        self.assertEqual(os.readlink(base / "current"), "first")
+        self.assertEqual(os.readlink(base / "previous"), "older")
+
+    def test_http_embedded_build_checks_lazy_assets_and_accepts_older_build(self):
+        files = self.web_files()
+        def get(url):
+            if url == "/api/v1/nodes":
+                return b'{"nodes":[]}', None
+            return files[url[1:] or "index.html"], "embedded"
+        with patch.object(update, "get", side_effect=get):
+            self.assertEqual(update.check(""), "embedded")
+            files["assets/projects.js"] = b"unexpected"
+            with self.assertRaisesRegex(ValueError, "projects.js"):
+                update.check("")
+            files["index.html"] = b'<script src="/assets/index.js"></script>'
+            self.assertEqual(update.check(""), "embedded")
+
+    def test_reset_preserves_pre_manifest_controller_compatibility_only(self):
+        files = self.web_files()
+
+        def get(url):
+            if url == "/api/v1/nodes":
+                return b'{"nodes":[]}', None
+            return files[url[1:] or "index.html"], "previous" if url.endswith("index.js") else "embedded"
+
+        with patch.object(update, "get", side_effect=get):
+            with self.assertRaisesRegex(ValueError, "index.js"):
+                update.check("")
+            files["index.html"] = b'<script src="/assets/index.js"></script>'
+            self.assertEqual(update.check(""), "embedded")
 
 
 if __name__ == "__main__":
