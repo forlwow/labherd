@@ -76,7 +76,7 @@ def remove_created(parent, name, child):
 
 
 @contextlib.contextmanager
-def directory(path, mount, create, previous=None):
+def directory(path, mount, create, previous=None, *, keep=False):
     # 逐级保持目录描述符，拒绝符号链接和嵌套挂载。只回收本次创建、仍为空的目录。
     flags = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_PATH
     with contextlib.ExitStack() as stack:
@@ -104,7 +104,7 @@ def directory(path, mount, create, previous=None):
                 created = True
                 fd = os.open(part, flags, dir_fd=parent)
             stack.callback(os.close, fd)
-            if created:
+            if created and not keep:
                 stack.callback(remove_created, parent, part, fd)
             if mount_id(fd) != expected:
                 raise StorageError("mount_changed", "实际挂载点与配置不符")
@@ -152,7 +152,7 @@ def space_check(fd, result, need, write):
     space = max(0, available - result["reserve_bytes"] - budget.get("committed_bytes", 0))
     usable = min(space, budget.get("quota_remaining_bytes", space),
                  result.get("max_write_bytes", space))
-    result.update(device=os.fstat(fd).st_dev, available_bytes=available, usable_bytes=usable)
+    result.update(device=os.fstat(fd).st_dev, mount_id=mount_id(fd), available_bytes=available, usable_bytes=usable)
     if stats.f_files:
         result["available_inodes"] = max(0, stats.f_favail)
     if stats.f_flag & os.ST_RDONLY:

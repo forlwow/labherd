@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/forlwow/labherd/internal/common/version"
@@ -31,6 +32,9 @@ func run(ctx context.Context, args []string, out, stderr io.Writer, policy polic
 		return showHelp(out, args)
 	}
 	cmd := args[0]
+	if slices.Contains(workspaceCommands, cmd) {
+		return privateRun(ctx, cmd, args[1:], out, stderr)
+	}
 	switch cmd {
 	case "-version", "--version", "version":
 		_, err := fmt.Fprintln(out, "labherd", version.Version)

@@ -1,0 +1,250 @@
+package cli
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"slices"
+	"strings"
+
+	"github.com/forlwow/labherd/internal/runner"
+)
+
+var workspaceCommands = []string{"login", "logout", "projects", "envs", "datasets", "runner", "prepare", "jobs", "target"}
+
+type privateOptions struct {
+	config, controller, user, name, node, disk, gpu, sync string
+	json, check                                           bool
+	sources                                               []string
+	values                                                map[string]string
+	paths                                                 map[string]string
+}
+
+func privateFlags(cmd string, o *privateOptions) *flag.FlagSet {
+	fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	fs.StringVar(&o.config, "config", "", "个人配置 `PATH`")
+	fs.StringVar(&o.controller, "controller", "", "工作区地址 `URL`")
+	if cmd != "runner" {
+		fs.BoolVar(&o.json, "json", false, "输出 JSON")
+	}
+	switch cmd {
+	case "login":
+		fs.StringVar(&o.user, "user", "", "网页用户名 `NAME`，密码从终端或标准输入读取")
+	case "runner":
+		fs.StringVar(&o.name, "name", "personal", "实例名称 `NAME`")
+		fs.Func("source", "授权一个项目源码目录 `PATH`，可重复", func(v string) error { o.sources = append(o.sources, v); return nil })
+	case "prepare", "target":
+		fs.StringVar(&o.node, "node", "", "节点 ID 或别名 `NAME`")
+		fs.StringVar(&o.disk, "disk", "", "已登记的代码目录或唯一挂载点 `PATH`，auto 推荐")
+		fs.StringVar(&o.gpu, "gpu", "", "GPU 序号或 UUID `GPU`，auto 推荐")
+		o.paths = map[string]string{}
+		for _, use := range []string{"dataset", "environment", "output", "cache"} {
+			fs.Func(use+"-disk", "该用途的目录 `PATH`，auto 跟随默认", func(v string) error { o.paths[use] = v; return nil })
+		}
+		if cmd == "prepare" {
+			fs.BoolVar(&o.check, "check", false, "仅检查环境，默认预览代码")
+			fs.StringVar(&o.sync, "sync", "", "确认对应预览 `ID` 并同步")
+		}
+	case "projects", "envs", "datasets":
+		fields := map[string]string{"name": "名称"}
+		if cmd == "projects" {
+			fields["source"] = "源码绝对路径"
+			fields["env"] = "已有环境名，留空解除关联"
+			fields["dataset"] = "已有数据集名，留空解除关联"
+			fields["environment"] = "手填 Conda 环境名"
+			fields["dataset-path"] = "手填数据目录"
+			fields["output"] = "输出目录"
+			fields["command"] = "单行启动命令，仅保存"
+		} else {
+			fields["description"] = "说明"
+			if cmd == "datasets" {
+				fields["path"] = "数据集绝对路径"
+			}
+		}
+		o.values = map[string]string{}
+		for key, desc := range fields {
+			fs.Func(key, desc+" `VALUE`", func(v string) error { o.values[key] = v; return nil })
+		}
+	}
+	return fs
+}
+
+func privateRun(ctx context.Context, cmd string, args []string, out, stderr io.Writer) error {
+	var o privateOptions
+	fs := privateFlags(cmd, &o)
+	o.controller, o.config = os.Getenv("LABHERD_CONTROLLER_URL"), os.Getenv("LABHERD_CONFIG")
+	var pos []string
+	for len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		pos = append(pos, args[0])
+		args = args[1:]
+	}
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return printCommandHelp(out, cmd)
+		}
+		return err
+	}
+	pos = append(pos, fs.Args()...)
+	var empty string
+	fs.Visit(func(f *flag.Flag) {
+		if (f.Name == "node" || f.Name == "gpu" || f.Name == "disk" || f.Name == "sync") && f.Value.String() == "" {
+			empty = f.Name
+		}
+	})
+	if empty != "" {
+		return fmt.Errorf("--%s 不能为空", empty)
+	}
+	if len(pos) > 0 && !slices.Contains([]string{"projects", "envs", "datasets", "target", "prepare"}, cmd) {
+		return fmt.Errorf("unexpected argument %q", pos[0])
+	}
+	cfg, err := readConfig(o.config)
+	if err != nil {
+		return err
+	}
+	if o.controller != "" {
+		cfg.Controller = o.controller
+	}
+	c, err := newWorkspaceClient(cfg.Controller, cmd == "login")
+	if err != nil {
+		return err
+	}
+	var value any
+	switch cmd {
+	case "login":
+		err = c.login(ctx, o.user, stderr)
+		value = map[string]string{"user": o.user, "message": "已登录"}
+	case "logout":
+		err = c.request(ctx, "POST", "logout", struct{}{}, nil)
+		if err == nil {
+			err = os.Remove(c.path)
+		}
+		value = map[string]string{"message": "已退出"}
+	case "runner":
+		return startRunner(ctx, c, cfg, o, stderr)
+	case "jobs":
+		var view runner.Overview
+		err = c.request(ctx, "GET", "preparations", nil, &view)
+		value = view
+	default:
+		var cat catalog
+		if err = c.request(ctx, "GET", "projects", nil, &cat); err != nil {
+			return err
+		}
+		if cmd == "target" || cmd == "prepare" {
+			value, err = c.prepareProject(ctx, cfg, cat, cmd, pos, o)
+		} else {
+			value, err = c.editCatalog(ctx, cat, cmd, pos, o)
+		}
+	}
+	if err != nil {
+		return err
+	}
+	enc := json.NewEncoder(out)
+	if !o.json {
+		enc.SetIndent("", "  ")
+	}
+	return enc.Encode(value)
+}
+
+type (
+	record  map[string]any
+	catalog map[string][]record
+)
+
+func lookup(items []record, name string) (record, error) {
+	var found record
+	for _, item := range items {
+		if item["name"] == name || item["id"] == name {
+			if found != nil {
+				return nil, errors.New("名称与其他记录 ID 冲突，请按 ID 指定")
+			}
+			found = item
+		}
+	}
+	if found == nil {
+		return nil, fmt.Errorf("找不到记录 %q", name)
+	}
+	return found, nil
+}
+
+func (c *workspaceClient) editCatalog(ctx context.Context, cat catalog, cmd string, pos []string, o privateOptions) (any, error) {
+	if cmd == "envs" {
+		cmd = "environments"
+	}
+	if len(pos) == 0 || (len(pos) == 1 && pos[0] == "list") {
+		if len(o.values) > 0 {
+			return nil, errors.New("修改请指定 create 或 edit")
+		}
+		return map[string][]record{cmd: cat[cmd]}, nil
+	}
+	if len(pos) != 2 || !slices.Contains([]string{"show", "create", "edit", "archive", "restore"}, pos[0]) {
+		return nil, errors.New("use list, show NAME, create NAME, edit NAME, archive NAME or restore NAME")
+	}
+	op, name := pos[0], pos[1]
+	if op != "create" && op != "edit" && len(o.values) > 0 {
+		return nil, errors.New("请单独使用 edit 修改字段")
+	}
+	body := record{"name": name}
+	method, route := "POST", cmd
+	if op != "create" {
+		item, err := lookup(cat[cmd], name)
+		if err != nil {
+			return nil, err
+		}
+		if op == "show" {
+			return item, nil
+		}
+		method, route = "PUT", cmd+"/"+fmt.Sprint(item["id"])
+		for _, key := range []string{"name", "revision", "archived", "source_path", "output_path", "environment", "environment_id", "dataset_path", "dataset_id", "command", "path", "description"} {
+			if v, ok := item[key]; ok {
+				body[key] = v
+			}
+		}
+		if op == "archive" || op == "restore" {
+			body["archived"] = op == "archive"
+		}
+	}
+	for k, v := range o.values {
+		switch k {
+		case "env", "dataset":
+			field, manual, kind := "environment_id", "environment", "environments"
+			if k == "dataset" {
+				field, manual, kind = "dataset_id", "dataset_path", "datasets"
+			}
+			if _, both := o.values[strings.ReplaceAll(manual, "_", "-")]; both {
+				return nil, errors.New("请选择资源关联或手填一项")
+			}
+			body[field], body[manual] = "", ""
+			if v != "" {
+				linked, err := lookup(cat[kind], v)
+				if err != nil {
+					return nil, err
+				}
+				body[field] = linked["id"]
+			}
+		case "source":
+			body["source_path"] = v
+		case "output":
+			body["output_path"] = v
+		case "environment":
+			body["environment_id"], body["environment"] = "", v
+		case "dataset-path":
+			body["dataset_id"], body["dataset_path"] = "", v
+		default:
+			body[k] = v
+		}
+	}
+	for field, manual := range map[string]string{"environment_id": "environment", "dataset_id": "dataset_path"} {
+		if body[field] != nil && body[field] != "" {
+			body[manual] = ""
+		}
+	}
+	var saved record
+	err := c.request(ctx, method, route, body, &saved)
+	return saved, err
+}

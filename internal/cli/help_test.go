@@ -51,8 +51,18 @@ func TestRun_AgentGuide(t *testing.T) {
 	text, err := invoke(t, "help-agent", "--json")
 	var g agentGuide
 	if err != nil || json.Unmarshal([]byte(text), &g) != nil || g.Schema != 1 ||
-		g.Version != version.Version || len(g.Commands) != 2 || len(g.Guidance) == 0 {
+		g.Version != version.Version || len(g.Commands) != 2+len(workspaceCommands) || len(g.Guidance) == 0 {
 		t.Fatalf("invalid guide: %v %s", err, text)
+	}
+	for _, cmd := range workspaceCommands {
+		topic, err := invoke(t, "help", cmd)
+		d := g.Commands[cmd]
+		if err != nil || !strings.Contains(topic, "labherd "+cmd) || d.Usage == "" || d.Output == "" || len(d.Example) < 2 {
+			t.Errorf("invalid topic %s", cmd)
+		}
+		if cmd == "prepare" && !slices.ContainsFunc(d.Flags, func(f flagHelp) bool { return f.Name == "--sync" && f.Effect == "publish_snapshot" }) {
+			t.Fatal("missing sync warning")
+		}
 	}
 	for i := range 3 {
 		if g.ExitCodes[i] == "" {

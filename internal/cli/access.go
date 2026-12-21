@@ -29,6 +29,7 @@ const (
 	testGPU      action = "gpu.test"
 	checkStorage action = "storage.check"
 	testWrite    action = "storage.write_test"
+	syncCode     action = "code.sync"
 )
 
 type resource struct {
@@ -56,7 +57,7 @@ func (personalPolicy) authorize(user principal, op action, r resource) error {
 			if user.Role == roleUser && r.NodeID != "" && r.OwnerID == user.ID {
 				return nil
 			}
-		case checkStorage, testWrite:
+		case checkStorage, testWrite, syncCode:
 			if user.Role == roleUser && r.NodeID != "" && r.OwnerID == user.ID && r.Path != "" {
 				return nil
 			}
