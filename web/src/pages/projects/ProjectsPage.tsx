@@ -29,6 +29,7 @@ import {
   type ProjectDraft,
   type Workspace,
 } from '../../api/workspace';
+import { PreparationDialog } from './PreparationDialog';
 import { ProjectEditor } from './ProjectEditor';
 import { ResourceList } from './ResourceList';
 import type { SaveResource } from './ResourceDialog';
@@ -87,6 +88,7 @@ function Projects({
   refreshSession: () => Promise<unknown>;
   revoke: (userID: string) => void;
 }) {
+  const [preparing, setPreparing] = useState<string | null>(null);
   const [view, setView] = useState('active');
   const [dialog, setDialog] = useState<Dialog | null>(null);
   const [isBusy, setBusy] = useState(false);
@@ -95,6 +97,7 @@ function Projects({
   const queryKey = ['projects', userID];
   const query = useQuery({
     queryKey,
+    refetchInterval: 15_000,
     enabled: !locked,
     queryFn: async ({ signal }) => {
       try {
@@ -110,6 +113,7 @@ function Projects({
   });
   const projects = query.data?.projects ?? [];
   const catalog = query.data?.catalog;
+  const selected = projects.find((p) => p.id === preparing && !p.archived);
   function handleRequestError(e: unknown) {
     if (accessDenied(e)) revoke(userID);
     if (e instanceof ApiError && (e.status === 409 || e.status === 404)) void query.refetch();
@@ -206,10 +210,27 @@ function Projects({
             </Paper>
           ) : (
             filtered.map((project) => (
-              <ProjectRow key={project.id} project={project} catalog={catalog} onOpen={setDialog} />
+              <ProjectRow
+                key={project.id}
+                project={project}
+                catalog={catalog}
+                onOpen={setDialog}
+                onPrepare={() => setPreparing(project.id)}
+              />
             ))
           )}
         </>
+      )}
+      {selected && (
+        <PreparationDialog
+          key={selected.id}
+          locked={locked}
+          project={selected}
+          userID={userID}
+          onClose={() => setPreparing(null)}
+          onError={handleRequestError}
+          onSave={(p) => remember((value) => withProject(value, p))}
+        />
       )}
       {dialog && dialog.kind !== 'archive' && (
         <ProjectEditor
@@ -323,10 +344,12 @@ function ProjectRow({
   project: p,
   catalog,
   onOpen,
+  onPrepare,
 }: {
   project: Project;
   catalog?: Catalog;
   onOpen: (dialog: Dialog) => void;
+  onPrepare: () => void;
 }) {
   const environment = catalog?.environments.find((item) => item.id === p.environment_id);
   const dataset = catalog?.datasets.find((item) => item.id === p.dataset_id);
@@ -355,8 +378,19 @@ function ProjectRow({
           <Text ff="monospace" size="sm" c="dimmed">
             {p.source_path}
           </Text>
+          {p.target?.node_id && (
+            <Text size="xs" c="dimmed">
+              默认目标 · {p.target.node_id} · {p.target.storage || '推荐磁盘'} ·{' '}
+              {p.target.gpu_uuid || '推荐 GPU'}
+            </Text>
+          )}
         </Stack>
         <Group gap="xs">
+          {!p.archived && p.target && (
+            <Button variant="light" size="xs" onClick={onPrepare}>
+              准备代码
+            </Button>
+          )}
           {!p.archived && (
             <Button
               variant="default"

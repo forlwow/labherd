@@ -70,6 +70,15 @@ curl -fsS http://127.0.0.1:8080/api/v1/nodes
 
 旧的归档项目如果有目录冲突，可以点“修正并恢复”。修改路径后点“保存并恢复”，即可沿用原项目和已有的资源关联。
 
+## 从网页准备代码
+
+1. 在存放源码的开发机上按[个人 CLI 手册](cli.md#从开发机准备代码)配置节点和磁盘，登录同一账号并启动 `labherd runner --source /work/demo`。将路径换成项目中填写的真实目录。只有开发机保存 SSH 配置，监控 Agent 无需改动。
+2. 打开“我的项目”，点“准备代码”。选择已授权节点、GPU 和代码目录，也可以让 Runner 推荐空闲卡和可用空间最大的候选目录。“分开选择其他存储位置”仅记录环境、数据集、编译缓存和输出的偏好。
+3. 点“保存为默认目标”可让两端复用选择。只想临时更换目标就直接点“检查环境”或“预览同步”。准备窗口会刷新任务状态，关闭窗口不会取消已提交的任务。网页上的项目列表约每 15 秒刷新一次。
+4. 检查实际目录、增删改明细、预计传输量和完整快照大小。点“开始同步”再点“确认同步”，由个人 Runner 把代码直接写入目标机。成功后在准备记录或 `labherd jobs` 中查看快照路径。CLI 创建的预览也可在相同目标下确认，反向同样适用。
+
+准备代码不占显存，不执行项目中的启动命令，也不安装环境或移动数据集。显示的 GPU 忙闲只代表采样时状态。Runner 离线时仍可查看项目和已有记录。任务失联后会标为失败，请核对目标再重试。详见 [Runner 设计](../adr/0012-personal-runner.md)。
+
 ## 工作区检查
 
 在部署机仓库根目录运行 `./update.sh workspace-check`。脚本核对入口状态、Compose 与运行容器的数据库配置，并在 Controller 容器内执行 `-workspace check`。直接运行二进制时使用 `./bin/labherd-controller -workspace check`，传入服务使用的数据库环境变量。
@@ -105,7 +114,7 @@ docker compose run --rm --no-deps -T controller -workspace enable-user -username
   umask 077
   backup="$HOME/labherd-$(date +%Y%m%d-%H%M%S).dump"
   docker compose exec -T postgres pg_dump -U postgres -d labherd \
-    --exclude-table-data=workspace.sessions -Fc > "$backup"
+    --exclude-table-data=workspace.sessions --exclude-table-data=workspace.runners -Fc > "$backup"
   docker compose exec -T postgres pg_restore -l < "$backup" >/dev/null
   printf '备份已写入 %s\n' "$backup"
 )
@@ -114,6 +123,8 @@ docker compose run --rm --no-deps -T controller -workspace enable-user -username
 恢复演练使用单独的空数据库，确保已创建 `workspace` 角色。使用 `pg_restore --exit-on-error` 恢复后核对项目和用户数、会话表为空。切换到新库时还需设置该库的角色搜索路径，参考初始化脚本。不要在生产卷上运行 `docker compose down -v` 或直接执行删除表的回退脚本。
 
 日常升级沿用仓库根目录的 `./update.sh controller <版本>`。脚本只更新 Controller，不迁移数据库。已启用工作区的旧版本首次升级到可复用资源时，需要执行 [0002 迁移](../../migrations/0002_project_resources.up.sql)。原项目的手填环境名和数据集目录保持原样，不自动按名称或路径关联。需要复用时，在项目编辑器中选已有资源或用“＋ 新建”登记当前值，再保存项目。
+
+从 rc.10 升级到支持个人 Runner 的版本需要 [0003 迁移](../../migrations/0003_personal_runner.up.sql)。已有项目默认未选择目标。备份不保留会话和在线 Runner，代码快照留在目标机，不在数据库备份中。升级配套网页、Controller 和发起端 CLI，原监控 Agent 可沿用。
 
 备份完成后，从仓库根目录执行以下命令。输入包含新迁移的已发布版本，使用该版本的 Controller 执行迁移，成功后再切换服务。首次启用时按上面的“首次启用”操作即可。
 

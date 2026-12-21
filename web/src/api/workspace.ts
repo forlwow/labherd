@@ -1,3 +1,4 @@
+import type { Target } from './preparations';
 import { ApiError, requestJSON } from './client';
 
 export interface Account {
@@ -26,6 +27,7 @@ export interface ProjectDraft {
 }
 
 export interface Project extends ProjectDraft {
+  target?: Target;
   id: string;
   updated_at: string;
 }
@@ -58,7 +60,7 @@ export interface Workspace {
 
 const BASE = '/api/v1/workspace/';
 
-function send<T>(route: string, method: 'POST' | 'PUT', data: unknown, userID?: string) {
+export function send<T>(route: string, method: 'POST' | 'PUT', data: unknown, userID?: string) {
   return requestJSON<T>(BASE + route, {
     method,
     mode: 'same-origin',
