@@ -53,11 +53,13 @@ type Props = {
 };
 
 export function PreparationDialog({ project: p, userID, locked, onSave, onError, onClose }: Props) {
-  const [target, setTarget] = useState<Target>(
-    p.target ?? { node_id: '', gpu_uuid: '', storage: '' },
-  );
+  const [selection, setSelection] = useState<{ revision: number; target: Target } | null>(null);
+  const target: Target =
+    selection?.revision === p.revision
+      ? selection.target
+      : (p.target ?? { node_id: '', gpu_uuid: '', storage: '' });
   const [busy, setBusy] = useState(false);
-  const [notice, setNotice] = useState('');
+  const [savedRevision, setSavedRevision] = useState<number | null>(null);
   const [error, setError] = useState('');
   const [confirm, setConfirm] = useState<string | null>(null);
   const nodes = useNodeList();
@@ -114,16 +116,12 @@ export function PreparationDialog({ project: p, userID, locked, onSave, onError,
   const preview = jobs.find((j) => j.request.action === 'preview');
   const ready =
     preview?.state === 'done' &&
+    preview.confirmable &&
     preview.result?.digest &&
     preview.request.revision === p.revision &&
     preview.request.dataset_path === p.dataset_path &&
-    sameTarget(preview.request.target, target) &&
-    !jobs.some((j) => j.request.preview_id === preview.id && j.state !== 'failed') &&
-    overview.dataUpdatedAt - Date.parse(preview.created_at) < 3600000;
-  const pending =
-    view?.jobs.some((j) => j.state === 'queued' || j.state === 'running') ||
-    latest?.state === 'queued' ||
-    latest?.state === 'running';
+    sameTarget(preview.request.target, target);
+  const pending = view?.jobs.some((j) => j.state === 'queued' || j.state === 'running');
   const invalid =
     !candidate ||
     !live ||
@@ -135,20 +133,21 @@ export function PreparationDialog({ project: p, userID, locked, onSave, onError,
     );
   const disabled = invalid || overview.isError || busy || !!pending;
   function change(next: Target) {
-    setTarget(next);
+    setSelection({ revision: p.revision, target: next });
     setConfirm(null);
-    setNotice('');
+    setSavedRevision(null);
     setError('');
   }
   async function handleAction(action: Action | 'save') {
     if (disabled) return;
     setBusy(true);
-    setNotice('');
+    setSavedRevision(null);
     setError('');
     try {
       if (action === 'save') {
-        onSave(await saveTarget(userID, p, target));
-        setNotice('默认目标已保存，CLI 和网页共用。');
+        const saved = await saveTarget(userID, p, target);
+        onSave(saved);
+        setSavedRevision(saved.revision);
       } else {
         await submitPreparation(
           userID,
@@ -312,9 +311,9 @@ export function PreparationDialog({ project: p, userID, locked, onSave, onError,
             </Group>
           </>
         )}
-        {notice && (
+        {savedRevision === p.revision && (
           <Text size="sm" c="teal" role="status">
-            {notice}
+            默认目标已保存，CLI 和网页共用。
           </Text>
         )}
         {error && <Alert color="red">{error}</Alert>}

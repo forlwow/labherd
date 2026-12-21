@@ -98,10 +98,10 @@ func (c *workspaceClient) prepareProject(ctx context.Context, cfg config, cat ca
 			return nil, errors.New("确认同步时沿用预览目标，请勿覆盖")
 		}
 		i := slices.IndexFunc(view.Jobs, func(j runner.Job) bool {
-			return j.ID == o.sync && j.Request.ProjectID == p.ID && j.Request.Action == "preview" && j.State == "done"
+			return j.ID == o.sync && j.Request.ProjectID == p.ID && j.Request.Action == "preview" && j.State == "done" && j.Confirmable && j.Request.Revision == p.Revision
 		})
 		if i < 0 {
-			return nil, errors.New("未找到该项目的成功预览")
+			return nil, errors.New("未找到可确认的预览，请为当前项目重新预览")
 		}
 		p.Target = view.Jobs[i].Request.Target
 	}

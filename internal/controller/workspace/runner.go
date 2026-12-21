@@ -68,9 +68,16 @@ func (h *handler) registerRunner(w http.ResponseWriter, r *http.Request, uid str
 
 const jobFields = "id,state,request,result,created_at"
 
-func scanJob(row pgx.Row) (runner.Job, error) {
+// A preview belongs to the instance that inspected the source and target. Avoid
+// comparing a browser or development machine clock with database timestamps.
+const availablePreview = `state='done' AND request->>'action'='preview'
+    AND created_at>now()-interval '1 hour'
+    AND NOT EXISTS (SELECT 1 FROM preparations used WHERE used.user_id=preparations.user_id
+        AND used.request->>'preview_id'=preparations.id::text AND used.state<>'failed')`
+
+func scanJob(row pgx.Row, extra ...any) (runner.Job, error) {
 	var j runner.Job
-	err := row.Scan(&j.ID, &j.State, &j.Request, &j.Result, &j.Created)
+	err := row.Scan(append([]any{&j.ID, &j.State, &j.Request, &j.Result, &j.Created}, extra...)...)
 	return j, err
 }
 
@@ -98,21 +105,24 @@ func (h *handler) preparations(w http.ResponseWriter, r *http.Request, uid strin
 	view := runner.Overview{Jobs: []runner.Job{}}
 	ctx := r.Context()
 	err := pgx.BeginFunc(ctx, h.store.db, func(tx pgx.Tx) error {
-		_, inv, err := refresh(ctx, tx, uid)
+		rid, inv, err := refresh(ctx, tx, uid)
 		if err != nil {
 			return err
 		}
 		view.Runner = inv
-		rows, err := tx.Query(ctx, "SELECT "+jobFields+" FROM preparations WHERE user_id=$1 ORDER BY sequence_no DESC LIMIT 30", uid)
+		rows, err := tx.Query(ctx, `SELECT `+jobFields+`,runner_id::text=$2 AND `+availablePreview+`
+            FROM preparations WHERE user_id=$1 ORDER BY sequence_no DESC LIMIT 30`, uid, rid)
 		if err != nil {
 			return err
 		}
 		defer rows.Close()
 		for rows.Next() {
-			j, err := scanJob(rows)
+			var available bool
+			j, err := scanJob(rows, &available)
 			if err != nil {
 				return err
 			}
+			j.Confirmable = available
 			view.Jobs = append(view.Jobs, j)
 		}
 		return rows.Err()
@@ -307,9 +317,7 @@ func (h *handler) submit(w http.ResponseWriter, r *http.Request, uid string) {
 		work := runner.Work{Request: req, Source: p.SourcePath, Dataset: p.DatasetPath, Output: p.OutputPath}
 		if req.Action == "sync" {
 			prev, err := scanJob(tx.QueryRow(ctx, `SELECT `+jobFields+` FROM preparations
-                WHERE id=$1 AND user_id=$2 AND runner_id=$3 AND state='done' AND created_at>now()-interval '1 hour'
-                AND NOT EXISTS (SELECT 1 FROM preparations used WHERE used.user_id=$2
-                    AND used.request->>'preview_id'=preparations.id::text AND used.state<>'failed')`, req.Preview, uid, rid))
+                WHERE id=$1 AND user_id=$2 AND runner_id=$3 AND `+availablePreview, req.Preview, uid, rid))
 			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 				return err
 			}

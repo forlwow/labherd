@@ -24,3 +24,4 @@ CREATE TABLE preparations (
 );
 CREATE UNIQUE INDEX uq_preparations_active ON preparations(user_id) WHERE state IN ('queued','running');
 CREATE INDEX idx_preparations_history ON preparations(user_id,sequence_no DESC);
+CREATE INDEX idx_preparations_preview ON preparations(user_id,(request->>'preview_id')) WHERE state<>'failed';

@@ -48,14 +48,20 @@ func (s *Store) Check(ctx context.Context) string {
 	    VALUES ('check-' || gen_random_uuid(), ''::bytea, 'user', true) RETURNING id
 	), auth AS (
 	    INSERT INTO sessions(user_id,token_hash,expires_at)
-	    SELECT id,uuid_send(gen_random_uuid()),now() FROM account RETURNING id
+	    SELECT id,uuid_send(gen_random_uuid()),now() FROM account RETURNING id,user_id
+	), worker AS (
+	    INSERT INTO runners(user_id,session_id,secret_hash,inventory)
+	    SELECT user_id,id,uuid_send(gen_random_uuid()),'{}' FROM auth RETURNING id
 	), env AS (
 	    INSERT INTO environments(user_id,name) SELECT id,'check' FROM account RETURNING id
 	), data AS (
 	    INSERT INTO datasets(user_id,name,path) SELECT id,'check','/data' FROM account RETURNING id
+	), project AS (
+	    INSERT INTO projects(user_id,name,source_path,environment,dataset_path,output_path,command,environment_id,dataset_id)
+	    SELECT account.id,'check','/src','','','/out','',env.id,data.id FROM account,env,data RETURNING user_id,id
 	)
-	INSERT INTO projects(user_id,name,source_path,environment,dataset_path,output_path,command,environment_id,dataset_id)
-	SELECT account.id,'check','/src','','','/out','',env.id,data.id FROM account,env,data,auth`)
+	INSERT INTO preparations(user_id,runner_id,project_id,request)
+	SELECT project.user_id,worker.id,project.id,'{}' FROM project,worker`)
 	if err != nil {
 		return checkFailure(err)
 	}

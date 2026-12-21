@@ -57,7 +57,9 @@ function fixture(online = true) {
       const j: Job = {
         id: 'req' + requests.length,
         state: 'done',
-        created_at: new Date().toISOString(),
+        // The client clock may be well ahead of the Controller's clock.
+        created_at: '2020-01-01T00:00:00.000Z',
+        confirmable: data.action === 'preview',
         request: { ...data, dataset_path: '' },
         result: {
           message: '准备完成',
@@ -73,6 +75,10 @@ function fixture(online = true) {
           usable_bytes: 500,
         },
       };
+      if (data.preview_id) {
+        const previous = jobs.find((item) => item.id === data.preview_id);
+        if (previous) previous.confirmable = false;
+      }
       jobs.unshift(j);
       return Response.json(j);
     }
@@ -118,6 +124,7 @@ it('pins a GPU by UUID, separates disk purposes and requires confirmation for th
       target: project.target,
     }),
   );
+  await waitFor(() => expect(modal.queryByText('开始同步')).toBeNull());
 });
 
 it('shows an offline Runner without offering a write', async () => {

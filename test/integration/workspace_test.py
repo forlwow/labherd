@@ -150,6 +150,12 @@ esac
         self.api("datasets", 201, dict(name="imgs", path=str(src / "imgs")), web)
         p = cli("projects", "create", "trial", "--source", str(src), "--dataset", "imgs", "--env", "my-env")
         self.assertEqual(self.api("projects", user=web)["projects"][0], p)
+        # Reapply the rc.11 migration over a populated rc.10 workspace.
+        self.sql((monitoring.BIN.parent / "migrations/0003_personal_runner.down.sql").read_text(encoding="utf8"))
+        self.health("migration_required")
+        self.admin("migrate")
+        self.health("ready")
+        self.assertEqual(cli("projects", "show", "trial"), p)
         p = cli("projects", "edit", "trial", "--command", "never run a training command")
         self.assertEqual(p["environment"], "my-env")
         self.assertEqual(p["dataset_path"], str(src / "imgs"))
@@ -176,6 +182,10 @@ esac
         p = cli("target", "trial", "--node", "gpu", "--disk", str(dst), "--gpu", "0", "--output-disk", str(home / "output"))
         self.assertEqual(p["target"]["gpu_uuid"], "GPU-abc")
         self.assertEqual(self.api("projects", user=web)["projects"][0]["target"], p["target"])
+        # A metadata edit must preserve the target, including independent output storage.
+        p = cli("projects", "edit", "trial", "--output", str(src / "logs"))
+        self.assertEqual(p["target"]["paths"]["output"], str(home / "output"))
+        self.assertEqual(p["target"]["gpu_uuid"], "GPU-abc")
         req = dict(project_id=p["id"], revision=p["revision"], target=p["target"], action="preview")
         self.api("preparations", 409, req, other)
         self.api("preparations", 400, dict(req, action="exec"), web)
@@ -187,6 +197,7 @@ esac
         preview = self.api("preparations", 201, req, web)
         result = wait_for(preview["id"])
         self.assertEqual(result["state"], "done", result)
+        self.assertTrue(result["confirmable"])
         self.assertEqual(result["result"]["added"], 1)
         self.assertFalse(dst.exists())
         (src / "model.py").write_text("updated", encoding="utf8")
@@ -203,6 +214,7 @@ esac
         snapshot = Path(result["result"]["snapshot"])
         self.assertEqual((snapshot / "model.py").read_text(encoding="utf8"), "updated")
         self.assertEqual(cli("jobs")["jobs"][0]["id"], job["id"])
+        self.assertFalse(cli("jobs")["jobs"][1].get("confirmable"))
         self.api("preparations", 409, dict(req, action="sync", preview_id=preview["id"]), web)
         self.assertEqual(self.api("preparations", user=other)["jobs"], [])
         checked = cli("prepare", "trial", "--check")
@@ -212,8 +224,15 @@ esac
                     CREATE TRIGGER disk_full BEFORE INSERT ON preparations
                     FOR EACH ROW EXECUTE FUNCTION reject_preparation()""")
         self.api("preparations", 503, req, web)
+        self.health("write_failed")
         self.assertTrue(cli("nodes")["nodes"])
         self.sql("DROP TRIGGER disk_full ON preparations")
+        self.health("ready")
+        fresh = cli("prepare", "trial")
+        self.assertTrue(wait_for(fresh["id"])["confirmable"])
+        self.sql("UPDATE preparations SET created_at=now()-interval '2 hours'")
+        self.assertFalse(cli("jobs")["jobs"][0].get("confirmable"))
+        self.api("preparations", 409, dict(req, action="sync", preview_id=fresh["id"]), web)
         self.sql("UPDATE runners SET updated_at=now()-interval '1 minute'")
         self.assertIsNone(self.api("preparations", user=web)["runner"])
         cli("logout")
@@ -380,7 +399,7 @@ esac
             self.health("migration_required")
             self.sql(f"ALTER TABLE {table} RENAME COLUMN old_column TO {column}")
         self.health("ready")
-        for table in ("projects", "datasets", "environments", "sessions", "users"):
+        for table in ("preparations", "runners", "projects", "datasets", "environments", "sessions", "users"):
             self.assertEqual(self.sql("SELECT count(*) FROM " + table), "0")
         for name in ("alice", "bob", "reader"):
             self.admin("create-user", name, "viewer" if name == "reader" else "user", creds["password"])
@@ -394,6 +413,9 @@ esac
         self.assertEqual(self.api("session", user=alice)["user"]["username"], "alice")
         self.api("projects", 403, user=reader)
         self.api("projects", 403, {}, reader)
+        self.api("preparations", 403, user=reader)
+        self.api("runner/register", 403, {}, reader)
+        self.api("preparations", 403, {}, reader)
         self.api("projects", 403, {}, (bob[0], alice[1]))
         draft = {"name": "实验", "source_path": "/data/src", "environment": "vision",
                  "command": "python train.py", "dataset_path": "/data/images", "output_path": "/data/out"}

@@ -23,6 +23,7 @@ export type Action = 'check' | 'preview' | 'sync';
 export interface Job {
   id: string;
   created_at: string;
+  confirmable?: boolean;
   state: 'queued' | 'running' | 'done' | 'failed';
   request: {
     action: Action;

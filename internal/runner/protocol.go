@@ -77,6 +77,8 @@ type Job struct {
 	Request Work      `json:"request"`
 	Result  *Result   `json:"result,omitempty"`
 	Created time.Time `json:"created_at"`
+	// Confirmable is evaluated by the Controller when listing previews, using the database clock.
+	Confirmable bool `json:"confirmable,omitempty"`
 }
 
 // Overview contains only the authenticated user's data.
