@@ -9,6 +9,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -78,6 +79,10 @@ func Handler(store *Store, log *slog.Logger, nodes *registry.Registry) http.Hand
 				return
 			}
 			limit := int64(16 << 10)
+			if r.URL.Path == Prefix+"projects" || strings.HasPrefix(r.URL.Path, Prefix+"projects/") {
+				// Up to 16 extra paths, each up to 1024 Unicode characters.
+				limit = 256 << 10
+			}
 			if r.URL.Path == Prefix+"runner/poll" || r.URL.Path == Prefix+"runner/register" {
 				limit = 4 << 20
 			}

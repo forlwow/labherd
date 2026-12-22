@@ -42,7 +42,9 @@ func (h *handler) deleteResource(w http.ResponseWriter, r *http.Request, uid str
 	}
 	out := deletion{Projects: []reference{}}
 	ctx := r.Context()
-	err := pgx.BeginFunc(ctx, h.store.db, func(tx pgx.Tx) error {
+	// Re-read links committed while waiting for the same user lock as project saves.
+	opts := pgx.TxOptions{IsoLevel: pgx.ReadCommitted}
+	err := pgx.BeginTxFunc(ctx, h.store.db, opts, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, "SELECT id FROM users WHERE id=$1 FOR UPDATE", uid); err != nil {
 			return err
 		}

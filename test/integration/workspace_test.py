@@ -370,6 +370,10 @@ esac
         data = {"name": "images", "path": "/repo/data"}
         dataset = self.api("datasets", 201, data, user)
         draft = dict(name="test", source_path="/repo", output_path="/repo/out")
+        paths = [f"/input/{i}/" + "文"*220 for i in range(16)]
+        many = self.api("projects", 201, dict(draft, name="many", input_paths=paths), user)
+        self.assertEqual(many["input_paths"], paths)
+        self.api("projects", 400, dict(draft, name="overflow", input_paths=paths+["/other"]), user)
         for output in ("/repo", "/repo/data", "/repo/data/tmp"):
             self.api("projects", 400, dict(draft, dataset_path=data["path"], output_path=output), user)
             self.api("projects", 400, dict(draft, dataset_id=dataset["id"], output_path=output), user)
