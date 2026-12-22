@@ -69,6 +69,11 @@ class FullVolumeTest(unittest.TestCase):
         receiver = {}
         for file in ("probe.py", "snapshot.py", "replica.py"):
             exec(compile((folder / file).read_text(encoding="utf8"), file, "exec"), receiver)
+        # A directory component could itself be a link to an ancestor.
+        self.assertEqual(receiver["link_target"]("../lib/libfoo.so", 1), "../lib/libfoo.so")
+        for link in ("/outside", "../outside", "sub/link/../../outside"):
+            with self.assertRaises(ValueError):
+                receiver["link_target"](link, 0)
         req = {"owner": "11111111-1111-1111-1111-111111111111", "job": "22222222-2222-2222-2222-222222222222",
                "root": dict(path=str(mount / "dest"), mount=str(mount), reserve_bytes=0),
                "asset": dict(kind="dataset", asset_id="test", name="files", source="/data"),

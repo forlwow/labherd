@@ -31,13 +31,18 @@ def read_line(stream):
 
 
 def link_target(value, depth):
-    level = depth
     if value.startswith("/"):
         raise ValueError("副本不接受绝对符号链接")
+    # A previous component may itself be a symlink to an ancestor. Counting
+    # it as an extra directory would allow a subsequent '..' to escape.
+    descended = False
     for part in value.split("/"):
-        level += -1 if part == ".." else int(part not in ("", "."))
-        if level < 0:
-            raise ValueError("符号链接指向资源外部")
+        if part == "..":
+            if descended or depth == 0:
+                raise ValueError("符号链接可能指向资源外部")
+            depth -= 1
+        elif part not in ("", "."):
+            descended = True
     return value
 
 
