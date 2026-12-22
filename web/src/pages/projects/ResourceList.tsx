@@ -1,10 +1,30 @@
-import { Badge, Button, Group, Paper, SegmentedControl, Stack, Text, Title } from '@mantine/core';
+import {
+  Alert,
+  Badge,
+  Button,
+  Group,
+  Modal,
+  Paper,
+  SegmentedControl,
+  Stack,
+  Text,
+  Title,
+} from '@mantine/core';
 import { useState } from 'react';
-import type { Project, Resource, ResourceKind } from '../../api/workspace';
+import { deleteRegistration, projectNames, type Deletion } from '../../api/storage';
+import {
+  workspaceError,
+  type Project,
+  type Resource,
+  type ResourceKind,
+} from '../../api/workspace';
 import { ResourceDialog, type SaveResource } from './ResourceDialog';
 import classes from './ProjectsPage.module.css';
 
 interface Props {
+  userID: string;
+  onError: (e: unknown) => void;
+  onDeleted: () => void;
   kind: ResourceKind;
   locked: boolean;
   resources: Resource[];
@@ -17,7 +37,37 @@ interface Dialog {
   isArchiving?: boolean;
 }
 
-export function ResourceList({ kind, resources, projects, onSave, locked }: Props) {
+export function ResourceList({
+  kind,
+  resources,
+  projects,
+  onSave,
+  locked,
+  userID,
+  onError,
+  onDeleted,
+}: Props) {
+  const [deletion, setDeletion] = useState<Deletion | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState('');
+  async function remove(id: string, confirm?: string) {
+    if (busy) return;
+    setMessage('');
+    setBusy(true);
+    try {
+      const result = await deleteRegistration(userID, kind, id, confirm);
+      if (result.deleted) {
+        setDeletion(null);
+        onDeleted();
+      } else setDeletion(result);
+    } catch (e) {
+      setDeletion(null);
+      setMessage(workspaceError(e));
+      onError(e);
+    } finally {
+      setBusy(false);
+    }
+  }
   const [view, setView] = useState('active');
   const [dialog, setDialog] = useState<Dialog | null>(null);
   const isData = kind === 'datasets';
@@ -54,6 +104,41 @@ export function ResourceList({ kind, resources, projects, onSave, locked }: Prop
               新建{label}
             </Button>
           </Group>
+          {message && <Alert color="orange">{message}</Alert>}
+          {deletion && (
+            <Modal
+              opened
+              onClose={() => {
+                if (!busy) setDeletion(null);
+              }}
+              centered
+              title={'删除' + label + '登记 · ' + deletion.resource.name}
+              closeOnClickOutside={false}
+            >
+              <Stack className={classes.wrap}>
+                <Text size="sm">将解除 {deletion.projects.length} 个项目的关联</Text>
+                <Text size="sm" fw={600}>
+                  {projectNames(deletion.projects)}
+                </Text>
+                <Alert color="orange">
+                  项目中的{label}
+                  选择和对应的磁盘偏好将清空。保留所有原件和托管副本，之后可在存储页单独清理。
+                </Alert>
+                <Group justify="flex-end">
+                  <Button variant="default" disabled={busy} onClick={() => setDeletion(null)}>
+                    取消
+                  </Button>
+                  <Button
+                    color="red"
+                    loading={busy}
+                    onClick={() => void remove(deletion.resource.id, deletion.confirm)}
+                  >
+                    确认删除登记
+                  </Button>
+                </Group>
+              </Stack>
+            </Modal>
+          )}
           {filtered.length === 0 ? (
             <Paper withBorder px="lg" py={54} ta="center">
               <Text fw={600}>
@@ -123,6 +208,15 @@ export function ResourceList({ kind, resources, projects, onSave, locked }: Prop
                         onClick={() => setDialog({ resource: item, isArchiving: true })}
                       >
                         {item.archived ? '恢复' : '归档'}
+                      </Button>
+                      <Button
+                        variant="subtle"
+                        size="xs"
+                        color="red"
+                        disabled={busy}
+                        onClick={() => void remove(item.id)}
+                      >
+                        删除登记
                       </Button>
                     </Group>
                   </Group>

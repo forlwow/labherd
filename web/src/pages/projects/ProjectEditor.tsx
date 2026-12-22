@@ -1,4 +1,14 @@
-import { Alert, Button, Group, Modal, NativeSelect, Stack, Text, TextInput } from '@mantine/core';
+import {
+  Alert,
+  Button,
+  Group,
+  Modal,
+  NativeSelect,
+  Stack,
+  Text,
+  Textarea,
+  TextInput,
+} from '@mantine/core';
 import { useState, type FormEvent } from 'react';
 import {
   projectDraft,
@@ -138,6 +148,7 @@ export function ProjectEditor({
   const [draft, setDraft] = useState(() =>
     copy && project ? copyDraft(project, catalog) : { ...projectDraft(project), archived: false },
   );
+  const [inputs, setInputs] = useState(() => draft.input_paths?.join('\n') ?? '');
   const repair = project?.archived && !copy;
   const data = draft.dataset_id
     ? catalog?.datasets.find((r) => r.id === draft.dataset_id)?.path
@@ -146,7 +157,13 @@ export function ProjectEditor({
   const [creating, setCreating] = useState<ResourceKind | null>(null);
   function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!isBusy && !conflict) onSave(draft);
+    if (!isBusy && !conflict) {
+      const paths = inputs
+        .split('\n')
+        .map((line) => line.trim())
+        .filter(Boolean);
+      onSave({ ...draft, input_paths: paths.length || draft.input_paths ? paths : undefined });
+    }
   }
   function handleSelection(kind: ResourceKind, id: string, manual: string) {
     setDraft((prev) =>
@@ -231,6 +248,15 @@ export function ProjectEditor({
           <Text size="xs" c="dimmed">
             请勿在启动命令中填写密码或令牌。
           </Text>
+          <Textarea
+            label="附加只读输入"
+            rows={2}
+            value={inputs}
+            placeholder="/data/features.pth"
+            disabled={isBusy}
+            description="可选，每行一个绝对路径，支持文件和目录。项目内的输入将从代码快照排除。"
+            onChange={(e) => setInputs(e.currentTarget.value)}
+          />
           {conflict && <Alert color="red">{conflict}</Alert>}
           {error && <Alert color="red">{error}</Alert>}
           <Group justify="flex-end" mt="xs">

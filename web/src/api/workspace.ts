@@ -16,6 +16,7 @@ export interface Session {
 export interface ProjectDraft {
   name: string;
   source_path: string;
+  input_paths?: string[];
   environment: string;
   environment_id?: string;
   dataset_path: string;
@@ -127,6 +128,7 @@ export function projectDraft(p: Project | null): ProjectDraft {
   return {
     name: p?.name ?? '',
     source_path: p?.source_path ?? '',
+    input_paths: p?.input_paths,
     environment_id: p?.environment_id,
     dataset_id: p?.dataset_id,
     environment: p?.environment_id ? '' : (p?.environment ?? ''),

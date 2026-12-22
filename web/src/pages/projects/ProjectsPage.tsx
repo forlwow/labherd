@@ -29,6 +29,7 @@ import {
   type ProjectDraft,
   type Workspace,
 } from '../../api/workspace';
+import { StoragePanel } from './StoragePanel';
 import { PreparationDialog } from './PreparationDialog';
 import { ProjectEditor } from './ProjectEditor';
 import { ResourceList } from './ResourceList';
@@ -88,6 +89,8 @@ function Projects({
   refreshSession: () => Promise<unknown>;
   revoke: (userID: string) => void;
 }) {
+  const [tab, setTab] = useState<string | null>('projects');
+  const [storageProject, setStorageProject] = useState('');
   const [preparing, setPreparing] = useState<string | null>(null);
   const [view, setView] = useState('active');
   const [dialog, setDialog] = useState<Dialog | null>(null);
@@ -215,6 +218,10 @@ function Projects({
                 project={project}
                 catalog={catalog}
                 onOpen={setDialog}
+                onStorage={() => {
+                  setStorageProject(project.id);
+                  setTab('storage');
+                }}
                 onPrepare={() => setPreparing(project.id)}
               />
             ))
@@ -314,18 +321,41 @@ function Projects({
       ) : !query.data || accessDenied(query.error) ? null : !catalog ? (
         projectPanel
       ) : (
-        <Tabs defaultValue="projects" keepMounted={false}>
+        <Tabs
+          value={tab}
+          onChange={(value) => {
+            setTab(value);
+            setStorageProject('');
+          }}
+          keepMounted={false}
+        >
           {!locked && (
             <Tabs.List mb="md">
               <Tabs.Tab value="projects">项目</Tabs.Tab>
               <Tabs.Tab value="environments">环境</Tabs.Tab>
               <Tabs.Tab value="datasets">数据集</Tabs.Tab>
+              <Tabs.Tab value="storage">存储</Tabs.Tab>
             </Tabs.List>
           )}
+          <Tabs.Panel value="storage">
+            {!locked && (
+              <StoragePanel
+                userID={userID}
+                projects={projects}
+                initialProject={storageProject}
+                onError={handleRequestError}
+              />
+            )}
+          </Tabs.Panel>
           <Tabs.Panel value="projects">{projectPanel}</Tabs.Panel>
           {(['environments', 'datasets'] as const).map((kind) => (
             <Tabs.Panel value={kind} key={kind}>
               <ResourceList
+                userID={userID}
+                onError={handleRequestError}
+                onDeleted={() => {
+                  void query.refetch();
+                }}
                 kind={kind}
                 locked={locked}
                 resources={catalog[kind]}
@@ -345,11 +375,13 @@ function ProjectRow({
   catalog,
   onOpen,
   onPrepare,
+  onStorage,
 }: {
   project: Project;
   catalog?: Catalog;
   onOpen: (dialog: Dialog) => void;
   onPrepare: () => void;
+  onStorage: () => void;
 }) {
   const environment = catalog?.environments.find((item) => item.id === p.environment_id);
   const dataset = catalog?.datasets.find((item) => item.id === p.dataset_id);
@@ -386,6 +418,11 @@ function ProjectRow({
           )}
         </Stack>
         <Group gap="xs">
+          {catalog && (
+            <Button variant="default" size="xs" onClick={onStorage}>
+              查看分布
+            </Button>
+          )}
           {!p.archived && p.target && (
             <Button variant="light" size="xs" onClick={onPrepare}>
               准备代码
@@ -422,6 +459,7 @@ function ProjectRow({
               p.environment ? p.environment + (environment ? '（关联）' : '（手填）') : '',
             ],
             ['数据集目录', p.dataset_path],
+            ['附加输入', p.input_paths?.join('\n') ?? ''],
             ['输出目录', p.output_path],
             ['启动命令', p.command],
             ['更新时间', new Date(p.updated_at).toLocaleString('zh-CN')],

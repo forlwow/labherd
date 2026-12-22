@@ -1,0 +1,131 @@
+import { screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { afterEach, expect, it, vi } from 'vitest';
+import { renderRoute } from '../../test/render';
+import { projectDraft } from '../../api/workspace';
+
+const account = { id: 'owner', username: 'tester', role: 'user' };
+const dataset = { id: 'a', name: '图片', path: '/data/img', revision: 2, archived: false };
+const active = {
+  ...projectDraft(null),
+  id: 'one',
+  name: '试验',
+  source_path: '/dev/test',
+  dataset_id: dataset.id,
+  dataset_path: dataset.path,
+  revision: 3,
+};
+const archived = { ...active, id: 'two', name: '旧项目', archived: true };
+const original = {
+  id: 'original',
+  asset_id: 'a',
+  kind: 'dataset',
+  node_id: 'dev',
+  path: dataset.path,
+  mount: '/data',
+  root: '',
+  bytes: 123,
+  files: 1,
+};
+const replica = {
+  ...original,
+  id: 'replica',
+  node_id: 'worker',
+  root: '/large/cache',
+  mount: '/large',
+  path: '/large/cache/managed',
+  copy_id: '123',
+};
+const refs = [active, archived];
+const view = {
+  runner: {
+    name: 'desk',
+    storage_ops: true,
+    nodes: [
+      {
+        node_id: 'worker',
+        alias: 'gpu',
+        storage: [
+          { path: '/ssd', mount: '/ssd', uses: ['code'] },
+          { path: '/dest', mount: '/data', uses: ['dataset'] },
+        ],
+      },
+    ],
+  },
+  assets: [{ ...dataset, kind: 'dataset', asset_id: 'a', source: dataset.path, projects: refs }],
+  locations: [original, replica, { ...replica, id: 'lost', node_id: 'lost', unverified: true }],
+  errors: { lost: 'SSH 连接中断' },
+  busy: false,
+};
+
+afterEach(() => vi.unstubAllGlobals());
+
+function setup() {
+  let removed = false;
+  const submitted: Record<string, unknown>[] = [];
+  vi.stubGlobal('fetch', async (url: string, options: RequestInit) => {
+    if (url.endsWith('/session')) return Response.json({ enabled: true, user: account });
+    expect(options.headers).toMatchObject({ 'X-LabHerd-User': 'owner' });
+    if (url.endsWith('/projects'))
+      return Response.json({
+        projects: removed ? refs.map((p) => ({ ...p, dataset_id: '', dataset_path: '' })) : refs,
+        datasets: removed ? [] : [dataset],
+        environments: [],
+      });
+    if (url.endsWith('/storage') && options.method !== 'POST') return Response.json(view);
+    const body = JSON.parse(String(options.body));
+    submitted.push(body);
+    if (url.endsWith('/datasets/a/delete')) {
+      removed = body.confirm === 'unlink';
+      return Response.json({
+        resource: dataset,
+        projects: refs,
+        confirm: 'unlink',
+        deleted: removed,
+      });
+    }
+    return Response.json(
+      body.confirm ? { id: 'job' } : { ...body, projects: refs, from: replica, confirm: 'checked' },
+    );
+  });
+  renderRoute('/projects');
+  return { submitted, user: userEvent.setup() };
+}
+
+it('filters locations from a project, keeps originals read-only and previews a move', async () => {
+  const { user, submitted } = setup();
+  await user.click(await screen.findByRole('button', { name: '查看分布' }));
+  expect(await screen.findByLabelText('关联项目')).toHaveValue('one');
+  expect(screen.getByText('SSH 连接中断')).toBeInTheDocument();
+  expect(screen.getAllByRole('button', { name: '复制' })).toHaveLength(2);
+  expect(screen.getAllByRole('button', { name: '清理' })).toHaveLength(1);
+  await user.selectOptions(screen.getByLabelText('服务器'), 'dev');
+  expect(screen.queryByRole('button', { name: '移动' })).toBeNull();
+  await user.selectOptions(screen.getByLabelText('服务器'), 'worker');
+  await user.click(screen.getByRole('button', { name: '移动' }));
+  const modal = within(await screen.findByRole('dialog'));
+  expect(modal.queryByText(/ssd/)).toBeNull();
+  await user.selectOptions(
+    modal.getByLabelText('目标服务器、挂载点和目录'),
+    JSON.stringify(['worker', '/dest']),
+  );
+  await user.click(modal.getByText('预览移动'));
+  expect(await modal.findByText(/旧项目（已归档）/)).toBeInTheDocument();
+  expect(submitted).toEqual([{ action: 'move', id: 'replica', node_id: 'worker', root: '/dest' }]);
+  await user.click(modal.getByText('确认移动'));
+  expect(submitted[1]).toEqual({ ...submitted[0], confirm: 'checked' });
+});
+
+it('previews all projects before removing a registration, then refreshes the catalog', async () => {
+  const { user, submitted } = setup();
+  await user.click(await screen.findByRole('tab', { name: '数据集' }));
+  await user.click(screen.getByRole('button', { name: '删除登记' }));
+  const modal = within(await screen.findByRole('dialog'));
+  expect(modal.getByText(/旧项目（已归档）/)).toBeInTheDocument();
+  expect(submitted).toEqual([{}]);
+  await user.click(modal.getByText('确认删除登记'));
+  await waitFor(() => expect(screen.queryByRole('button', { name: '删除登记' })).toBeNull());
+  expect(submitted).toEqual([{}, { confirm: 'unlink' }]);
+  await user.click(screen.getByRole('tab', { name: '项目' }));
+  expect(screen.queryByText('数据集 · 图片')).toBeNull();
+});
