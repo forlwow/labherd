@@ -32,6 +32,7 @@ func (s *Store) Check(ctx context.Context) string {
 		"SELECT id,username,password_hash,role,disabled,updated_at FROM users",
 		"SELECT id,user_id,token_hash,expires_at,created_at FROM sessions",
 		"SELECT " + projectFields + " FROM projects",
+		"SELECT user_id,report,updated_at FROM storage_reports",
 		"SELECT id,user_id,session_id,secret_hash,inventory,updated_at FROM runners",
 		"SELECT sequence_no,id,user_id,runner_id,project_id,request,state,result,created_at,updated_at FROM preparations",
 		"SELECT " + environmentFields + " FROM environments",
@@ -49,6 +50,8 @@ func (s *Store) Check(ctx context.Context) string {
 	), auth AS (
 	    INSERT INTO sessions(user_id,token_hash,expires_at)
 	    SELECT id,uuid_send(gen_random_uuid()),now() FROM account RETURNING id,user_id
+	), inventory AS (
+	    INSERT INTO storage_reports(user_id,report) SELECT id,'{}' FROM account
 	), worker AS (
 	    INSERT INTO runners(user_id,session_id,secret_hash,inventory)
 	    SELECT user_id,id,uuid_send(gen_random_uuid()),'{}' FROM auth RETURNING id

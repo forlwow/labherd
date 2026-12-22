@@ -19,16 +19,17 @@ import (
 
 // The browser can supply project metadata, never an owner, account or runner.
 type projectInput struct {
-	Name          string  `json:"name"`
-	SourcePath    string  `json:"source_path"`
-	Environment   string  `json:"environment"`
-	EnvironmentID *string `json:"environment_id"`
-	DatasetID     *string `json:"dataset_id"`
-	DatasetPath   string  `json:"dataset_path"`
-	OutputPath    string  `json:"output_path"`
-	Command       string  `json:"command"`
-	Archived      bool    `json:"archived"`
-	Revision      int64   `json:"revision"`
+	Inputs        []string `json:"input_paths,omitempty"`
+	Name          string   `json:"name"`
+	SourcePath    string   `json:"source_path"`
+	Environment   string   `json:"environment"`
+	EnvironmentID *string  `json:"environment_id"`
+	DatasetID     *string  `json:"dataset_id"`
+	DatasetPath   string   `json:"dataset_path"`
+	OutputPath    string   `json:"output_path"`
+	Command       string   `json:"command"`
+	Archived      bool     `json:"archived"`
+	Revision      int64    `json:"revision"`
 }
 
 type project struct {
@@ -104,6 +105,7 @@ var (
 	errArchived     = errors.New("cannot link archived resource")
 	errMissingLink  = errors.New("resource not available")
 	errLegacy       = errors.New("missing resource selection")
+	errInputs       = errors.New("最多 16 个附加只读输入，请使用绝对路径，避免和其他输入、数据集或输出重叠，不能包含源码目录")
 	errOutputSource = errors.New("输出目录不能等于或包含源码目录")
 	errDataSource   = errors.New("数据集目录不能等于或包含源码目录")
 	errDataOutput   = errors.New("数据集目录和输出目录不能相同或相互包含")
@@ -115,12 +117,12 @@ const projectFields = `name, source_path,
     COALESCE((SELECT e.name FROM environments e WHERE e.user_id=projects.user_id AND e.id=projects.environment_id), environment),
     COALESCE((SELECT d.path FROM datasets d WHERE d.user_id=projects.user_id AND d.id=projects.dataset_id), dataset_path),
     output_path, command, archived, revision, id, updated_at,
-    COALESCE(environment_id::text,''), COALESCE(dataset_id::text,''), target`
+    COALESCE(environment_id::text,''), COALESCE(dataset_id::text,''), target, input_paths`
 
 func readProject(row pgx.Row) (project, error) {
 	var p project
 	err := row.Scan(&p.Name, &p.SourcePath, &p.Environment, &p.DatasetPath,
-		&p.OutputPath, &p.Command, &p.Archived, &p.Revision, &p.ID, &p.UpdatedAt, &p.EnvironmentID, &p.DatasetID, &p.Target)
+		&p.OutputPath, &p.Command, &p.Archived, &p.Revision, &p.ID, &p.UpdatedAt, &p.EnvironmentID, &p.DatasetID, &p.Target, &p.Inputs)
 	return p, err
 }
 
@@ -204,13 +206,20 @@ func (s *Store) save(ctx context.Context, userID, id string, p projectInput) (pr
 	var saved project
 	opts := pgx.TxOptions{IsoLevel: pgx.ReadCommitted}
 	err := pgx.BeginTxFunc(ctx, s.db, opts, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, "SELECT id FROM users WHERE id=$1 FOR UPDATE", userID); err != nil {
+			return err
+		}
 		var previousEnv, previousData string
 		if id != "" {
 			var rev int64
-			if err := tx.QueryRow(ctx, `SELECT revision,COALESCE(environment_id::text,''),COALESCE(dataset_id::text,'')
+			var inputs []string
+			if err := tx.QueryRow(ctx, `SELECT revision,COALESCE(environment_id::text,''),COALESCE(dataset_id::text,''),input_paths
                 FROM projects WHERE user_id=$1 AND id=$2 FOR UPDATE`, userID, id).
-				Scan(&rev, &previousEnv, &previousData); err != nil {
+				Scan(&rev, &previousEnv, &previousData, &inputs); err != nil {
 				return err
+			}
+			if p.Inputs == nil {
+				p.Inputs = inputs
 			}
 			if p.Revision != rev {
 				return errStale
@@ -226,18 +235,21 @@ func (s *Store) save(ctx context.Context, userID, id string, p projectInput) (pr
 		if err := pathConflict(p.SourcePath, dataPath, p.OutputPath); err != nil {
 			return err
 		}
-		args := []any{userID, p.Name, p.SourcePath, p.Environment, p.DatasetPath, p.OutputPath, p.Command, p.EnvironmentID, p.DatasetID}
+		if !validInputs(p.Inputs, p.SourcePath, dataPath, p.OutputPath) {
+			return errInputs
+		}
+		args := []any{userID, p.Name, p.SourcePath, p.Environment, p.DatasetPath, p.OutputPath, p.Command, p.EnvironmentID, p.DatasetID, p.Inputs}
 		var row pgx.Row
 		if id == "" {
 			row = tx.QueryRow(ctx, `INSERT INTO projects
-                (user_id,name,source_path,environment,dataset_path,output_path,command,environment_id,dataset_id)
-                VALUES ($1,$2,$3,$4,$5,$6,$7,NULLIF($8,'')::uuid,NULLIF($9,'')::uuid) RETURNING `+projectFields, args...)
+                (user_id,name,source_path,environment,dataset_path,output_path,command,environment_id,dataset_id,input_paths)
+                VALUES ($1,$2,$3,$4,$5,$6,$7,NULLIF($8,'')::uuid,NULLIF($9,'')::uuid,COALESCE($10::text[],'{}')) RETURNING `+projectFields, args...)
 		} else {
 			args = append(args, id, p.Archived, p.Revision)
 			row = tx.QueryRow(ctx, `UPDATE projects SET name=$2,source_path=$3,environment=$4,dataset_path=$5,
                 output_path=$6,command=$7,environment_id=NULLIF($8,'')::uuid,dataset_id=NULLIF($9,'')::uuid,
-                archived=$11,revision=revision+1,updated_at=now()
-                WHERE user_id=$1 AND id=$10 AND revision=$12 RETURNING `+projectFields, args...)
+                input_paths=$10,archived=$12,revision=revision+1,updated_at=now()
+                WHERE user_id=$1 AND id=$11 AND revision=$13 RETURNING `+projectFields, args...)
 		}
 		saved, err = readProject(row)
 		return err
@@ -276,7 +288,7 @@ func (h *handler) saveProject(w http.ResponseWriter, r *http.Request, userID str
 		fail(w, http.StatusNotFound, "项目不存在")
 	case errors.Is(err, errMissingLink):
 		fail(w, http.StatusNotFound, "所选环境或数据集不存在")
-	case errors.Is(err, errOutputSource), errors.Is(err, errDataSource), errors.Is(err, errDataOutput):
+	case errors.Is(err, errInputs), errors.Is(err, errOutputSource), errors.Is(err, errDataSource), errors.Is(err, errDataOutput):
 		fail(w, http.StatusBadRequest, err.Error())
 	case errors.Is(err, errArchived):
 		fail(w, http.StatusConflict, "所选资源已归档，请恢复后再选择")
@@ -293,4 +305,23 @@ func (h *handler) saveProject(w http.ResponseWriter, r *http.Request, userID str
 	default:
 		respond(w, http.StatusOK, p)
 	}
+}
+
+func validInputs(inputs []string, source, data, output string) bool {
+	if len(inputs) > 16 {
+		return false
+	}
+	seen := []string{data, output}
+	for _, dir := range inputs {
+		if !validDirectory(dir) || containsDir(dir, source) {
+			return false
+		}
+		for _, other := range seen {
+			if containsDir(dir, other) || containsDir(other, dir) {
+				return false
+			}
+		}
+		seen = append(seen, dir)
+	}
+	return true
 }

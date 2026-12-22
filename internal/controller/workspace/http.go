@@ -44,12 +44,17 @@ func Handler(store *Store, log *slog.Logger, nodes *registry.Registry) http.Hand
 		mux.HandleFunc("PUT "+Prefix+collection+"/{id}", private)
 	}
 	register("projects", h.projects)
+	mux.HandleFunc("GET "+Prefix+"storage", h.personal(h.storage))
+	mux.HandleFunc("POST "+Prefix+"storage", h.personal(h.storage))
 	mux.HandleFunc("POST "+Prefix+"runner/register", h.personal(h.registerRunner))
 	mux.HandleFunc("POST "+Prefix+"runner/poll", h.personal(h.poll))
 	mux.HandleFunc("GET "+Prefix+"preparations", h.personal(h.preparations))
 	mux.HandleFunc("POST "+Prefix+"preparations", h.personal(h.submit))
 	mux.HandleFunc("PUT "+Prefix+"targets/{id}", h.personal(h.target))
 	for _, kind := range []resourceKind{environments, datasets} {
+		mux.HandleFunc("POST "+Prefix+string(kind)+"/{id}/delete", h.personal(func(w http.ResponseWriter, r *http.Request, uid string) {
+			h.deleteResource(w, r, uid, kind)
+		}))
 		register(string(kind), func(w http.ResponseWriter, r *http.Request, userID string) {
 			h.resources(w, r, userID, kind)
 		})
@@ -74,7 +79,7 @@ func Handler(store *Store, log *slog.Logger, nodes *registry.Registry) http.Hand
 			}
 			limit := int64(16 << 10)
 			if r.URL.Path == Prefix+"runner/poll" || r.URL.Path == Prefix+"runner/register" {
-				limit = 128 << 10
+				limit = 4 << 20
 			}
 			r.Body = http.MaxBytesReader(w, r.Body, limit)
 		}

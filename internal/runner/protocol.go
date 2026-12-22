@@ -27,8 +27,9 @@ type Node struct {
 
 // Registration contains the public capabilities of this instance.
 type Registration struct {
-	Name  string `json:"name"`
-	Nodes []Node `json:"nodes"`
+	StorageOps bool   `json:"storage_ops,omitempty"`
+	Name       string `json:"name"`
+	Nodes      []Node `json:"nodes"`
 }
 
 // Request is the limited user-controlled portion of a preparation.
@@ -42,6 +43,9 @@ type Request struct {
 
 // Work freezes the resolved project paths. No training command is sent.
 type Work struct {
+	ProjectName string       `json:"project_name,omitempty"`
+	StorageWork *StorageWork `json:"storage_work,omitempty"`
+	Inputs      []string     `json:"input_paths,omitempty"`
 	Request
 	Source   string `json:"source_path"`
 	Dataset  string `json:"dataset_path"`
@@ -52,6 +56,7 @@ type Work struct {
 
 // Result is a bounded summary. Large manifests stay on the two hosts.
 type Result struct {
+	Inventory *Report  `json:"inventory,omitempty"`
 	Message   string   `json:"message"`
 	Storage   string   `json:"storage,omitempty"`
 	GPU       string   `json:"gpu_uuid,omitempty"`

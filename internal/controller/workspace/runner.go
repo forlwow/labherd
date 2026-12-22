@@ -123,6 +123,9 @@ func (h *handler) preparations(w http.ResponseWriter, r *http.Request, uid strin
 			if err != nil {
 				return err
 			}
+			if j.Request.StorageWork != nil {
+				j.Request.StorageWork.Assets = nil
+			}
 			j.Confirmable = available
 			view.Jobs = append(view.Jobs, j)
 		}
@@ -167,7 +170,9 @@ func (h *handler) poll(w http.ResponseWriter, r *http.Request, uid string) {
 			if p.Failed {
 				state = "failed"
 			}
-			tag, err := tx.Exec(ctx, `UPDATE preparations SET state=$4,result=$5,updated_at=now()
+			rep := p.Result.Inventory
+			p.Result.Inventory = nil
+			tag, err := tx.Exec(ctx, `UPDATE preparations SET state=$4,result=$5,updated_at=now(),request=request #- '{storage_work,assets}'
                 WHERE id=$1 AND user_id=$2 AND runner_id=$3 AND state='running'`, p.ID, uid, rid, state, p.Result)
 			if err != nil {
 				return err
@@ -175,6 +180,9 @@ func (h *handler) poll(w http.ResponseWriter, r *http.Request, uid string) {
 			if tag.RowsAffected() == 0 {
 				// A response can be lost after commit. Only acknowledge this worker's own completed job.
 				return tx.QueryRow(ctx, "SELECT id FROM preparations WHERE id=$1 AND user_id=$2 AND runner_id=$3 AND state=$4", p.ID, uid, rid, state).Scan(&p.ID)
+			}
+			if rep != nil {
+				return saveReport(ctx, tx, uid, rep)
 			}
 			return nil
 		}
@@ -186,12 +194,16 @@ func (h *handler) poll(w http.ResponseWriter, r *http.Request, uid string) {
 		if err != nil {
 			return err
 		}
+		if j.Request.StorageWork != nil {
+			job = &j
+			return nil
+		}
 		// A queued operation must not use paths that were edited after submission.
 		project, err := readProject(tx.QueryRow(ctx, "SELECT "+projectFields+" FROM projects WHERE id=$1 AND user_id=$2", j.Request.ProjectID, uid))
 		if err != nil {
 			return err
 		}
-		if project.Archived || project.Revision != j.Request.Revision || project.SourcePath != j.Request.Source || project.DatasetPath != j.Request.Dataset || project.OutputPath != j.Request.Output {
+		if project.Archived || project.Revision != j.Request.Revision || project.SourcePath != j.Request.Source || project.DatasetPath != j.Request.Dataset || project.OutputPath != j.Request.Output || !slices.Equal(project.Inputs, j.Request.Inputs) {
 			_, err = tx.Exec(ctx, `UPDATE preparations SET state='failed',updated_at=now(),result='{"message":"项目或关联目录已变化，请重新预览"}' WHERE id=$1`, j.ID)
 			return err
 		}
@@ -205,9 +217,13 @@ func (h *handler) poll(w http.ResponseWriter, r *http.Request, uid string) {
 	respond(w, 200, map[string]any{"job": job})
 }
 
+func matchesDirectory(d runner.Directory, purpose, path string) bool {
+	return (path == "" || d.Path == path) && validDirectory(d.Path) && (len(d.Uses) == 0 || slices.Contains(d.Uses, purpose))
+}
+
 func hasDirectory(dirs []runner.Directory, purpose, path string) bool {
 	return slices.ContainsFunc(dirs, func(d runner.Directory) bool {
-		return (path == "" || d.Path == path) && validDirectory(d.Path) && (len(d.Uses) == 0 || slices.Contains(d.Uses, purpose))
+		return matchesDirectory(d, purpose, path)
 	})
 }
 
@@ -315,7 +331,10 @@ func (h *handler) submit(w http.ResponseWriter, r *http.Request, uid string) {
 		if p.Archived || p.Revision != req.Revision {
 			return errStale
 		}
-		work := runner.Work{Request: req, Source: p.SourcePath, Dataset: p.DatasetPath, Output: p.OutputPath}
+		if len(p.Inputs) > 0 && !inv.StorageOps {
+			return errTarget
+		}
+		work := runner.Work{Request: req, ProjectName: p.Name, Inputs: p.Inputs, Source: p.SourcePath, Dataset: p.DatasetPath, Output: p.OutputPath}
 		if req.Action == "sync" {
 			prev, err := scanJob(tx.QueryRow(ctx, `SELECT `+jobFields+` FROM preparations
                 WHERE id=$2 AND user_id=$3 AND runner_id=$4 AND `+availablePreview, int64(h.store.previewTTL/time.Second), req.Preview, uid, rid))
@@ -324,7 +343,7 @@ func (h *handler) submit(w http.ResponseWriter, r *http.Request, uid string) {
 			}
 			old := prev.Request
 			if prev.Result == nil || old.Action != "preview" || old.ProjectID != p.ID || old.Revision != p.Revision || old.Source != work.Source ||
-				old.Dataset != work.Dataset || old.Output != work.Output || old.Target.Node != req.Target.Node || old.Target.GPU != req.Target.GPU ||
+				!slices.Equal(old.Inputs, work.Inputs) || old.Dataset != work.Dataset || old.Output != work.Output || old.Target.Node != req.Target.Node || old.Target.GPU != req.Target.GPU ||
 				old.Target.Storage != req.Target.Storage || !maps.Equal(old.Target.Paths, req.Target.Paths) || prev.Result.Digest == "" || prev.Result.Storage == "" {
 				return errPreview
 			}
