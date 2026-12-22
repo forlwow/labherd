@@ -14,13 +14,14 @@ def progress(stage, done=0, total=0, files=0, count=0):
 
 class CopyProgress:
     def __init__(self, loc):
-        self.total, self.count = loc["bytes"], loc["files"]
+        self.total, self.count = loc["bytes"], loc.get("files", 0)
         self.done = self.files = self.last = 0
         self.update()
 
     def update(self, size=0, files=0):
         self.done += size
-        self.files += files
+        if self.count:
+            self.files += files
         now = time.monotonic()
         if now - self.last >= 0.5:
             self.last = now

@@ -90,12 +90,14 @@ def send_files(ssh, req, stage, previous, total):
         # rsync's percentage includes unchanged --copy-dest files. Divide the
         # actual logical transfer count by the verified diff size instead.
         progress("transfer", 0, total)
+        last = 0
         with subprocess.Popen([*args, "--", stage + "/", dest], stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, text=True, errors="replace") as proc:
             for line in proc.stdout:
                 match = re.match(r"\s*(\d+)\s+\d+%", line)
-                if match and int(match[1]) <= total:
-                    progress("transfer", int(match[1]), total)
+                if match and last < int(match[1]) <= total:
+                    last = int(match[1])
+                    progress("transfer", last, total)
             if proc.wait():
                 raise subprocess.CalledProcessError(proc.returncode, "rsync")
 
