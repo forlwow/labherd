@@ -165,7 +165,9 @@ esac
         cfg = home / "config.yaml"
         mount = subprocess.check_output(["findmnt", "-n", "-o", "TARGET", "-T", home], text=True).strip()
         cfg.write_text(json.dumps({"controller": self.stack.url, "nodes": {
-            "gpu": {"id": "check", "local": True, "storage": [
+            "gpu": {"id": "check", "local": True,
+                    "origins": [{"kind": "dataset", "mount": mount, "path": str(src / "imgs")}],
+                    "storage": [{"mount": mount, "path": str(home / "second"), "uses": ["dataset"]},
                 {"mount": mount, "path": str(dst)}, {"mount": mount, "path": str(home / "output"), "uses": ["output"]}]}
         }}), encoding="utf8")
         env = dict(os.environ, XDG_CONFIG_HOME=tmp.name, LABHERD_CONFIG=str(cfg), LABHERD_CONTROLLER_URL="",
@@ -198,12 +200,19 @@ esac
         p = cli("projects", "create", "trial", "--source", str(src), "--dataset", "imgs", "--env", "my-env")
         self.assertEqual(self.api("projects", user=web)["projects"][0], p)
         # Reapply the rc.11 migration over a populated rc.10 workspace.
+        self.sql((monitoring.BIN.parent / "migrations/0004_storage.down.sql").read_text(encoding="utf8"))
         self.sql((monitoring.BIN.parent / "migrations/0003_personal_runner.down.sql").read_text(encoding="utf8"))
         self.health("migration_required")
         self.admin("migrate")
         self.health("ready")
         self.assertEqual(cli("projects", "show", "trial"), p)
-        p = cli("projects", "edit", "trial", "--command", "never run a training command")
+        (src / "imgs").mkdir()
+        (src / "imgs/pic").write_text("dataset", encoding="utf8")
+        (src / "feature.pth").write_text("features", encoding="utf8")
+        p = cli("projects", "edit", "trial", "--command", "never run a training command",
+                "--input", str(src / "feature.pth"))
+        self.assertEqual(p["input_paths"], [str(src / "feature.pth")])
+        cli("projects", "edit", "trial", "--input", str(src / "imgs/pic"), success=False)
         self.assertEqual(p["environment"], "my-env")
         self.assertEqual(p["dataset_path"], str(src / "imgs"))
         self.assertEqual(self.api("projects", user=other)["projects"], [])
@@ -261,6 +270,10 @@ esac
         snapshot = Path(result["result"]["snapshot"])
         self.assertEqual((snapshot / "model.py").read_text(encoding="utf8"), "updated")
         self.assertEqual(cli("jobs")["jobs"][0]["id"], job["id"])
+        inventory = cli("storage", "list")
+        self.assertEqual(len(inventory["locations"]), 1)
+        self.assertEqual(inventory["locations"][0]["path"], str(snapshot))
+        self.assertTrue(inventory["locations"][0]["current"])
         self.assertFalse(cli("jobs")["jobs"][1].get("confirmable"))
         self.api("preparations", 409, dict(req, action="sync", preview_id=preview["id"]), web)
         self.assertEqual(self.api("preparations", user=other)["jobs"], [])
@@ -271,6 +284,7 @@ esac
                     CREATE TRIGGER disk_full BEFORE INSERT ON preparations
                     FOR EACH ROW EXECUTE FUNCTION reject_preparation()""")
         self.api("preparations", 503, req, web)
+        self.api("storage", 503, {"action": "scan"}, web)
         self.health("write_failed")
         self.assertTrue(cli("nodes")["nodes"])
         self.sql("DROP TRIGGER disk_full ON preparations")
@@ -281,6 +295,58 @@ esac
         self.assertTrue(cli("jobs")["jobs"][0]["confirmable"])
         reused = cli("prepare", "trial", "--sync", fresh["id"])
         self.assertEqual(wait_for(reused["id"])["result"]["snapshot"], str(snapshot))
+        def complete(job):
+            result = wait_for(job["id"])
+            self.assertEqual(result["state"], "done", result)
+            return self.api("storage", user=web)
+
+        view = complete(cli("storage", "scan"))
+        self.assertFalse(view["errors"])
+        self.assertEqual(len(view["locations"]), 3)
+        self.assertTrue(any(loc["path"] == str(snapshot) for loc in view["locations"]))
+        self.assertEqual(self.api("storage", user=other)["locations"], [])
+        original = next(loc for loc in view["locations"] if loc["kind"] == "dataset")
+        self.api("storage", 400, {"action": "clean", "id": original["id"]}, web)
+        copy = ("storage", "copy", original["id"], "--node", "gpu", "--disk", str(dst))
+        preview = cli(*copy)
+        self.assertEqual([p["name"] for p in preview["projects"]], ["trial"])
+        self.api("storage", 409, {"action": "copy", "id": original["id"], "node_id": "check",
+                                  "root": str(dst), "confirm": "stale"}, web)
+        view = complete(cli(*copy, "--confirm", preview["confirm"]))
+        made = next(loc for loc in view["locations"] if loc["kind"] == "dataset" and loc.get("copy_id"))
+        self.assertEqual(Path(made["path"], "pic").read_text(encoding="utf8"), "dataset")
+        move = dict(action="move", id=made["id"], node_id="check", root=str(home / "second"))
+        preview = self.api("storage", data=move, user=web)
+        view = complete(self.api("storage", 201, dict(move, confirm=preview["confirm"]), web))
+        self.assertFalse(Path(made["path"]).exists())
+        self.assertTrue(cli("projects", "show", "trial")["dataset_id"])
+        moved = next(loc for loc in view["locations"] if loc["root"] == str(home / "second"))
+        cli("projects", "create", "second", "--source", str(src), "--dataset", "imgs", "--env", "my-env")
+        self.assertEqual(len(cli("datasets", "show", "imgs")["projects"]), 2)
+        before = cli("datasets", "delete", "imgs")
+        cli("projects", "archive", "second")
+        cli("datasets", "delete", "imgs", "--confirm", before["confirm"], success=False)
+        for kind, name, attr in [("datasets", "imgs", "dataset"), ("envs", "my-env", "environment")]:
+            preview = cli(kind, "delete", name)
+            self.assertEqual(sorted(p["archived"] for p in preview["projects"]), [False, True])
+            route = ("environments" if kind == "envs" else kind)+"/"+preview["resource"]["id"]+"/delete"
+            self.api(route, 404, dict(confirm=preview["confirm"]), other)
+            if kind == "datasets":
+                self.sql("""CREATE TRIGGER delete_full BEFORE DELETE ON datasets
+                            FOR EACH ROW EXECUTE FUNCTION reject_preparation()""")
+                self.api(route, 503, dict(confirm=preview["confirm"]), web)
+                self.assertEqual(len(cli(kind, "show", name)["projects"]), 2)
+                self.sql("DROP TRIGGER delete_full ON datasets")
+            self.assertTrue(cli(kind, "delete", name, "--confirm", preview["confirm"])["deleted"])
+            for p in self.api("projects", user=web)["projects"]:
+                self.assertEqual(p[attr+"_id"], "")
+                self.assertFalse(p["dataset_path" if attr == "dataset" else attr])
+        self.assertTrue(Path(moved["path"]).exists())
+        self.assertTrue(any(a.get("detached") for a in cli("storage")["assets"]))
+        clean = ("storage", "clean", moved["id"])
+        complete(cli(*clean, "--confirm", cli(*clean)["confirm"]))
+        self.assertFalse(Path(moved["path"]).exists())
+        self.assertEqual((src / "imgs/pic").read_text(encoding="utf8"), "dataset")
         self.sql("UPDATE runners SET updated_at=now()-interval '1 minute'")
         self.assertIsNone(self.api("preparations", user=web)["runner"])
         monitoring.stop(proc)
@@ -456,7 +522,7 @@ esac
             self.health("migration_required")
             self.sql(f"ALTER TABLE {table} RENAME COLUMN old_column TO {column}")
         self.health("ready")
-        for table in ("preparations", "runners", "projects", "datasets", "environments", "sessions", "users"):
+        for table in ("storage_reports", "preparations", "runners", "projects", "datasets", "environments", "sessions", "users"):
             self.assertEqual(self.sql("SELECT count(*) FROM " + table), "0")
         for name in ("alice", "bob", "reader"):
             self.admin("create-user", name, "viewer" if name == "reader" else "user", creds["password"])

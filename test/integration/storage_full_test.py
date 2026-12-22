@@ -1,6 +1,10 @@
 """仅在私有挂载命名空间的限容 tmpfs 上演练写满、恢复与 inode 耗尽。"""
 
 import errno
+import io
+import hashlib
+import json
+import types
 from pathlib import Path
 import subprocess
 import sys
@@ -59,6 +63,52 @@ class FullVolumeTest(unittest.TestCase):
         verify()
         self.assertEqual(list(mount.iterdir()), [])
 
+    def replicas(self, mount):
+        # Execute exactly the same concatenated receiver that runs over SSH.
+        folder = Path(__file__).resolve().parents[2] / "internal/cli"
+        receiver = {}
+        for file in ("probe.py", "snapshot.py", "replica.py"):
+            exec(compile((folder / file).read_text(encoding="utf8"), file, "exec"), receiver)
+        req = {"owner": "11111111-1111-1111-1111-111111111111", "job": "22222222-2222-2222-2222-222222222222",
+               "root": dict(path=str(mount / "dest"), mount=str(mount), reserve_bytes=0),
+               "asset": dict(kind="dataset", asset_id="test", name="files", source="/data"),
+               "from": {"bytes": 8192}, "node": "test"}
+        payload = b'["file","data",8192,false]\n' + bytes(8192)
+        trailer = json.dumps([hashlib.sha256(payload).hexdigest()]).encode() + b"\n"
+        parent = Path(receiver["storage_path"](req))
+
+        def receive(data):
+            with mock.patch.object(sys, "stdin", types.SimpleNamespace(buffer=io.BytesIO(data))):
+                receiver["receive_copy"](req)
+
+        with self.assertRaises(ValueError):
+            receive(payload[:-50])  # Interrupted stream
+        with self.assertRaises(ValueError):
+            receive(payload + b'["bad"]\n')
+        self.assertEqual(list(parent.iterdir()), [])
+        filler = mount / "filler"
+        check = receiver["space_check"]
+
+        def exhaust(*args):
+            check(*args)
+            with self.assertRaises(OSError):
+                fill_volume(filler)
+        with mock.patch.dict(receiver, space_check=exhaust):
+            with self.assertRaises(OSError) as error:
+                receive(payload + trailer)
+            self.assertEqual(error.exception.errno, errno.ENOSPC)
+        self.assertEqual(list(parent.iterdir()), [])
+        filler.unlink()
+        receive(payload + trailer)
+        self.assertEqual((parent / req["job"] / "data").stat().st_size, 8192)
+        with receiver["folder"](req) as fd:
+            loc, _ = receiver["observe_copy"](req, fd, req["job"])
+        with self.assertRaises(OSError):
+            fill_volume(filler)
+        # Cleaning an existing copy needs no spare capacity reservation.
+        receiver["send_or_clean"](dict(req, op="clean", **{"from": loc}))
+        self.assertEqual(list(parent.iterdir()), [])
+
     def monitor(self, mount):
         mounts = mount / "mounts"
         point = str(mount).replace(" ", r"\040")
@@ -104,6 +154,7 @@ if __name__ == "__main__":
             try:
                 FullVolumeTest().exercise(volume)
                 FullVolumeTest().monitor(volume)
+                FullVolumeTest().replicas(volume)
             finally:
                 subprocess.run(["umount", volume], check=True)
     else:
