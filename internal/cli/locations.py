@@ -1,5 +1,7 @@
 """Personal Runner. Relay file bytes between two endpoints without local staging."""
 
+import threading
+
 
 def permits(root, kind):
     use = "dataset" if kind == "input" else kind
@@ -42,6 +44,35 @@ def select_root(ep, root, kind):
     raise ValueError("未授权该目录或用途")
 
 
+def relay(src, cmd, dest, request, program):
+    # Drain stderr independently so SSH diagnostics cannot stall the data pipe.
+    tail = bytearray()
+
+    def collect(pipe):
+        while chunk := pipe.read(4096):
+            tail.extend(chunk)
+            del tail[:-4096]
+
+    with subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE) as sender:
+        reader = threading.Thread(target=collect, args=(sender.stderr,))
+        reader.start()
+        try:
+            try:
+                reply = invoke(dest, request, program, sender.stdout)
+            finally:
+                sender.stdout.close()
+                sender.wait()
+                reader.join()
+        except Exception as exc:
+            detail = tail.decode("utf8", "replace").strip().splitlines()
+            if sender.returncode and detail and b"BrokenPipe" not in tail:
+                raise ValueError(src["id"] + " " + detail[-1][:300] + "。" + str(exc)) from exc
+            raise
+        if sender.returncode or reply.get("verified") != request["job"]:
+            raise ValueError("传输未确认，保留来源")
+
+
 def transfer_copy(args, nodes, program):
     work = args["work"]
     op, plan = work["action"], work["storage_work"]
@@ -69,14 +100,7 @@ def transfer_copy(args, nodes, program):
         request = dict(req, root=target, node=dest["id"], account=dest["account"], op="receive")
         # Both endpoints may be remote. Neither host needs credentials for the other.
         cmd = endpoint_cmd(src, dict(req, op="send"), program)
-        with subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                              stderr=subprocess.DEVNULL) as sender:
-            try:
-                reply = invoke(dest, request, program, sender.stdout)
-            finally:
-                sender.stdout.close()
-            if sender.wait() or reply.get("verified") != args["job"]:
-                raise ValueError("传输未确认，保留来源")
+        relay(src, cmd, dest, request, program)
     if op != "copy":
         try:
             reply = invoke(src, dict(req, op="clean"), program)

@@ -62,8 +62,11 @@ class Tree:
 
     def walk(self, parent, name, depth=0):
         st = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        # The pinned snapshot root is renamed for cleanup. Its ctime changes
+        # even on a pure rename. Keep the inode, mode, mtime and all child stats.
+        ctime = 0 if not depth and name == "." else st.st_ctime_ns
         self.version.update(canonical([name, st.st_dev, st.st_ino, st.st_mode,
-                                       st.st_size, st.st_mtime_ns, st.st_ctime_ns]))
+                                       st.st_size, st.st_mtime_ns, ctime]))
         label = name if depth else "data"
         if stat.S_ISDIR(st.st_mode):
             fd = open_folder(parent, name)
@@ -184,23 +187,34 @@ def location(req, asset, fd, name, path, copy="", active=False, stream=None):
 
 def observe_copy(req, fd, key, code=None, stream=None):
     checked_id(key)
-    base = os.path.join(storage_path(req, code and code["asset_id"]), key)
     child = open_folder(fd, key)
     try:
-        private(child)
-        if code:
-            return location(req, code, fd, key, base, key, current(fd) == key, stream)
-        with os.fdopen(plain_fd(child, "asset.json"), "rb") as meta:
-            asset = read_line(meta)
-        if (not isinstance(asset, dict) or set(asset) != {"kind", "asset_id", "name", "source"}
-                or not all(isinstance(v, str) and v for v in asset.values())
-                or asset["kind"] not in ("environment", "dataset", "input", "output")):
-            raise ValueError("副本元数据无效")
-        if sorted(os.listdir(child)) != ["asset.json", "data"]:
-            raise ValueError("托管目录含额外文件，拒绝操作")
-        return location(req, asset, child, "data", base + "/data", key, False, stream)
+        return inspect_pinned(req, fd, key, child, code, stream)
     finally:
         os.close(child)
+
+
+def inspect_pinned(req, fd, key, child, code, stream=None):
+    base = os.path.join(storage_path(req, code and code["asset_id"]), key)
+    private(child)
+    if code:
+        return location(req, code, child, ".", base, key, current(fd) == key, stream)
+    with os.fdopen(plain_fd(child, "asset.json"), "rb") as meta:
+        asset = read_line(meta)
+        if meta.read(1) or mount_id(meta.fileno()) != mount_id(child):
+            raise ValueError("副本元数据已变化")
+        st = os.fstat(meta.fileno())
+    if (not isinstance(asset, dict) or set(asset) != {"kind", "asset_id", "name", "source"}
+            or not all(isinstance(v, str) and v for v in asset.values())
+            or asset["kind"] not in ("environment", "dataset", "input", "output")):
+        raise ValueError("副本元数据无效")
+    if sorted(os.listdir(child)) != ["asset.json", "data"]:
+        raise ValueError("托管目录含额外文件，拒绝操作")
+    loc, tree = location(req, asset, child, "data", base + "/data", key, False, stream)
+    parent = os.fstat(child)
+    loc["version"] = fingerprint([loc["version"], parent.st_dev, parent.st_ino, parent.st_mtime_ns,
+                                  st.st_dev, st.st_ino, st.st_ctime_ns])
+    return loc, tree
 
 
 def original(req, asset, stream=None):
@@ -245,10 +259,12 @@ def scan(req):
     return dict(locations=result, errors=errors)
 
 
-def remove_tree(parent, name):
+def remove_tree(parent, name, pinned=None):
     """Unlink only the tree inside the checked private directory, without crossing mounts."""
     fd = open_folder(parent, name)
     try:
+        if pinned is not None and not os.path.samestat(os.fstat(fd), os.fstat(pinned)):
+            raise ValueError("待清理目录被替换，已停止清理")
         for child in os.listdir(fd):
             if stat.S_ISDIR(os.stat(child, dir_fd=fd, follow_symlinks=False).st_mode):
                 remove_tree(fd, child)
@@ -271,27 +287,43 @@ def send_or_clean(req):
             fd = stack.enter_context(folder(req, code and code["asset_id"]))
             if fd is None:
                 raise ValueError("托管目录不存在")
-            actual, tree = observe_copy(req, fd, key, code, stream)
+            child = open_folder(fd, checked_id(key))
+            stack.callback(os.close, child)
+
+            def observe(output=None):
+                return inspect_pinned(req, fd, key, child, code, output)
         elif stream and asset["kind"] != "code":
-            actual, tree = original(req, asset, stream)
+            def observe(output=None):
+                return original(req, asset, output)
         else:
             raise ValueError("不能清理或移动原件")
+        actual, _ = observe()
         if (any(actual[k] != loc[k] for k in ("version", "path", "asset_id", "kind", "bytes", "mount"))
                 or actual["current"] != loc.get("current", False)):
             raise ValueError("来源已变化，请重新盘点")
         if stream:
-            # A complete trailer is emitted only after a second stat pass.
-            latest, _ = observe_copy(req, fd, key, code) if key else original(req, asset)
-            if latest["version"] != actual["version"]:
+            # Preflight before sending a byte, then recheck before the trailer.
+            sent, tree = observe(stream)
+            latest, _ = observe()
+            if sent != actual or latest != actual or (key and not os.path.samestat(
+                    os.fstat(child), os.stat(key, dir_fd=fd, follow_symlinks=False))):
                 raise ValueError("传输期间来源已变化")
             stream.write(canonical([tree.content.hexdigest()]) + b"\n")
             return
-        if actual["current"]:
-            os.unlink("current", dir_fd=fd)
         # An interrupted recursive delete must never expose a partial copy as complete.
         trash = ".removing-" + secrets.token_hex(16)
         os.rename(key, trash, src_dir_fd=fd, dst_dir_fd=fd)
-        remove_tree(fd, trash)
+        try:
+            moved = os.stat(trash, dir_fd=fd, follow_symlinks=False)
+            if not os.path.samestat(os.fstat(child), moved) or observe()[0] != actual:
+                raise ValueError("隔离前后副本已变化")
+            if actual["current"]:
+                if current(fd) != key:
+                    raise ValueError("当前快照已变化")
+                os.unlink("current", dir_fd=fd)
+            remove_tree(fd, trash, child)
+        except (ValueError, OSError) as exc:
+            raise ValueError("清理中止，请核实隔离目录 " + trash + "。" + str(exc)) from exc
         os.fsync(fd)
         return {"removed": key}
 

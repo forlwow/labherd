@@ -4,6 +4,7 @@ import errno
 import io
 import hashlib
 import json
+import os
 import types
 from pathlib import Path
 import subprocess
@@ -21,6 +22,78 @@ def fill_volume(path):
         # 即使挂载异常，写入量也不超过 260 KiB。
         for _ in range(65):
             out.write(bytes(4096))
+
+
+def replica_receiver():
+    # Execute exactly the same concatenated receiver that runs over SSH.
+    folder = Path(__file__).resolve().parents[2] / "internal/cli"
+    receiver = {}
+    for file in ("probe.py", "snapshot.py", "replica.py"):
+        exec(compile((folder / file).read_text(encoding="utf8"), file, "exec"), receiver)
+    return receiver
+
+
+class ReplicaConsistencyTest(unittest.TestCase):
+    def setUp(self):
+        self.receiver = replica_receiver()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name)
+        fd = os.open(self.base, os.O_DIRECTORY | os.O_RDONLY)
+        try:
+            mount = probe.mount_path(fd)
+        finally:
+            os.close(fd)
+        self.key = "22222222-2222-2222-2222-222222222222"
+        self.asset = dict(asset_id="11111111-1111-1111-1111-111111111111", name="demo",
+                          source=str(self.base / "data"), kind="dataset")
+        self.req = dict(owner=self.asset["asset_id"], node="test", op="clean", asset=self.asset,
+                        root=dict(path=str(self.base / "data"), mount=mount))
+
+    def test_changed_source_sends_no_bytes(self):
+        source = Path(self.asset["source"])
+        source.write_bytes(b"old")
+        self.req["from"], _ = self.receiver["original"](self.req, self.asset)
+        source.write_bytes(b"not confirmed")
+        output = io.BytesIO()
+        with mock.patch.object(sys, "stdout", types.SimpleNamespace(buffer=output)), \
+                self.assertRaisesRegex(ValueError, "来源已变化"):
+            self.receiver["send_or_clean"](dict(self.req, op="send"))
+        self.assertEqual(output.getvalue(), b"")
+
+    def test_quarantine_rechecks_before_removal(self):
+        with self.receiver["folder"](self.req, create=True) as fd:
+            path = Path(self.receiver["storage_path"](self.req)) / self.key
+            path.mkdir(mode=0o700)
+            (path / "asset.json").write_bytes(self.receiver["canonical"](self.asset) + b"\n")
+            (path / "data").write_bytes(b"checked")
+            self.req["from"], _ = self.receiver["observe_copy"](self.req, fd, self.key)
+        rename = os.rename
+
+        def replace_before_rename(name, trash, **kwargs):
+            rename(path, self.base / "saved")
+            path.mkdir(mode=0o700)
+            (path / "keep").write_bytes(b"unconfirmed")
+            rename(name, trash, **kwargs)
+
+        with mock.patch.object(os, "rename", replace_before_rename), self.assertRaisesRegex(ValueError, "隔离"):
+            self.receiver["send_or_clean"](self.req)
+        self.assertEqual((self.base / "saved/data").read_bytes(), b"checked")
+        self.assertEqual(next(path.parent.glob(".removing-*/keep")).read_bytes(), b"unconfirmed")
+
+    def test_failed_snapshot_rename_keeps_baseline(self):
+        self.asset["kind"] = "code"
+        with self.receiver["folder"](self.req, self.asset["asset_id"], create=True) as fd:
+            parent = Path(self.receiver["storage_path"](self.req, self.asset["asset_id"]))
+            (parent / self.key).mkdir(mode=0o700)
+            (parent / "current").write_text(self.key)
+            self.req["from"], _ = self.receiver["observe_copy"](self.req, fd, self.key, self.asset)
+        with mock.patch.object(os, "rename", side_effect=OSError(errno.ENOSPC, "full")), self.assertRaises(OSError):
+            self.receiver["send_or_clean"](self.req)
+        self.assertEqual((parent / "current").read_text(), self.key)
+        self.assertTrue((parent / self.key).is_dir())
+        self.receiver["send_or_clean"](self.req)
+        self.assertEqual(list(parent.iterdir()), [])
 
 
 class FullVolumeTest(unittest.TestCase):
@@ -64,11 +137,7 @@ class FullVolumeTest(unittest.TestCase):
         self.assertEqual(list(mount.iterdir()), [])
 
     def replicas(self, mount):
-        # Execute exactly the same concatenated receiver that runs over SSH.
-        folder = Path(__file__).resolve().parents[2] / "internal/cli"
-        receiver = {}
-        for file in ("probe.py", "snapshot.py", "replica.py"):
-            exec(compile((folder / file).read_text(encoding="utf8"), file, "exec"), receiver)
+        receiver = replica_receiver()
         # A directory component could itself be a link to an ancestor.
         self.assertEqual(receiver["link_target"]("../lib/libfoo.so", 1), "../lib/libfoo.so")
         for link in ("/outside", "../outside", "sub/link/../../outside"):

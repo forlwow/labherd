@@ -116,6 +116,13 @@ exec /bin/sh -c "$*"
 	if data, err := os.ReadFile(single.Path); err != nil || string(data) != "external" {
 		t.Fatal("single file", err)
 	}
+	write(item.Path, "replaced")
+	plan.From = item
+	stale := runner.Work{Request: runner.Request{Action: "copy", Target: runner.Target{Node: "remote", Storage: two}}, StorageWork: plan}
+	_, err := runStorage(t.Context(), cfg, nil, runner.Job{ID: "33333333-3333-3333-3333-333333333333", Request: stale})
+	if err == nil || !strings.Contains(err.Error(), "来源已变化") {
+		t.Fatal("missing source diagnostic", err)
+	}
 	if err := os.Symlink(src, filepath.Join(filepath.Dir(single.Path), "extra")); err != nil {
 		t.Fatal(err)
 	}
