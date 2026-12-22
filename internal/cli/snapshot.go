@@ -32,7 +32,7 @@ func transfer(ctx context.Context, t target, d root, j runner.Job, res runner.Re
 	if err != nil {
 		return res, err
 	}
-	receiver := probeSource + "\n" + receiverSource
+	receiver := probeSource + "\n" + receiverSource + "\n" + replicaSource
 	input := receiver + "\n" + senderSource + "\nreceiver_source='" + base64.StdEncoding.EncodeToString([]byte(receiver)) + "'\nmain(json.loads(base64.b64decode('" + base64.StdEncoding.EncodeToString(data) + "')))\n"
 	cmd := exec.CommandContext(ctx, "python3", "-I", "-B", "-")
 	cmd.Stdin = strings.NewReader(input)

@@ -15,15 +15,15 @@ import (
 	"github.com/forlwow/labherd/internal/runner"
 )
 
-var workspaceCommands = []string{"login", "logout", "projects", "envs", "datasets", "runner", "prepare", "jobs", "target"}
+var workspaceCommands = []string{"login", "logout", "projects", "envs", "datasets", "runner", "prepare", "jobs", "target", "storage"}
 
 type privateOptions struct {
-	config, controller, user, name, node, disk, gpu, sync string
-	json, check                                           bool
-	sources                                               []string
-	jobTimeout                                            time.Duration
-	values                                                map[string]string
-	paths                                                 map[string]string
+	config, controller, user, name, node, disk, gpu, sync, confirm string
+	json, check                                                    bool
+	sources, inputs                                                []string
+	jobTimeout                                                     time.Duration
+	values                                                         map[string]string
+	paths                                                          map[string]string
 }
 
 func privateFlags(cmd string, o *privateOptions) *flag.FlagSet {
@@ -41,6 +41,10 @@ func privateFlags(cmd string, o *privateOptions) *flag.FlagSet {
 		fs.StringVar(&o.name, "name", "personal", "实例名称 `NAME`")
 		fs.DurationVar(&o.jobTimeout, "job-timeout", 0, "单次准备任务最长时间 `DURATION`，例如 2h，默认 0 不限时")
 		fs.Func("source", "授权一个项目源码目录 `PATH`，可重复", func(v string) error { o.sources = append(o.sources, v); return nil })
+	case "storage":
+		fs.StringVar(&o.node, "node", "", "目标节点 ID 或别名 `NAME`")
+		fs.StringVar(&o.disk, "disk", "", "目标目录或唯一挂载点 `PATH`")
+		fs.StringVar(&o.confirm, "confirm", "", "核对预览后确认该操作 `TOKEN`")
 	case "prepare", "target":
 		fs.StringVar(&o.node, "node", "", "节点 ID 或别名 `NAME`")
 		fs.StringVar(&o.disk, "disk", "", "已登记的代码目录或唯一挂载点 `PATH`，auto 推荐")
@@ -56,6 +60,14 @@ func privateFlags(cmd string, o *privateOptions) *flag.FlagSet {
 	case "projects", "envs", "datasets":
 		fields := map[string]string{"name": "名称"}
 		if cmd == "projects" {
+			fs.Func("input", "附加只读文件或目录 `PATH`，可重复，空值清除", func(v string) error {
+				if v == "" {
+					o.inputs = []string{}
+				} else {
+					o.inputs = append(o.inputs, v)
+				}
+				return nil
+			})
 			fields["source"] = "源码绝对路径"
 			fields["env"] = "已有环境名，留空解除关联"
 			fields["dataset"] = "已有数据集名，留空解除关联"
@@ -64,6 +76,7 @@ func privateFlags(cmd string, o *privateOptions) *flag.FlagSet {
 			fields["output"] = "输出目录"
 			fields["command"] = "单行启动命令，仅保存"
 		} else {
+			fs.StringVar(&o.confirm, "confirm", "", "确认删除登记并解绑预览中列出的全部项目 `TOKEN`")
 			fields["description"] = "说明"
 			if cmd == "datasets" {
 				fields["path"] = "数据集绝对路径"
@@ -105,7 +118,7 @@ func privateRun(ctx context.Context, cmd string, args []string, out, stderr io.W
 	if o.jobTimeout < 0 {
 		return errors.New("--job-timeout 不能为负数")
 	}
-	if len(pos) > 0 && !slices.Contains([]string{"projects", "envs", "datasets", "target", "prepare"}, cmd) {
+	if len(pos) > 0 && !slices.Contains([]string{"projects", "envs", "datasets", "target", "prepare", "storage"}, cmd) {
 		return fmt.Errorf("unexpected argument %q", pos[0])
 	}
 	cfg, err := readConfig(o.config)
@@ -132,6 +145,8 @@ func privateRun(ctx context.Context, cmd string, args []string, out, stderr io.W
 		value = map[string]string{"message": "已退出"}
 	case "runner":
 		return startRunner(ctx, c, cfg, o, stderr)
+	case "storage":
+		value, err = c.storageRequest(ctx, pos, o)
 	case "jobs":
 		var view runner.Overview
 		err = c.request(ctx, "GET", "preparations", nil, &view)
@@ -183,16 +198,16 @@ func (c *workspaceClient) editCatalog(ctx context.Context, cat catalog, cmd stri
 		cmd = "environments"
 	}
 	if len(pos) == 0 || (len(pos) == 1 && pos[0] == "list") {
-		if len(o.values) > 0 {
+		if len(o.values) > 0 || o.inputs != nil {
 			return nil, errors.New("修改请指定 create 或 edit")
 		}
 		return map[string][]record{cmd: cat[cmd]}, nil
 	}
-	if len(pos) != 2 || !slices.Contains([]string{"show", "create", "edit", "archive", "restore"}, pos[0]) {
+	if len(pos) != 2 || !slices.Contains([]string{"show", "create", "edit", "archive", "restore", "delete"}, pos[0]) {
 		return nil, errors.New("use list, show NAME, create NAME, edit NAME, archive NAME or restore NAME")
 	}
 	op, name := pos[0], pos[1]
-	if op != "create" && op != "edit" && len(o.values) > 0 {
+	if op != "create" && op != "edit" && (len(o.values) > 0 || o.inputs != nil) {
 		return nil, errors.New("请单独使用 edit 修改字段")
 	}
 	body := record{"name": name}
@@ -202,11 +217,32 @@ func (c *workspaceClient) editCatalog(ctx context.Context, cat catalog, cmd stri
 		if err != nil {
 			return nil, err
 		}
+		if op == "delete" {
+			if cmd == "projects" {
+				return nil, errors.New("项目仅支持归档")
+			}
+			var result record
+			err = c.request(ctx, "POST", cmd+"/"+fmt.Sprint(item["id"])+"/delete", record{"confirm": o.confirm}, &result)
+			return result, err
+		}
 		if op == "show" {
+			if cmd != "projects" {
+				field := "environment_id"
+				if cmd == "datasets" {
+					field = "dataset_id"
+				}
+				refs := []record{}
+				for _, p := range cat["projects"] {
+					if p[field] == item["id"] {
+						refs = append(refs, record{"id": p["id"], "name": p["name"], "archived": p["archived"]})
+					}
+				}
+				item["projects"] = refs
+			}
 			return item, nil
 		}
 		method, route = "PUT", cmd+"/"+fmt.Sprint(item["id"])
-		for _, key := range []string{"name", "revision", "archived", "source_path", "output_path", "environment", "environment_id", "dataset_path", "dataset_id", "command", "path", "description"} {
+		for _, key := range []string{"name", "revision", "archived", "input_paths", "source_path", "output_path", "environment", "environment_id", "dataset_path", "dataset_id", "command", "path", "description"} {
 			if v, ok := item[key]; ok {
 				body[key] = v
 			}
@@ -214,6 +250,9 @@ func (c *workspaceClient) editCatalog(ctx context.Context, cat catalog, cmd stri
 		if op == "archive" || op == "restore" {
 			body["archived"] = op == "archive"
 		}
+	}
+	if o.inputs != nil {
+		body["input_paths"] = o.inputs
 	}
 	for k, v := range o.values {
 		switch k {
@@ -253,4 +292,51 @@ func (c *workspaceClient) editCatalog(ctx context.Context, cat catalog, cmd stri
 	var saved record
 	err := c.request(ctx, method, route, body, &saved)
 	return saved, err
+}
+
+func (c *workspaceClient) storageRequest(ctx context.Context, pos []string, o privateOptions) (any, error) {
+	var value record
+	if len(pos) == 0 || len(pos) == 1 && pos[0] == "list" {
+		err := c.request(ctx, "GET", "storage", nil, &value)
+		return value, err
+	}
+	body := record{"action": pos[0], "confirm": o.confirm}
+	switch {
+	case len(pos) == 1 && pos[0] == "scan", len(pos) == 2 && pos[0] == "clean":
+		if o.node != "" || o.disk != "" {
+			return nil, errors.New("盘点和清理无需指定目标")
+		}
+	case len(pos) == 2 && (pos[0] == "copy" || pos[0] == "move"):
+		var view struct {
+			Runner    *runner.Registration
+			Locations []struct{ ID, Kind string }
+		}
+		if err := c.request(ctx, "GET", "storage", nil, &view); err != nil {
+			return nil, err
+		}
+		n, err := resolveNode(view.Runner, o.node)
+		if err != nil {
+			return nil, err
+		}
+		i := slices.IndexFunc(view.Locations, func(l struct{ ID, Kind string }) bool { return l.ID == pos[1] })
+		if i < 0 {
+			return nil, errors.New("找不到该位置，请重新盘点")
+		}
+		use := view.Locations[i].Kind
+		if use == "input" {
+			use = "dataset"
+		}
+		path, err := resolveDisk(n, o.disk, use)
+		if err != nil || path == "" {
+			return nil, errors.New("请用 --disk 明确指定该用途的授权目录")
+		}
+		body["node_id"], body["root"] = n.ID, path
+	default:
+		return nil, errors.New("use storage list, scan, copy ID, move ID or clean ID")
+	}
+	if len(pos) == 2 {
+		body["id"] = pos[1]
+	}
+	err := c.request(ctx, "POST", "storage", body, &value)
+	return value, err
 }

@@ -1,0 +1,142 @@
+"""Personal Runner. Relay file bytes between two endpoints without local staging."""
+
+
+def permits(root, kind):
+    use = "dataset" if kind == "input" else kind
+    return not root["uses"] or use in root["uses"]
+
+
+def match_origin(ep, asset):
+    for o in ep["origins"] or []:
+        value = o["name"] if o["kind"] == "environment" else o["path"]
+        if asset["kind"] == o["kind"] and asset["source"] == value:
+            yield o
+
+
+def endpoint_cmd(ep, req, program):
+    data = base64.b64encode(canonical(dict(req, expected=ep["expected"]))).decode("ascii") if req["op"] != "scan" else ""
+    # Only a fixed program and a small operation descriptor are passed on argv.
+    read = "json.load(sys.stdin)" if req["op"] == "scan" else "json.loads(base64.b64decode(%r))" % data
+    script = "import base64;exec(base64.b64decode(%r));reply=endpoint(%s);" % (program, read)
+    script += "print(json.dumps(reply)) if reply is not None else None"
+    cmd = ["python3", "-I", "-B", "-c", script]
+    return [*SSH, "--", ep["ssh"], shlex.join(cmd)] if ep["ssh"] else cmd
+
+
+def invoke(ep, req, program, source=None):
+    cmd = endpoint_cmd(ep, req, program)
+    data = canonical(req) if req["op"] == "scan" else None
+    proc = subprocess.run(cmd, input=data, stdin=source, capture_output=True, check=False)
+    if proc.returncode:
+        detail = proc.stderr.decode("utf8", "replace").strip().splitlines()
+        raise ValueError(ep["id"] + " " + (detail[-1][:300] if detail else "SSH 连接中断"))
+    return json.loads(proc.stdout)
+
+
+def select_root(ep, root, kind):
+    for d in ep["roots"] or []:
+        if d["path"] == root and permits(d, kind):
+            if d["budget"].get("unavailable"):
+                raise ValueError("无法核实配额")
+            return d
+    raise ValueError("未授权该目录或用途")
+
+
+def transfer_copy(args, nodes, program):
+    work = args["work"]
+    op, plan = work["action"], work["storage_work"]
+    if op not in ("copy", "move", "clean"):
+        raise ValueError("未知的存储操作")
+    loc = plan["from"]
+    src = nodes[loc["node_id"]]
+    asset = {k: loc[k] for k in ("asset_id", "kind", "name", "source")}
+    kind = asset["kind"]
+    if kind not in ("code", "environment", "dataset", "input", "output"):
+        raise ValueError("未知的存储用途")
+    if loc.get("copy_id"):
+        root = select_root(src, loc["root"], kind)
+    else:
+        root = next((o for o in match_origin(src, asset) if o["path"] == loc["path"]), None)
+        if not root or kind == "code" or op != "copy":
+            raise ValueError("原件只允许从已授权的精确位置复制")
+    req = {"owner": plan["owner"], "from": loc, "asset": asset, "node": src["id"],
+           "root": root, "account": src["account"], "job": args["job"]}
+    if op != "clean":
+        dest = nodes[work["target"]["node_id"]]
+        target = select_root(dest, work["target"]["storage"], kind)
+        if src == dest and target["path"] == root["path"]:
+            raise ValueError("请选择不同的目标位置")
+        request = dict(req, root=target, node=dest["id"], account=dest["account"], op="receive")
+        # Both endpoints may be remote. Neither host needs credentials for the other.
+        cmd = endpoint_cmd(src, dict(req, op="send"), program)
+        with subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL) as sender:
+            try:
+                reply = invoke(dest, request, program, sender.stdout)
+            finally:
+                sender.stdout.close()
+            if sender.wait() or reply.get("verified") != args["job"]:
+                raise ValueError("传输未确认，保留来源")
+    if op != "copy":
+        try:
+            reply = invoke(src, dict(req, op="clean"), program)
+            if reply.get("removed") != loc["copy_id"]:
+                raise ValueError("没有收到清理确认")
+        except Exception as exc:
+            prefix = "新副本已校验，原副本清理未确认" if op == "move" else "清理未确认"
+            raise ValueError(prefix + "，请重新盘点。" + str(exc)) from exc
+
+
+def scan_sources(args, local, report):
+    for asset in args["work"]["storage_work"].get("assets", []):
+        path = asset["source"]
+        if asset["kind"] != "code" or path not in args["sources"]:
+            continue
+        try:
+            if os.path.realpath(path) != path:
+                raise ValueError("源码路径包含符号链接")
+            fd = os.open(path, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
+            try:
+                st = os.fstat(fd)
+                if [st.st_dev, st.st_ino] != args["sources"][path]:
+                    raise ValueError("源码目录身份已改变")
+                report["locations"].append(dict(asset, node_id=local, root="", mount=mount_path(fd),
+                                                 path=path, version=fingerprint([st.st_dev, st.st_ino]), bytes=0, files=0))
+            finally:
+                os.close(fd)
+        except (ValueError, OSError) as exc:
+            report["errors"][local] = str(exc)[:300]
+
+
+def manage(args, program):
+    nodes = {ep["id"]: ep for ep in args["endpoints"]}
+    work = args["work"]
+    plan, op = work["storage_work"], work["action"]
+    report = dict(locations=[], errors={})
+    error = ""
+    try:
+        checked_id(plan["owner"])
+        if op != "scan":
+            transfer_copy(args, nodes, program)
+    except Exception as exc:
+        error = str(exc)[:500] or "存储操作未确认，请重新盘点"
+    assets = plan.get("assets", [])
+    code = [a for a in assets if a["kind"] == "code"]
+    local = next((ep["id"] for ep in nodes.values() if not ep["ssh"]), os.uname().nodename)
+    scan_sources(args, local, report)
+    for node, ep in nodes.items():
+        try:
+            origins = [[o, a] for a in assets for o in match_origin(ep, a)]
+            req = dict(op="scan", owner=plan["owner"], account=ep["account"], node=node,
+                       origins=origins, code=code, roots=ep["roots"] or [], expected=ep["expected"])
+            got = invoke(ep, req, program)
+            report["locations"].extend(got["locations"])
+            if got["errors"]:
+                report["errors"][node] = "；".join(got["errors"])[:500]
+        except Exception as exc:
+            report["errors"][node] = str(exc)[:500] or "节点检查失败"
+    message = {"scan": "盘点完成", "copy": "副本已校验", "move": "已校验新副本并清理原副本",
+               "clean": "托管副本已清理"}.get(op, "")
+    if report["errors"]:
+        message += "，部分位置未核实"
+    print(json.dumps(dict(report=report, message=message, error=error)))

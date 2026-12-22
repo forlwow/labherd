@@ -24,12 +24,13 @@ func (c config) identity() principal {
 type action string
 
 const (
-	listNodes    action = "nodes.list"
-	probeNode    action = "node.probe"
-	testGPU      action = "gpu.test"
-	checkStorage action = "storage.check"
-	testWrite    action = "storage.write_test"
-	syncCode     action = "code.sync"
+	listNodes     action = "nodes.list"
+	probeNode     action = "node.probe"
+	testGPU       action = "gpu.test"
+	checkStorage  action = "storage.check"
+	testWrite     action = "storage.write_test"
+	syncCode      action = "code.sync"
+	manageReplica action = "storage.manage"
 )
 
 type resource struct {
@@ -57,7 +58,7 @@ func (personalPolicy) authorize(user principal, op action, r resource) error {
 			if user.Role == roleUser && r.NodeID != "" && r.OwnerID == user.ID {
 				return nil
 			}
-		case checkStorage, testWrite, syncCode:
+		case checkStorage, testWrite, syncCode, manageReplica:
 			if user.Role == roleUser && r.NodeID != "" && r.OwnerID == user.ID && r.Path != "" {
 				return nil
 			}

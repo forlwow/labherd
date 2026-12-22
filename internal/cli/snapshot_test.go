@@ -43,6 +43,11 @@ func testSnapshot(t *testing.T, remote bool) {
 	for _, name := range []string{"data/items", "out/best.ckpt", ".env", ".env.dev", "id_rsa", ".git/config", ".labherd/results/example", "cache/__pycache__/x"} {
 		write(name, "secret")
 	}
+	write(".labherdignore", "# generated\nwandb/\noptuna_*.db\n/pdvc/ops/build/\n")
+	write("optuna_old.db", "secret")
+	write("tools/wandb/log", "secret")
+	write("pdvc/ops/build/kernel.so", "secret")
+	write("weights/frozen.pth", "extra")
 	write("weights/base.ckpt", strings.Repeat("a", 12345))
 	write("配置 1.yaml", "old")
 	write("src/train.py", "code")
@@ -67,12 +72,16 @@ exec /bin/sh -c "$*"
 		}
 		n.Local, n.SSH = false, "worker"
 	}
+	if !remote {
+		write("private/unlinked.pth", "secret")
+		n.Origins = []origin{{Kind: "dataset", Path: src + "/private", Mount: testMount(t, tmp)}}
+	}
 	cfg := config{Controller: os.Getenv("LABHERD_CONTROLLER_URL"), Nodes: map[string]target{"train": n}}
 	if err = cfg.validate(); err != nil {
 		t.Fatal(err)
 	}
 	allowed := map[string]os.FileInfo{src: info}
-	w := runner.Work{Request: runner.Request{ProjectID: "11111111-1111-1111-1111-111111111111", Revision: 1, Target: runner.Target{Node: "work", GPU: "GPU-123", Storage: dest}}, Source: src, Output: src + "/out", Dataset: src + "/data"}
+	w := runner.Work{Request: runner.Request{ProjectID: "11111111-1111-1111-1111-111111111111", Revision: 1, Target: runner.Target{Node: "work", GPU: "GPU-123", Storage: dest}}, Source: src, Inputs: []string{src + "/weights/frozen.pth"}, Output: src + "/out", Dataset: src + "/data"}
 	seq := 0
 	run := func(action string, fail bool) runner.Result {
 		t.Helper()
@@ -174,6 +183,48 @@ exec /bin/sh -c "$*"
 		if read(run("sync", false).Snapshot+"/extra") != "data" {
 			t.Fatal("retry did not publish new snapshot")
 		}
+	}
+	if !remote {
+		// Move a published snapshot, reuse it as the baseline, then clean only that copy.
+		targetRoot := filepath.Join(tmp, "new-root")
+		n.Storage = append(n.Storage, root{Path: targetRoot, Mount: testMount(t, tmp), OwnerID: cfg.identity().ID})
+		cfg.Nodes["train"] = n
+		plan := &runner.StorageWork{Owner: "22222222-2222-2222-2222-222222222222", Assets: []runner.Asset{{Kind: "code", ID: w.ProjectID, Name: "demo", Source: src}}}
+		manage := func(action string, from *runner.Location) *runner.Location {
+			t.Helper()
+			seq++
+			plan.From = from
+			task := runner.Work{Request: runner.Request{Action: action, Target: runner.Target{Node: "work", Storage: targetRoot}}, StorageWork: plan}
+			reply, err := executeJob(t.Context(), cfg, allowed, runner.Job{ID: fmt.Sprintf("33333333-3333-3333-3333-%012d", seq), Request: task})
+			if err != nil || reply.Inventory == nil || len(reply.Inventory.Errors) > 0 {
+				t.Fatalf("manage: %v %+v", err, reply.Inventory)
+			}
+			for _, loc := range reply.Inventory.Locations {
+				if loc.Current {
+					return &loc
+				}
+			}
+			return nil
+		}
+		current := manage("scan", nil)
+		if current == nil {
+			t.Fatal("missing current snapshot")
+		}
+		moved := manage("move", current)
+		if moved == nil || moved.Root != targetRoot {
+			t.Fatalf("snapshot move failed: %+v", moved)
+		}
+		w.Target.Storage = targetRoot
+		if run("preview", false).Transfer != 0 || run("sync", false).Snapshot != moved.Path {
+			t.Fatal("moved snapshot cannot be reused")
+		}
+		if manage("clean", moved) != nil || run("preview", false).Transfer == 0 {
+			t.Fatal("stale baseline after cleanup")
+		}
+		if read(first.Snapshot+"/配置 1.yaml") != "old" {
+			t.Fatal("history affected")
+		}
+		w.Target.Storage = dest
 	}
 	w.Target.GPU = "GPU-999"
 	run("preview", true)

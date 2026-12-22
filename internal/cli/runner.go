@@ -18,7 +18,7 @@ import (
 )
 
 func inventory(cfg config, name string) (runner.Registration, error) {
-	v := runner.Registration{Name: name}
+	v := runner.Registration{Name: name, StorageOps: true}
 	if cfg.identity().Role != roleUser || len(cfg.Nodes) == 0 {
 		return v, errors.New("个人 Runner 需要个人用户和已授权的节点配置")
 	}
@@ -47,7 +47,7 @@ func startRunner(ctx context.Context, c *workspaceClient, cfg config, o privateO
 	}
 	for _, path := range o.sources {
 		actual, err := filepath.EvalSymlinks(path)
-		if err != nil || !filepath.IsAbs(path) || path == "/" || path == home || actual != path {
+		if err != nil || !filepath.IsAbs(path) || path == "/" || path == home || actual != path || strings.Contains(path+"/", "/.labherd/") {
 			return errors.New("--source 须为已存在、不经过符号链接的项目绝对路径，不能授权根目录或整个家目录")
 		}
 		info, err := os.Stat(path)
@@ -67,12 +67,15 @@ func startRunner(ctx context.Context, c *workspaceClient, cfg config, o privateO
 		defer cancel()
 		_ = c.request(stop, "POST", "runner/poll", runner.Poll{Stop: true}, nil)
 	}()
-	_, _ = fmt.Fprintf(stderr, "Runner 已上线，%d 个目标，%d 个授权源码目录。仅处理当前工作区的检查和同步。\n", len(inv.Nodes), len(allowed))
+	_, _ = fmt.Fprintf(stderr, "Runner 已上线，%d 个目标，%d 个授权源码目录。仅处理当前工作区的检查、代码同步和存储操作。\n", len(inv.Nodes), len(allowed))
 	return runner.Serve(ctx, c.exchange, func(ctx context.Context, j runner.Job) (runner.Result, error) {
 		if o.jobTimeout > 0 {
 			var cancel context.CancelFunc
 			ctx, cancel = context.WithTimeout(ctx, o.jobTimeout)
 			defer cancel()
+		}
+		if j.Request.StorageWork != nil && j.Request.StorageWork.Owner != c.User {
+			return runner.Result{}, errors.New("存储任务不属于当前工作区")
 		}
 		result, err := executeJob(ctx, cfg, allowed, j)
 		if err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
@@ -106,6 +109,9 @@ func (c *workspaceClient) exchange(ctx context.Context, p runner.Poll) (*runner.
 func executeJob(ctx context.Context, cfg config, allowed map[string]os.FileInfo, j runner.Job) (runner.Result, error) {
 	w := j.Request
 	var res runner.Result
+	if w.StorageWork != nil {
+		return runStorage(ctx, cfg, allowed, j)
+	}
 	if w.Action != "check" && w.Action != "sync" && w.Action != "preview" {
 		return res, errors.New("未知操作")
 	}
@@ -115,6 +121,20 @@ func executeJob(ctx context.Context, cfg config, allowed map[string]os.FileInfo,
 			return res, errors.New("未授权此源码目录，请在开发机用 labherd runner --source 项目绝对路径 启动")
 		}
 		current, err := os.Lstat(w.Source)
+		// A project may have unlinked an in-tree dataset since the last sync.
+		// Local original grants remain exclusions even after catalog deletion.
+		for _, node := range cfg.Nodes {
+			if node.Local {
+				for _, o := range node.Origins {
+					if strings.HasPrefix(w.Source+"/", o.Path+"/") {
+						return res, errors.New("授权原件不能包含源码目录")
+					}
+					if strings.HasPrefix(o.Path, w.Source+"/") {
+						j.Request.Inputs = append(j.Request.Inputs, o.Path)
+					}
+				}
+			}
+		}
 		if err != nil || !os.SameFile(current, info) {
 			return res, errors.New("授权目录已变化，请在开发机重新确认")
 		}

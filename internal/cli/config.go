@@ -19,12 +19,20 @@ type config struct {
 	Nodes      map[string]target `yaml:"nodes"`
 }
 
+type origin struct {
+	Kind  string `yaml:"kind" json:"kind"`
+	Name  string `yaml:"name" json:"name"`
+	Path  string `yaml:"path" json:"path"`
+	Mount string `yaml:"mount" json:"mount"`
+}
+
 type target struct {
-	ID      string `yaml:"id"`
-	SSH     string `yaml:"ssh"`
-	Local   bool   `yaml:"local"`
-	Account string `yaml:"account"`
-	Storage []root `yaml:"storage"`
+	Origins []origin `yaml:"origins"`
+	ID      string   `yaml:"id"`
+	SSH     string   `yaml:"ssh"`
+	Local   bool     `yaml:"local"`
+	Account string   `yaml:"account"`
+	Storage []root   `yaml:"storage"`
 }
 
 type root struct {
@@ -106,6 +114,20 @@ func (c config) validate() error {
 		if t.Account != "" && !namePattern.MatchString(t.Account) {
 			return fmt.Errorf("%s: invalid expected account", alias)
 		}
+		origins := map[string]bool{}
+		for _, o := range t.Origins {
+			key := o.Kind + "\x00" + o.Path
+			if origins[key] {
+				return fmt.Errorf("%s: duplicate origin %q", alias, o.Path)
+			}
+			origins[key] = true
+			if (o.Kind != "environment" && o.Kind != "dataset" && o.Kind != "input" && o.Kind != "output") ||
+				(o.Kind == "environment" && o.Name == "") || !filepath.IsAbs(o.Path) || o.Path == "/" || filepath.Clean(o.Path) != o.Path ||
+				!filepath.IsAbs(o.Mount) || filepath.Clean(o.Mount) != o.Mount || !strings.HasPrefix(o.Path, strings.TrimSuffix(o.Mount, "/")+"/") ||
+				strings.ContainsAny(o.Path, "\x00\r\n\t") || strings.Contains(o.Path+"/", "/.labherd/") {
+				return fmt.Errorf("%s: invalid read-only origin %q", alias, o.Path)
+			}
+		}
 		seen := map[string]bool{}
 		for i := range t.Storage {
 			r := &t.Storage[i]
@@ -114,6 +136,11 @@ func (c config) validate() error {
 				r.Path == r.Mount || !strings.HasPrefix(r.Path, strings.TrimSuffix(r.Mount, "/")+"/") ||
 				strings.ContainsAny(r.Path, "\x00\r\n\t") {
 				return fmt.Errorf("%s: expected a unique absolute path under mount %q", alias, r.Mount)
+			}
+			for _, o := range t.Origins {
+				if strings.HasPrefix(r.Path+"/", o.Path+"/") || strings.HasPrefix(o.Path+"/", r.Path+"/.labherd/") {
+					return fmt.Errorf("%s: origin overlaps managed storage %q", alias, r.Path)
+				}
 			}
 			seen[r.Path] = true
 			if r.OwnerID == "" {

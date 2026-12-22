@@ -1,6 +1,7 @@
 """Sender runs only on the developer machine. SSH receives fixed code and separate encoded data."""
 
 import base64
+import fnmatch
 import shlex
 import signal
 
@@ -12,10 +13,32 @@ SKIP = {".git", ".hg", ".svn", ".labherd", ".env", ".ssh", ".aws", ".gnupg", ".n
         ".ruff_cache", "node_modules", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "credentials.json"}
 
 
-def exclude_files(work):
-    excluded = {"deploy/local.md"}
-    for field in ("dataset_path", "output_path"):
-        value = work.get(field)
+def ignore_rules(fd):
+    try:
+        f = plain_fd(fd, ".labherdignore")
+    except FileNotFoundError:
+        return []
+    with os.fdopen(f, "rb") as rules:
+        if mount_id(f) != mount_id(fd):
+            raise ValueError(".labherdignore 跨挂载")
+        raw = rules.read(65537)
+    if len(raw) > 65536:
+        raise ValueError(".labherdignore 超过 64 KiB")
+    patterns = []
+    for line in raw.decode("utf8").splitlines():
+        rule = line.strip()
+        if not rule or rule.startswith("#"):
+            continue
+        if rule.startswith("!") or ".." in rule.split("/") or not rule.strip("/"):
+            raise ValueError(".labherdignore 只支持项目内的排除规则")
+        patterns.append(("/" in rule.rstrip("/"), rule.strip("/")))
+    return patterns
+
+
+def exclude_files(work, fd):
+    patterns = ignore_rules(fd)
+    excluded = {"deploy/local.md", ".labherdignore"}
+    for value in [work.get("dataset_path"), work.get("output_path"), *work.get("input_paths", [])]:
         if value:
             rel = os.path.relpath(value, work["source_path"])
             if rel == ".":
@@ -25,7 +48,9 @@ def exclude_files(work):
 
     def skip(rel):
         name = os.path.basename(rel).lower()
-        return (rel in excluded or name in SKIP or name.startswith(".env.")
+        return (rel in excluded or name in SKIP
+                or any(fnmatch.fnmatchcase(rel if anchored else os.path.basename(rel), pattern)
+                       for anchored, pattern in patterns) or name.startswith(".env.")
                 or name.endswith((".pyc", ".pyo", ".key", ".pem", ".p12", ".pfx")))
 
     return skip
@@ -89,7 +114,7 @@ def prepare(args):
         stage = stack.enter_context(tempfile.TemporaryDirectory(prefix="labherd-source-")) if sync else None
         if stage and os.path.commonpath([stage, source]) == source:
             raise ValueError("请将 TMPDIR 设在源码目录之外")
-        entries = manifest(fd, exclude_files(work), stage)
+        entries = manifest(fd, exclude_files(work, fd), stage)
         if not entries:
             raise ValueError("没有可同步的普通文件")
         last, old = remote(ssh, dict(req, op="inspect"))
@@ -135,7 +160,16 @@ def main(args):
 
     signal.signal(signal.SIGTERM, interrupt)
     try:
-        print(json.dumps(prepare(args)))
+        reply = prepare(args)
+        if "snapshot" in reply:
+            work = args["work"]
+            asset = dict(kind="code", asset_id=work["project_id"], source=work["source_path"],
+                         name=work.get("project_name", work["project_id"]))
+            req = dict(args["request"], op="location", node=work["target"]["node_id"],
+                       asset=asset, copy=os.path.basename(reply["snapshot"]))
+            loc = remote(args["ssh"], req)
+            reply["inventory"] = dict(snapshot_only=True, locations=[loc])
+        print(json.dumps(reply))
     except subprocess.CalledProcessError:
         print(json.dumps({"error": "rsync 传输失败，请检查磁盘、配额、SSH 和 rsync 版本"}))
     except (OSError, ValueError, KeyError) as e:

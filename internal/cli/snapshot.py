@@ -125,6 +125,11 @@ def receive(req, server_args=None):
         os.fchdir(fd)
         if action == "inspect":
             return baseline()
+        if action == "location":
+            if current(fd) != req["copy"]:
+                raise ValueError("同步后快照已变化，请重新盘点")
+            loc, _ = observe_copy(req, fd, req["copy"], req["asset"])
+            return loc
         if not re.fullmatch("[0-9a-f]{32}", req["nonce"]):
             raise ValueError("暂存标识无效")
         pending = ".incoming-" + req["nonce"]
