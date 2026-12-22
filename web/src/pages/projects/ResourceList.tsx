@@ -24,7 +24,7 @@ import classes from './ProjectsPage.module.css';
 interface Props {
   userID: string;
   onError: (e: unknown) => void;
-  onDeleted: () => void;
+  onDeleted: (result: Deletion) => void;
   kind: ResourceKind;
   locked: boolean;
   resources: Resource[];
@@ -58,7 +58,7 @@ export function ResourceList({
       const result = await deleteRegistration(userID, kind, id, confirm);
       if (result.deleted) {
         setDeletion(null);
-        onDeleted();
+        onDeleted(result);
       } else setDeletion(result);
     } catch (e) {
       setDeletion(null);

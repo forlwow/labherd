@@ -34,7 +34,7 @@ import { PreparationDialog } from './PreparationDialog';
 import { ProjectEditor } from './ProjectEditor';
 import { ResourceList } from './ResourceList';
 import type { SaveResource } from './ResourceDialog';
-import { pathConflict, withProject, withResource } from './projectConfig';
+import { pathConflict, withProject, withResource, withoutResource } from './projectConfig';
 import classes from './ProjectsPage.module.css';
 
 type Dialog =
@@ -353,9 +353,7 @@ function Projects({
               <ResourceList
                 userID={userID}
                 onError={handleRequestError}
-                onDeleted={() => {
-                  void query.refetch();
-                }}
+                onDeleted={(result) => remember((value) => withoutResource(value, kind, result))}
                 kind={kind}
                 locked={locked}
                 resources={catalog[kind]}

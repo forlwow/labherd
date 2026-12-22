@@ -330,6 +330,7 @@ function StorageDialog({
   const [plan, setPlan] = useState<Plan | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const source = plan?.from ?? loc;
   const use = asset.kind === 'input' ? 'dataset' : asset.kind;
   const targets = (data.runner?.nodes ?? []).flatMap((n) =>
     n.storage
@@ -375,7 +376,7 @@ function StorageDialog({
     >
       <Stack className={classes.wrap}>
         <Text size="sm">
-          {loc.node_id} · {loc.path} · {formatBytes(loc.bytes)}
+          {source.node_id} · {source.path} · {formatBytes(source.bytes)}
         </Text>
         {action !== 'clean' && (
           <NativeSelect
@@ -398,7 +399,9 @@ function StorageDialog({
                 : action === 'move'
                   ? '目标读回校验通过后才清理这个副本。项目默认选盘保持不变。'
                   : '将在目标位置创建独立副本，保留来源。'}
-              {loc.current && action !== 'copy' && '移除当前快照后，在原目录同步将重新建立基准。'}
+              {source.current &&
+                action !== 'copy' &&
+                '移除当前快照后，在原目录同步将重新建立基准。'}
             </Alert>
           </>
         )}

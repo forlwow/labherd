@@ -60,12 +60,13 @@ const view = {
 
 afterEach(() => vi.unstubAllGlobals());
 
-function setup() {
+function setup(loseRefresh = false) {
   let removed = false;
   const submitted: Record<string, unknown>[] = [];
   vi.stubGlobal('fetch', async (url: string, options: RequestInit) => {
     if (url.endsWith('/session')) return Response.json({ enabled: true, user: account });
     expect(options.headers).toMatchObject({ 'X-LabHerd-User': 'owner' });
+    if (url.endsWith('/projects') && removed && loseRefresh) throw new Error('offline');
     if (url.endsWith('/projects'))
       return Response.json({
         projects: removed ? refs.map((p) => ({ ...p, dataset_id: '', dataset_path: '' })) : refs,
@@ -128,4 +129,16 @@ it('previews all projects before removing a registration, then refreshes the cat
   expect(submitted).toEqual([{}, { confirm: 'unlink' }]);
   await user.click(screen.getByRole('tab', { name: '项目' }));
   expect(screen.queryByText('数据集 · 图片')).toBeNull();
+});
+
+it('keeps a confirmed removal visible when the next refresh fails', async () => {
+  const { user } = setup(true);
+  await user.click(await screen.findByRole('tab', { name: '数据集' }));
+  await user.click(screen.getByRole('button', { name: '删除登记' }));
+  await user.click(await screen.findByText('确认删除登记'));
+  expect(await screen.findByText(/列表刷新失败/)).toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: '删除登记' })).toBeNull();
+  await user.click(screen.getByRole('tab', { name: '项目' }));
+  expect(screen.queryByText('数据集 · 图片')).toBeNull();
+  expect(screen.queryByText('/data/img')).toBeNull();
 });
