@@ -1,6 +1,6 @@
 # 0012. 个人 Runner 领取检查与代码同步请求
 
-状态为提议中，补充 [0010](0010-personal-node-checks.md) 和 [0011](0011-personal-workspace.md)。2026-12-21，rc.11 本地开发，尚未关联 Issue。
+状态为提议中，补充 [0010](0010-personal-node-checks.md) 和 [0011](0011-personal-workspace.md)。2026-12-21，相关工作见 [#107](https://github.com/forlwow/labherd/issues/107)。
 
 ## 背景
 

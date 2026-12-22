@@ -1,6 +1,6 @@
 # 0013. 分开管理资源登记、原件和托管副本
 
-状态为提议中，补充 [0010](0010-personal-node-checks.md)、[0011](0011-personal-workspace.md) 和 [0012](0012-personal-runner.md)。2026-12-22，rc.11 与 rc.12 联合开发，尚未关联 Issue。
+状态为提议中，补充 [0010](0010-personal-node-checks.md)、[0011](0011-personal-workspace.md) 和 [0012](0012-personal-runner.md)。2026-12-22，相关工作见 [#108](https://github.com/forlwow/labherd/issues/108)。
 
 ## 背景
 
