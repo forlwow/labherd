@@ -28,9 +28,19 @@ import { useNodeList } from '../../api/useNodeList';
 import { workspaceError, type Project } from '../../api/workspace';
 import { formatBytes, shortGpuModel } from '../../utils/format';
 import { GPU_LOAD_LABEL, gpuLoad } from '../../utils/usage';
+import { ActionHint } from './ActionHint';
+import { TaskCard } from './TaskProgress';
 import classes from './PreparationDialog.module.css';
 
-const LABELS = { check: '环境检查', preview: '同步预览', sync: '代码同步' };
+const LABELS = {
+  check: '节点检查',
+  preview: '同步预览',
+  sync: '代码同步',
+  scan: '盘点',
+  copy: '复制',
+  move: '移动',
+  clean: '清理',
+};
 const STATES = { queued: '排队中', running: '执行中', done: '已完成', failed: '失败' };
 const EXTRAS = Object.keys(EXTRA_USES) as ExtraUse[];
 
@@ -122,7 +132,7 @@ export function PreparationDialog({ project: p, userID, locked, onSave, onError,
     preview.request.revision === p.revision &&
     preview.request.dataset_path === p.dataset_path &&
     sameTarget(preview.request.target, target);
-  const pending = view?.jobs.some((j) => j.state === 'queued' || j.state === 'running');
+  const pending = view?.jobs.find((j) => j.state === 'queued' || j.state === 'running');
   const invalid =
     !candidate ||
     !live ||
@@ -168,7 +178,7 @@ export function PreparationDialog({ project: p, userID, locked, onSave, onError,
     }
   }
   return (
-    <Modal opened onClose={onClose} size="lg" title={<Text fw={650}>准备代码 · {p.name}</Text>}>
+    <Modal opened onClose={onClose} size="lg" title={<Text fw={650}>同步代码 · {p.name}</Text>}>
       <Stack gap="md" className={classes.wrap}>
         <div>
           <Group justify="space-between">
@@ -187,6 +197,9 @@ export function PreparationDialog({ project: p, userID, locked, onSave, onError,
             {p.source_path}
           </Text>
         </div>
+        <Text size="sm">
+          先对比文件，确认后仅同步代码、配置和未排除的项目文件。已登记的数据集、附加输入和输出目录会跳过。环境和数据集可在「存储」中单独复制。不会启动训练。
+        </Text>
         {overview.isError ? (
           <Alert color="orange">{workspaceError(overview.error)}</Alert>
         ) : (
@@ -202,7 +215,7 @@ export function PreparationDialog({ project: p, userID, locked, onSave, onError,
           <>
             {!runner.storage_ops && (
               <Alert color="orange">
-                请升级个人 Runner 后再同步。旧版无法应用完整的代码排除规则，仍可检查环境。
+                请升级个人 Runner 后再同步。旧版无法应用完整的代码排除规则，仍可检查节点。
               </Alert>
             )}
             <NativeSelect
@@ -224,7 +237,7 @@ export function PreparationDialog({ project: p, userID, locked, onSave, onError,
               <>
                 <NativeSelect
                   label="GPU"
-                  description="按 UUID 核对。准备代码不占卡，忙卡也可选。"
+                  description="按 UUID 核对。同步不占卡，忙卡也可选。"
                   value={target.gpu_uuid}
                   data={[
                     { value: '', label: '自动推荐空闲卡' },
@@ -302,21 +315,25 @@ export function PreparationDialog({ project: p, userID, locked, onSave, onError,
                 保存为默认目标
               </Button>
               <Group gap="xs">
-                <Button
-                  size="sm"
-                  variant="default"
-                  disabled={disabled}
-                  onClick={() => void handleAction('check')}
-                >
-                  检查环境
-                </Button>
-                <Button
-                  size="sm"
-                  disabled={disabled || !runner.storage_ops}
-                  onClick={() => void handleAction('preview')}
-                >
-                  预览同步
-                </Button>
+                <ActionHint text="检查节点、磁盘和 GPU 条件，不传输文件，也不验证 Conda 能否运行训练。">
+                  <Button
+                    size="sm"
+                    variant="default"
+                    disabled={disabled}
+                    onClick={() => void handleAction('check')}
+                  >
+                    检查节点
+                  </Button>
+                </ActionHint>
+                <ActionHint text="读取源码和目标快照，对比新增、修改与移除的文件，估算传输量。预览不会写入目标。">
+                  <Button
+                    size="sm"
+                    disabled={disabled || !runner.storage_ops}
+                    onClick={() => void handleAction('preview')}
+                  >
+                    预览同步
+                  </Button>
+                </ActionHint>
               </Group>
             </Group>
           </>
@@ -327,11 +344,7 @@ export function PreparationDialog({ project: p, userID, locked, onSave, onError,
           </Text>
         )}
         {error && <Alert color="red">{error}</Alert>}
-        {pending && (
-          <Text size="sm" c="dimmed">
-            Runner 正在处理任务，关闭窗口后可回来查看结果。
-          </Text>
-        )}
+        {pending && !overview.isError && <TaskCard job={pending} />}
         {ready && runner && (
           <Paper withBorder p="sm">
             <Stack gap="xs">
@@ -344,7 +357,8 @@ export function PreparationDialog({ project: p, userID, locked, onSave, onError,
               {confirm === preview.id ? (
                 <>
                   <Text size="sm">
-                    将写入独立快照，保留之前的版本。若文件发生变化，需重新预览。
+                    从 {p.source_path} 同步到 {target.node_id} 的 {preview.result!.storage}
+                    。仅传输新增和修改的文件，保留旧快照。没有变化时复用原快照，预览后有变化需重新预览。
                   </Text>
                   <Group justify="flex-end">
                     <Button size="xs" variant="default" onClick={() => setConfirm(null)}>
@@ -356,16 +370,18 @@ export function PreparationDialog({ project: p, userID, locked, onSave, onError,
                   </Group>
                 </>
               ) : (
-                <Button size="sm" disabled={disabled} onClick={() => setConfirm(preview.id)}>
-                  开始同步
-                </Button>
+                <ActionHint text="下一步核对来源与目标，点击确认同步后才会写入。">
+                  <Button size="sm" disabled={disabled} onClick={() => setConfirm(preview.id)}>
+                    开始同步
+                  </Button>
+                </ActionHint>
               )}
             </Stack>
           </Paper>
         )}
-        {latest && (
+        {latest && latest.id !== pending?.id && (
           <>
-            <Divider label="最近准备记录" labelPosition="left" />
+            <Divider label="最近检查与同步记录" labelPosition="left" />
             <JobReport job={latest} />
             {jobs.slice(1).map((j) => (
               <details className={classes.details} key={j.id}>
@@ -447,7 +463,7 @@ function JobReport({ job: j }: { job: Job }) {
           )}
           {r.report && (
             <details className={classes.details} open={j.request.action === 'check'}>
-              <summary>环境检查明细</summary>
+              <summary>节点检查明细</summary>
               <pre className={classes.list}>{r.report}</pre>
             </details>
           )}

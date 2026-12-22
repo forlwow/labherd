@@ -92,7 +92,7 @@ function fixture(online = true, storageOps = true) {
 it('pins a GPU by UUID, separates disk purposes and requires confirmation for the exact preview', async () => {
   const user = userEvent.setup();
   const { project, requests } = fixture();
-  await user.click(await screen.findByText('准备代码'));
+  await user.click(await screen.findByText('同步代码'));
   const modal = within(await screen.findByRole('dialog'));
   await user.selectOptions(await modal.findByLabelText('目标节点'), 'gpu-01');
   const storage = modal.getByLabelText('代码存储目录');
@@ -131,19 +131,19 @@ it('pins a GPU by UUID, separates disk purposes and requires confirmation for th
 it('allows checks but not code transfers with a legacy Runner', async () => {
   const user = userEvent.setup();
   const { requests } = fixture(true, false);
-  await user.click(await screen.findByText('准备代码'));
+  await user.click(await screen.findByText('同步代码'));
   const modal = within(await screen.findByRole('dialog'));
   await user.selectOptions(await modal.findByLabelText('目标节点'), 'gpu-01');
   expect(modal.getByText(/请升级个人 Runner/)).toBeInTheDocument();
   expect(modal.getByRole('button', { name: '预览同步' })).toBeDisabled();
-  await user.click(modal.getByText('检查环境'));
+  await user.click(modal.getByText('检查节点'));
   await waitFor(() => expect(requests[0]).toMatchObject({ action: 'check' }));
 });
 
 it('shows an offline Runner without offering a write', async () => {
   const user = userEvent.setup();
   const { requests } = fixture(false);
-  await user.click(await screen.findByText('准备代码'));
+  await user.click(await screen.findByText('同步代码'));
   expect(await screen.findByText('请在开发机启动个人 Runner')).toBeInTheDocument();
   expect(screen.queryByText('预览同步')).toBeNull();
   expect(requests).toHaveLength(0);

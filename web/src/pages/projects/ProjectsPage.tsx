@@ -1,7 +1,6 @@
 import {
   Alert,
   Anchor,
-  Badge,
   Button,
   Group,
   Modal,
@@ -21,7 +20,6 @@ import type { SessionState } from '../../api/useSession';
 import {
   fetchWorkspace,
   saveResource,
-  type Catalog,
   projectDraft,
   saveProject,
   workspaceError,
@@ -31,10 +29,12 @@ import {
 } from '../../api/workspace';
 import { StoragePanel } from './StoragePanel';
 import { PreparationDialog } from './PreparationDialog';
+import { ProjectCards } from './ProjectCards';
+import { WorkspaceActivity } from './TaskProgress';
 import { ProjectEditor } from './ProjectEditor';
 import { ResourceList } from './ResourceList';
 import type { SaveResource } from './ResourceDialog';
-import { pathConflict, withProject, withResource, withoutResource } from './projectConfig';
+import { withProject, withResource, withoutResource } from './projectConfig';
 import classes from './ProjectsPage.module.css';
 
 type Dialog =
@@ -90,7 +90,7 @@ function Projects({
   revoke: (userID: string) => void;
 }) {
   const [tab, setTab] = useState<string | null>('projects');
-  const [storageProject, setStorageProject] = useState('');
+  const [storageFilter, setStorageFilter] = useState<{ project?: string; asset?: string }>({});
   const [preparing, setPreparing] = useState<string | null>(null);
   const [view, setView] = useState('active');
   const [dialog, setDialog] = useState<Dialog | null>(null);
@@ -212,19 +212,16 @@ function Projects({
               </Stack>
             </Paper>
           ) : (
-            filtered.map((project) => (
-              <ProjectRow
-                key={project.id}
-                project={project}
-                catalog={catalog}
-                onOpen={setDialog}
-                onStorage={() => {
-                  setStorageProject(project.id);
-                  setTab('storage');
-                }}
-                onPrepare={() => setPreparing(project.id)}
-              />
-            ))
+            <ProjectCards
+              projects={filtered}
+              catalog={catalog}
+              onOpen={(value) => setDialog(value)}
+              onStorage={(id) => {
+                setStorageFilter({ project: id });
+                setTab('storage');
+              }}
+              onPrepare={setPreparing}
+            />
           )}
         </>
       )}
@@ -290,12 +287,14 @@ function Projects({
   );
   return (
     <Stack gap="md">
-      <Anchor component={Link} to="/" size="sm" w="fit-content">
-        ‹ 返回监控
-      </Anchor>
-      <Title order={2} size="h3">
-        我的项目
-      </Title>
+      <Group justify="space-between">
+        <Title order={2} size="h3">
+          我的项目
+        </Title>
+        <Anchor component={Link} to="/" size="sm">
+          ‹ 返回监控
+        </Anchor>
+      </Group>
       {locked && (
         <Alert color="orange">暂时无法确认账号。草稿仅保留在当前页面，重连后可继续编辑。</Alert>
       )}
@@ -325,7 +324,7 @@ function Projects({
           value={tab}
           onChange={(value) => {
             setTab(value);
-            setStorageProject('');
+            setStorageFilter({});
           }}
           keepMounted={false}
         >
@@ -337,12 +336,15 @@ function Projects({
               <Tabs.Tab value="storage">存储</Tabs.Tab>
             </Tabs.List>
           )}
+          {!locked && !selected && tab !== 'storage' && (
+            <WorkspaceActivity userID={userID} onError={handleRequestError} />
+          )}
           <Tabs.Panel value="storage">
             {!locked && (
               <StoragePanel
                 userID={userID}
                 projects={projects}
-                initialProject={storageProject}
+                initialFilter={storageFilter}
                 onError={handleRequestError}
               />
             )}
@@ -356,6 +358,12 @@ function Projects({
                 onDeleted={(result) => remember((value) => withoutResource(value, kind, result))}
                 kind={kind}
                 locked={locked}
+                onStorage={(id) => {
+                  setStorageFilter({
+                    asset: (kind === 'datasets' ? 'dataset' : 'environment') + ':' + id,
+                  });
+                  setTab('storage');
+                }}
                 resources={catalog[kind]}
                 projects={projects}
                 onSave={handleSaveResource}
@@ -365,110 +373,5 @@ function Projects({
         </Tabs>
       )}
     </Stack>
-  );
-}
-
-function ProjectRow({
-  project: p,
-  catalog,
-  onOpen,
-  onPrepare,
-  onStorage,
-}: {
-  project: Project;
-  catalog?: Catalog;
-  onOpen: (dialog: Dialog) => void;
-  onPrepare: () => void;
-  onStorage: () => void;
-}) {
-  const environment = catalog?.environments.find((item) => item.id === p.environment_id);
-  const dataset = catalog?.datasets.find((item) => item.id === p.dataset_id);
-  const repair = p.archived && !!pathConflict(p.source_path, p.dataset_path, p.output_path);
-  return (
-    <Paper component="article" withBorder p="md" className={classes.wrap}>
-      <Group justify="space-between" gap="xs" align="flex-start">
-        <Stack gap={4} style={{ minWidth: 0 }}>
-          <Group gap="xs">
-            <Title order={3} size="md">
-              {p.name}
-            </Title>
-            {p.environment && (
-              <Badge variant="light" tt="none" className={classes.env}>
-                Conda · {p.environment}
-                {environment?.archived && '（已归档）'}
-              </Badge>
-            )}
-            {dataset && (
-              <Badge color="teal" variant="light" tt="none" className={classes.env}>
-                数据集 · {dataset.name}
-                {dataset.archived && '（已归档）'}
-              </Badge>
-            )}
-          </Group>
-          <Text ff="monospace" size="sm" c="dimmed">
-            {p.source_path}
-          </Text>
-          {p.target?.node_id && (
-            <Text size="xs" c="dimmed">
-              默认目标 · {p.target.node_id} · {p.target.storage || '推荐磁盘'} ·{' '}
-              {p.target.gpu_uuid || '推荐 GPU'}
-            </Text>
-          )}
-        </Stack>
-        <Group gap="xs">
-          {catalog && (
-            <Button variant="default" size="xs" onClick={onStorage}>
-              查看分布
-            </Button>
-          )}
-          {!p.archived && p.target && (
-            <Button variant="light" size="xs" onClick={onPrepare}>
-              准备代码
-            </Button>
-          )}
-          {!p.archived && (
-            <Button
-              variant="default"
-              size="xs"
-              onClick={() => onOpen({ kind: 'edit', project: p })}
-            >
-              编辑
-            </Button>
-          )}
-          <Button variant="default" size="xs" onClick={() => onOpen({ kind: 'copy', project: p })}>
-            复制
-          </Button>
-          <Button
-            variant="subtle"
-            size="xs"
-            color={p.archived ? 'blue' : 'gray'}
-            onClick={() => onOpen({ kind: repair ? 'edit' : 'archive', project: p })}
-          >
-            {repair ? '修正并恢复' : p.archived ? '恢复' : '归档'}
-          </Button>
-        </Group>
-      </Group>
-      <details className={classes.details}>
-        <summary>项目配置</summary>
-        <dl>
-          {[
-            [
-              'Conda 环境',
-              p.environment ? p.environment + (environment ? '（关联）' : '（手填）') : '',
-            ],
-            ['数据集目录', p.dataset_path],
-            ['附加输入', p.input_paths?.join('\n') ?? ''],
-            ['输出目录', p.output_path],
-            ['启动命令', p.command],
-            ['更新时间', new Date(p.updated_at).toLocaleString('zh-CN')],
-          ].map(([name, value]) => (
-            <div key={name}>
-              <dt>{name}</dt>
-              <dd>{value || '未填写'}</dd>
-            </div>
-          ))}
-        </dl>
-      </details>
-    </Paper>
   );
 }

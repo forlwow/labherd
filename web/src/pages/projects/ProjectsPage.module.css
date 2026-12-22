@@ -7,7 +7,6 @@
 }
 
 .details {
-  margin-top: var(--mantine-spacing-sm);
   font-size: var(--mantine-font-size-sm);
 }
 
@@ -43,4 +42,83 @@
 
 .references {
   font-size: var(--mantine-font-size-sm);
+}
+
+.cards,
+.storageCards {
+  --columns: 1;
+  display: grid;
+  grid-template-columns: repeat(var(--columns), minmax(0, 1fr));
+  align-items: start;
+  gap: var(--mantine-spacing-md);
+}
+
+@media (min-width: 48em) {
+  .cards,
+  .storageCards {
+    --columns: 2;
+  }
+}
+
+@media (min-width: 72em) {
+  .cards {
+    --columns: 3;
+  }
+}
+
+.card {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.card :is(h3, h4) {
+  min-width: 0;
+  flex: 1;
+}
+
+.project + .project,
+.footer,
+.children,
+.location {
+  border-top: 1px solid var(--mantine-color-default-border);
+}
+
+.footer {
+  padding-top: var(--mantine-spacing-xs);
+  margin-top: 2px;
+}
+
+.footer button {
+  padding-inline: 8px;
+}
+
+.children {
+  background: var(--mantine-color-default-hover);
+  border-radius: 0 0 var(--mantine-radius-md) var(--mantine-radius-md);
+}
+
+.children > summary,
+.locations > summary {
+  cursor: pointer;
+  font-size: var(--mantine-font-size-sm);
+  font-weight: 500;
+}
+
+.children > summary {
+  padding: var(--mantine-spacing-xs) var(--mantine-spacing-md);
+  color: var(--mantine-color-anchor);
+}
+
+.locations > summary {
+  color: var(--mantine-color-dimmed);
+}
+
+.location {
+  margin-top: 10px;
+  padding-top: 10px;
+}
+
+.names {
+  padding-inline-start: var(--mantine-spacing-lg);
+  margin-block: 6px;
 }

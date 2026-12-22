@@ -1,3 +1,4 @@
+import type { Kind, Operation } from './storage';
 import { requestJSON } from './client';
 import { send, type Project } from './workspace';
 
@@ -20,13 +21,26 @@ export interface Candidate {
   storage: { path: string; mount: string; uses?: string[] }[];
 }
 export type Action = 'check' | 'preview' | 'sync';
+export interface TransferProgress {
+  stage: 'inspect' | 'transfer' | 'verify' | 'clean' | 'scan';
+  bytes: number;
+  total_bytes: number;
+  files: number;
+  total_files: number;
+}
 export interface Job {
+  progress?: TransferProgress;
   id: string;
   created_at: string;
   confirmable?: boolean;
   state: 'queued' | 'running' | 'done' | 'failed';
   request: {
-    action: Action;
+    action: Action | Operation | 'scan';
+    project_name?: string;
+    selected?: string;
+    storage_work?: {
+      from?: { kind: Kind; name: string; node_id: string; mount: string };
+    };
     project_id: string;
     revision: number;
     target: Target;
@@ -57,8 +71,9 @@ export interface Overview {
   jobs: Job[];
 }
 
-export function fetchPreparations(userID: string, signal: AbortSignal) {
-  return requestJSON<Overview>('/api/v1/workspace/preparations', {
+export function fetchPreparations(userID: string, signal: AbortSignal, latest = false) {
+  const query = latest ? '?latest=1' : '';
+  return requestJSON<Overview>('/api/v1/workspace/preparations' + query, {
     signal,
     cache: 'no-store',
     headers: { 'X-LabHerd-User': userID },
