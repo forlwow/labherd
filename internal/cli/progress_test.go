@@ -10,9 +10,11 @@ import (
 func TestProgressWriter_Fragments(t *testing.T) {
 	var values []runner.Progress
 	w := progressWriter{report: func(p runner.Progress) { values = append(values, p) }}
-	for _, s := range []string{"SSH failed\nLH-PROGRESS {\"stage\":", "\"inspect\"}\nLH-PROGRESS {\"stage\":\"scan\"}" + strings.Repeat(" ", 600) + "\n",
+	for _, s := range []string{
+		"SSH failed\nLH-PROGRESS {\"stage\":", "\"inspect\"}\nLH-PROGRESS {\"stage\":\"scan\"}" + strings.Repeat(" ", 600) + "\n",
 		"LH-PROGRESS {}\nLH-PROGRESS {\"stage\":\"transfer\",\"bytes\":2,\"total_bytes\":1}\n",
-		"LH-PROGRESS {\"stage\":\"verify\"}\n"} {
+		"LH-PROGRESS {\"stage\":\"verify\"}\n",
+	} {
 		if n, err := w.Write([]byte(s)); err != nil || n != len(s) {
 			t.Fatalf("partial write: %d, %v", n, err)
 		}
