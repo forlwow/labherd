@@ -123,6 +123,8 @@ labherd jobs --json
 
 等检查结束后再预览。命令返回排队记录，使用 `jobs` 查询最近 30 条记录，按 `id` 找到本次结果。状态从 `queued`、`running` 到 `done` 或 `failed`。在未收到响应时先查询，避免重复操作。
 
+执行中的任务可带 `progress`。新版 Runner 约每 5 秒随心跳报告最新变化，网页和 `labherd jobs --json` 读取同一份进度。阶段 `inspect`、`transfer`、`verify`、`clean`、`scan` 依次表示检查、传输、校验、清理和盘点。任务仅经历适用的阶段。短任务可能直接结束，旧版没有进度字段时按任务状态显示。传输时 `bytes / total_bytes` 统计本次需传的逻辑文件字节，代码同步只计新增和修改。副本还提供 `files / total_files`。传输完成后仍需等待校验等步骤，最终以 `state` 和 `result` 为准。
+
 ```bash
 labherd prepare demo
 labherd jobs --json

@@ -3,6 +3,7 @@
 import json
 import os
 import secrets
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -162,7 +163,8 @@ esac
         key = secrets.token_urlsafe(32)
         nodes = [dict(node_id="a", alias="a", storage=[dict(mount="/", path="/disk")]),
                  dict(node_id="b", alias="b", storage=[])]
-        self.api("runner/register", 201, dict(name="storage", nodes=nodes, storage_ops=True), user, runner_key=key)
+        capabilities = self.api("runner/register", 201, dict(name="storage", nodes=nodes, storage_ops=True), user, runner_key=key)
+        self.assertTrue(capabilities["progress"])
         dataset = self.api("datasets", 201, dict(name="images", path="/data"), user)
         asset = dict(kind="dataset", asset_id=dataset["id"], name="images", source="/data", mount="/",
                      version="v1", bytes=10, files=1)
@@ -190,7 +192,20 @@ esac
         self.assertEqual(self.api("storage", user=user)["last_job"]["state"], "failed")
         job = queue_clean()
         self.assertEqual(poll()["id"], job["id"])
+        progress = dict(stage="clean", bytes=0, total_bytes=0, files=0, total_files=0)
+        for bad in [dict(progress=progress), dict(id=job["id"], progress=dict(progress, files=2)),
+                    dict(id=job["id"], progress=progress, result={})]:
+            self.api("runner/poll", 400, bad, user, runner_key=key)
+        self.assertIsNone(poll(id=job["id"], progress=progress))
+        self.assertIsNone(poll(id=job["id"]))
+        latest = self.api("preparations?latest=1", user=user)["jobs"]
+        self.assertEqual(len(latest), 1)
+        for active in [latest[0], self.api("preparations", user=user)["jobs"][0], self.api("storage", user=user)["last_job"]]:
+            self.assertEqual(active["progress"], progress)
+            self.assertNotIn("result", active)
         poll(id=job["id"], result=dict(inventory=dict(locations=[origin], errors={"a": "one disk offline"})))
+        self.api("runner/poll", 404, dict(id=job["id"], progress=progress), user, runner_key=key)
+        self.assertNotIn("progress", self.api("storage", user=user)["last_job"])
         kept = [loc for loc in self.api("storage", user=user)["locations"] if loc.get("copy_id")]
         self.assertEqual([loc["copy_id"] for loc in kept], ["two"])
         self.assertTrue(kept[0]["unverified"])
@@ -270,16 +285,24 @@ esac
         self.assertEqual(p["dataset_path"], str(src / "imgs"))
         self.assertEqual(self.api("projects", user=other)["projects"], [])
         cli("prepare", "trial", "--node", "gpu", success=False)
+        # Keep a real local rsync in flight for a heartbeat without allocating a large dataset.
+        real_rsync = shutil.which("rsync")
+        self.assertIsNotNone(real_rsync)
+        slow_rsync = self.smi.parent / "rsync"
+        slow_rsync.write_text(f'#!/bin/sh\nexec {shlex.quote(real_rsync)} --bwlimit=128 "$@"\n', encoding="utf8")
+        slow_rsync.chmod(0o700)
         proc = subprocess.Popen([binary, "runner", "--source", src], env=env, stderr=subprocess.DEVNULL)
         self.addCleanup(monitoring.stop, proc)
 
-        def wait_for(job=None):
-            for _ in range(90):
+        def wait_for(job=None, on_progress=None):
+            for _ in range(150 if on_progress else 90):
                 self.assertIsNone(proc.poll())
                 data = self.api("preparations", user=web)
                 if not job and data["runner"]:
                     return data
                 for item in data["jobs"]:
+                    if item["id"] == job and on_progress and "progress" in item:
+                        on_progress(item)
                     if item["id"] == job and item["state"] in ("done", "failed"):
                         return item
                 time.sleep(0.15)
@@ -313,13 +336,29 @@ esac
         stale = cli("prepare", "trial", "--sync", preview["id"])
         self.assertEqual(wait_for(stale["id"])["state"], "failed")
         self.assertFalse(dst.exists())
+        (src / "weights.bin").write_bytes(bytes(1024 * 1024))
         preview = cli("prepare", "trial")
         self.assertEqual(wait_for(preview["id"])["state"], "done")
         # Ordering must not depend on wall-clock corrections between preview and sync.
         self.sql("UPDATE preparations SET created_at=now()+interval '5 minutes'")
         job = self.api("preparations", 201, dict(req, action="sync", preview_id=preview["id"]), web)
-        result = wait_for(job["id"])
+        seen = []
+
+        def progress(item):
+            if not seen and item["progress"]["stage"] == "transfer":
+                self.assertEqual(item["state"], "running")
+                self.assertNotIn("result", item)
+                seen.append(item["progress"])
+                self.assertEqual(cli("jobs")["jobs"][0]["progress"], seen[0])
+                self.assertEqual(self.api("preparations?latest=1", user=other)["jobs"], [])
+
+        result = wait_for(job["id"], progress)
         self.assertEqual(result["state"], "done", result)
+        self.assertTrue(seen)
+        self.assertGreater(seen[0]["bytes"], 0)
+        self.assertLess(seen[0]["bytes"], seen[0]["total_bytes"])
+        self.assertEqual(seen[0]["total_bytes"], 1024 * 1024 + len("updated"))
+        self.assertNotIn("progress", result)
         snapshot = Path(result["result"]["snapshot"])
         self.assertEqual((snapshot / "model.py").read_text(encoding="utf8"), "updated")
         self.assertEqual(cli("jobs")["jobs"][0]["id"], job["id"])
@@ -347,7 +386,10 @@ esac
         self.sql("UPDATE preparations SET created_at=now()-interval '30 days'")
         self.assertTrue(cli("jobs")["jobs"][0]["confirmable"])
         reused = cli("prepare", "trial", "--sync", fresh["id"])
-        self.assertEqual(wait_for(reused["id"])["result"]["snapshot"], str(snapshot))
+        reused_result = wait_for(reused["id"])["result"]
+        self.assertEqual(reused_result["snapshot"], str(snapshot))
+        self.assertIn("复用", reused_result["message"])
+
         def complete(job):
             result = wait_for(job["id"])
             self.assertEqual(result["state"], "done", result)

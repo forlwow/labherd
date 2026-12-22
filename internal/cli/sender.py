@@ -80,24 +80,40 @@ def remote(ssh, req):
     return json.loads(p.stdout)
 
 
-def send_files(ssh, req, stage, previous):
-    args = ["rsync", "--checksum", "--recursive", "--perms"]
+def send_files(ssh, req, stage, previous, total):
+    args = ["rsync", "--checksum", "--recursive", "--perms",
+            "--info=progress2,name0", "--no-human-readable", "--outbuf=N"]
     if previous:
         args.append("--copy-dest=../" + previous)
+
+    def run(dest):
+        # rsync's percentage includes unchanged --copy-dest files. Divide the
+        # actual logical transfer count by the verified diff size instead.
+        progress("transfer", 0, total)
+        with subprocess.Popen([*args, "--", stage + "/", dest], stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, text=True, errors="replace") as proc:
+            for line in proc.stdout:
+                match = re.match(r"\s*(\d+)\s+\d+%", line)
+                if match and int(match[1]) <= total:
+                    progress("transfer", int(match[1]), total)
+            if proc.wait():
+                raise subprocess.CalledProcessError(proc.returncode, "rsync")
+
     if ssh:
         args.extend(["-e", shlex.join(SSH), "--rsync-path=" + remote_cmd(req, True)])
-        subprocess.run([*args, "--", stage + "/", ssh + ":./"], check=True, stdin=subprocess.DEVNULL)
+        run(ssh + ":./")
     else:
         original = os.open(".", os.O_DIRECTORY | os.O_RDONLY)
         try:
             receive(req)
-            subprocess.run([*args, "--", stage + "/", "./"], check=True, stdin=subprocess.DEVNULL)
+            run("./")
         finally:
             os.fchdir(original)
             os.close(original)
 
 
 def prepare(args):
+    progress("inspect")
     req, work, ssh = args["request"], args["work"], args["ssh"]
     sync = work["action"] == "sync"
     source = work["source_path"]
@@ -143,7 +159,8 @@ def prepare(args):
             return out
         req["nonce"] = secrets.token_hex(16)
         try:
-            send_files(ssh, dict(req, op="receive", size=size), stage, last)
+            send_files(ssh, dict(req, op="receive", size=size), stage, last, out["transfer_bytes"])
+            progress("verify", out["transfer_bytes"], out["transfer_bytes"])
             out.update(remote(ssh, dict(req, op="publish", expected=expected, base=base)))
         except BaseException:
             try:

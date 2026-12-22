@@ -1,8 +1,30 @@
 """Single endpoint for a storage operation. Opens everything relative to pinned directories."""
 
+import time
 import uuid
 
 CHUNK = 1024 * 1024
+
+
+def progress(stage, done=0, total=0, files=0, count=0):
+    # Never put progress in the payload stream or include filenames.
+    print("LH-PROGRESS", json.dumps(dict(stage=stage, bytes=done, total_bytes=total,
+                                         files=files, total_files=count)), file=sys.stderr, flush=True)
+
+
+class CopyProgress:
+    def __init__(self, loc):
+        self.total, self.count = loc["bytes"], loc["files"]
+        self.done = self.files = self.last = 0
+        self.update()
+
+    def update(self, size=0, files=0):
+        self.done += size
+        self.files += files
+        now = time.monotonic()
+        if now - self.last >= 0.5:
+            self.last = now
+            progress("transfer", self.done, self.total, self.files, self.count)
 
 
 def checked_id(value):
@@ -112,7 +134,7 @@ class Tree:
         return self
 
 
-def unpack(fd, record, limit, depth=0):
+def unpack(fd, record, limit, stats, depth=0):
     kind, name, *rest = record
     checked_name(name)
     stream = sys.stdin.buffer
@@ -121,7 +143,7 @@ def unpack(fd, record, limit, depth=0):
         child = open_folder(fd, name)
         try:
             while (entry := read_line(stream)) != ["end"]:
-                limit = unpack(child, entry, limit, depth+1)
+                limit = unpack(child, entry, limit, stats, depth+1)
             os.fsync(child)
         finally:
             os.close(child)
@@ -137,11 +159,14 @@ def unpack(fd, record, limit, depth=0):
                 if not block:
                     raise ValueError("文件传输中断")
                 dst.write(block)
+                stats.update(size=len(block))
                 size -= len(block)
             dst.flush()
             os.fsync(dst.fileno())
+        stats.update(files=1)
     elif depth and kind == "link":
         os.symlink(link_target(rest[0], depth - 1), name, dir_fd=fd)
+        stats.update(files=1)
     else:
         raise ValueError("未知文件类型")
     return limit
@@ -342,9 +367,11 @@ def receive_copy(req):
             header = read_line(stream)
             if header[1] != "data" or (code and header[0] != "dir"):
                 raise ValueError("无效的传输根目录")
-            if unpack(stage, header, need) != 0:
+            stats = CopyProgress(req["from"])
+            if unpack(stage, header, need, stats) != 0:
                 raise ValueError("传输大小不符")
             expected, = read_line(stream)
+            progress("verify", stats.done, need, stats.files, stats.count)
             tree = Tree(verify=True).walk(stage, "data")
             if tree.content.hexdigest() != expected or tree.size != need:
                 raise ValueError("写入后读回校验失败")

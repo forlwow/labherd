@@ -110,6 +110,7 @@ func runStorage(ctx context.Context, cfg config, allowed map[string]os.FileInfo,
 	code := probeSource + "\n" + receiverSource + "\n" + replicaSource
 	input := code + "\n" + senderSource + "\n" + locationSource + "\nmanage(json.loads(base64.b64decode('" + base64.StdEncoding.EncodeToString(data) + "')), '" + base64.StdEncoding.EncodeToString([]byte(code)) + "')\n"
 	cmd := exec.CommandContext(ctx, "python3", "-I", "-B", "-")
+	cmd.Stderr = &progressWriter{report: j.Report}
 	cmd.Stdin = strings.NewReader(input)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM) }

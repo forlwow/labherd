@@ -87,9 +87,17 @@ exec /bin/sh -c "$*"
 		t.Helper()
 		seq++
 		w.Action = action
-		res, err := executeJob(t.Context(), cfg, allowed, runner.Job{ID: fmt.Sprintf("00000000-0000-0000-0000-%012d", seq), Request: w})
+		stages := map[string]runner.Progress{}
+		report := func(p runner.Progress) { stages[p.Stage] = p }
+		res, err := executeJob(t.Context(), cfg, allowed, runner.Job{Report: report, ID: fmt.Sprintf("00000000-0000-0000-0000-%012d", seq), Request: w})
 		if (err != nil) != fail {
 			t.Fatalf("%s %v %+v", action, err, res)
+		}
+		if action == "sync" && !fail && res.Added+res.Changed+res.Deleted > 0 {
+			sent, verified := stages["transfer"], stages["verify"]
+			if verified.Stage == "" || sent.Total != res.Transfer || sent.Bytes != res.Transfer || verified.Bytes != res.Transfer {
+				t.Fatalf("unexpected rsync progress %+v, expected %d", stages, res.Transfer)
+			}
 		}
 		if action == "preview" && !fail {
 			w.Digest, w.Selected = res.Digest, res.Storage

@@ -69,7 +69,15 @@ exec /bin/sh -c "$*"
 		n++
 		plan.From = from
 		j := runner.Job{ID: fmt.Sprintf("22222222-2222-2222-2222-%012d", n), Request: runner.Work{Request: runner.Request{Action: op, Target: runner.Target{Node: node, Storage: root}}, StorageWork: plan}}
+		stages := map[string]runner.Progress{}
+		j.Report = func(p runner.Progress) { stages[p.Stage] = p }
 		r, err := runStorage(t.Context(), cfg, nil, j)
+		if success && (op == "copy" || op == "move") {
+			v := stages["verify"]
+			if stages["transfer"].Total != from.Bytes || v.Bytes != from.Bytes || v.Files != from.Files || stages["scan"].Stage == "" || (op == "move" && stages["clean"].Stage == "") {
+				t.Fatalf("unexpected %s progress %+v", op, stages)
+			}
+		}
 		if (err == nil) != success || r.Inventory == nil || len(r.Inventory.Errors) > 0 {
 			t.Fatalf("%s err=%v report=%+v", op, err, r.Inventory)
 		}

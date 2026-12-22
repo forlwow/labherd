@@ -236,7 +236,7 @@ func privateDescription(cmd string) commandHelp {
 	case "jobs":
 		c.Description = "查询当前账号的 Runner、授权目标和最近 30 条准备记录。"
 		c.Example = append(c.Example, "--json")
-		c.Output = "runner 为 null 表示离线。jobs[] 包含 id、state、request、result。"
+		c.Output = "runner 为 null 表示离线。jobs[] 包含 id、state、request。执行中可读取 progress 的阶段、字节和文件数，结束后查看 result。"
 	case "target", "prepare":
 		c.Usage = "labherd " + cmd + " PROJECT [选项]"
 		c.Example = append(c.Example, "PROJECT", "--node", "NAME", "--disk", "auto", "--gpu", "0", "--json")

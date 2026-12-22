@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"time"
 )
 
@@ -47,6 +48,12 @@ func process(ctx context.Context, j Job, poll Exchange, execute Execute) (Poll, 
 	work, cancel := context.WithCancel(ctx)
 	defer cancel()
 	done := make(chan Poll, 1)
+	var latest atomic.Pointer[Progress]
+	j.Report = func(p Progress) {
+		if p.Valid() {
+			latest.Store(&p)
+		}
+	}
 	go func() {
 		r, err := execute(work, j)
 		if err != nil {
@@ -65,7 +72,7 @@ func process(ctx context.Context, j Job, poll Exchange, execute Execute) (Poll, 
 		case p := <-done:
 			return p, nil
 		case <-ticker.C:
-			if _, err := poll(ctx, Poll{ID: j.ID}); err != nil {
+			if _, err := poll(ctx, Poll{ID: j.ID, Progress: latest.Swap(nil)}); err != nil {
 				cancel()
 				<-done
 				return Poll{}, err
