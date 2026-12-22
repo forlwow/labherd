@@ -115,6 +115,7 @@ export function PreparationDialog({ project: p, userID, locked, onSave, onError,
   const latest = jobs[0];
   const preview = jobs.find((j) => j.request.action === 'preview');
   const ready =
+    runner?.storage_ops &&
     preview?.state === 'done' &&
     preview.confirmable &&
     preview.result?.digest &&
@@ -199,6 +200,11 @@ export function PreparationDialog({ project: p, userID, locked, onSave, onError,
         )}
         {runner && (
           <>
+            {!runner.storage_ops && (
+              <Alert color="orange">
+                请升级个人 Runner 后再同步。旧版无法应用完整的代码排除规则，仍可检查环境。
+              </Alert>
+            )}
             <NativeSelect
               label="目标节点"
               value={target.node_id}
@@ -304,7 +310,11 @@ export function PreparationDialog({ project: p, userID, locked, onSave, onError,
                 >
                   检查环境
                 </Button>
-                <Button size="sm" disabled={disabled} onClick={() => void handleAction('preview')}>
+                <Button
+                  size="sm"
+                  disabled={disabled || !runner.storage_ops}
+                  onClick={() => void handleAction('preview')}
+                >
                   预览同步
                 </Button>
               </Group>

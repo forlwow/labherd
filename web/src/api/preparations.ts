@@ -53,7 +53,7 @@ export interface Job {
   };
 }
 export interface Overview {
-  runner: { name: string; nodes: Candidate[] } | null;
+  runner: { name: string; storage_ops?: boolean; nodes: Candidate[] } | null;
   jobs: Job[];
 }
 

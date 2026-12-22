@@ -101,11 +101,12 @@ it('retains unsaved edits after a storage error and submits the original revisio
     if (options.method === 'PUT') {
       const body = JSON.parse(String(options.body));
       expect(body.revision).toBe(1);
+      expect(body.input_paths).toEqual(['/data/src/notes ']);
       expect(body).not.toHaveProperty('id');
       expect(body).not.toHaveProperty('updated_at');
       return Response.json({ error: '存储暂不可用' }, { status: 503 });
     }
-    return Response.json({ projects: [project] });
+    return Response.json({ projects: [{ ...project, input_paths: ['/data/src/notes '] }] });
   });
   renderRoute('/projects');
   await user.click(await screen.findByText('编辑'));

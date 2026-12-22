@@ -8,7 +8,7 @@ import type { Job, Target } from '../../api/preparations';
 
 afterEach(() => vi.unstubAllGlobals());
 
-function fixture(online = true) {
+function fixture(online = true, storageOps = true) {
   const account = { id: 'account', username: 'owner', role: 'user' };
   const project = {
     ...projectDraft(null),
@@ -21,6 +21,7 @@ function fixture(online = true) {
   const runner = online
     ? {
         name: 'dev',
+        storage_ops: storageOps,
         nodes: [
           {
             node_id: 'gpu-01',
@@ -125,6 +126,18 @@ it('pins a GPU by UUID, separates disk purposes and requires confirmation for th
     }),
   );
   await waitFor(() => expect(modal.queryByText('开始同步')).toBeNull());
+});
+
+it('allows checks but not code transfers with a legacy Runner', async () => {
+  const user = userEvent.setup();
+  const { requests } = fixture(true, false);
+  await user.click(await screen.findByText('准备代码'));
+  const modal = within(await screen.findByRole('dialog'));
+  await user.selectOptions(await modal.findByLabelText('目标节点'), 'gpu-01');
+  expect(modal.getByText(/请升级个人 Runner/)).toBeInTheDocument();
+  expect(modal.getByRole('button', { name: '预览同步' })).toBeDisabled();
+  await user.click(modal.getByText('检查环境'));
+  await waitFor(() => expect(requests[0]).toMatchObject({ action: 'check' }));
 });
 
 it('shows an offline Runner without offering a write', async () => {

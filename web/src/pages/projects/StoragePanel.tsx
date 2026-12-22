@@ -49,7 +49,7 @@ function originCode(l: Location) {
 export function StoragePanel({ userID, projects, initialProject, onError }: Props) {
   const [project, setProject] = useState(initialProject);
   const [kind, setKind] = useState('');
-  const [node, setNode] = useState('');
+  const [selectedNode, setNode] = useState('');
   const [selected, setSelected] = useState<Selected | null>(null);
   const [filter, setFilter] = useState('');
   const [pending, setPending] = useState(false);
@@ -82,6 +82,8 @@ export function StoragePanel({ userID, projects, initialProject, onError }: Prop
   const runner = data.runner;
   const canStart = !!runner?.storage_ops && !data.busy && !pending;
   const nodes = Array.from(new Set(data.locations.map((l) => l.node_id))).sort();
+  const node = nodes.includes(selectedNode) ? selectedNode : '';
+  if (selectedNode !== node) setNode(node);
   const term = filter.trim().toLowerCase();
   const groups = data.assets.flatMap((asset) => {
     if ((kind && asset.kind !== kind) || (project && !asset.projects.some((p) => p.id === project)))

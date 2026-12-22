@@ -158,10 +158,7 @@ export function ProjectEditor({
   function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!isBusy && !conflict) {
-      const paths = inputs
-        .split('\n')
-        .map((line) => line.trim())
-        .filter(Boolean);
+      const paths = inputs.split('\n').filter((line) => line.trim() !== '');
       onSave({ ...draft, input_paths: paths.length || draft.input_paths ? paths : undefined });
     }
   }

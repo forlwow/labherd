@@ -62,6 +62,7 @@ afterEach(() => vi.unstubAllGlobals());
 
 function setup(loseRefresh = false) {
   let removed = false;
+  let cleaned = false;
   const submitted: Record<string, unknown>[] = [];
   vi.stubGlobal('fetch', async (url: string, options: RequestInit) => {
     if (url.endsWith('/session')) return Response.json({ enabled: true, user: account });
@@ -73,9 +74,11 @@ function setup(loseRefresh = false) {
         datasets: removed ? [] : [dataset],
         environments: [],
       });
-    if (url.endsWith('/storage') && options.method !== 'POST') return Response.json(view);
+    if (url.endsWith('/storage') && options.method !== 'POST')
+      return Response.json(cleaned ? { ...view, locations: [original] } : view);
     const body = JSON.parse(String(options.body));
     submitted.push(body);
+    if (body.action === 'clean' && body.confirm === 'checked') cleaned = true;
     if (url.endsWith('/datasets/a/delete')) {
       removed = body.confirm === 'unlink';
       return Response.json({
@@ -115,6 +118,18 @@ it('filters locations from a project, keeps originals read-only and previews a m
   expect(submitted).toEqual([{ action: 'move', id: 'replica', node_id: 'worker', root: '/dest' }]);
   await user.click(modal.getByText('确认移动'));
   expect(submitted[1]).toEqual({ ...submitted[0], confirm: 'checked' });
+});
+
+it('resets the server filter when the last copy leaves that server', async () => {
+  const { user } = setup();
+  await user.click(await screen.findByRole('button', { name: '查看分布' }));
+  await user.selectOptions(await screen.findByLabelText('服务器'), 'worker');
+  await user.click(screen.getByRole('button', { name: '清理' }));
+  await user.click(screen.getByText('预览清理'));
+  await user.click(await screen.findByText('确认清理'));
+  expect(await screen.findByText('只读原件')).toBeInTheDocument();
+  expect(screen.getByLabelText('服务器')).toHaveValue('');
+  expect(screen.queryByText('暂无匹配资源')).toBeNull();
 });
 
 it('previews all projects before removing a registration, then refreshes the catalog', async () => {
