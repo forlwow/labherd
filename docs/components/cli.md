@@ -1,6 +1,6 @@
 # 个人 CLI
 
-在发起检查的 Linux 开发机上运行。命令不提交训练、不占位、不移动文件。现有 Controller 和 Agent 可继续使用支持会话计时的版本。个人配置、SSH 密钥和实测报告请保存在仓库之外。
+在 Linux 开发机上运行。`nodes` 和 `doctor` 可独立使用。rc.11 与 rc.12 的个人工作区命令需要配套 Controller 和已迁移的 PostgreSQL。个人 Runner 支持代码同步、原件盘点和托管副本管理，不占卡、不启动训练。个人配置、SSH 密钥和实测报告请保存在仓库之外。
 
 ## 开始使用
 
@@ -9,12 +9,31 @@
 ```bash
 CGO_ENABLED=0 make labherd
 ./bin/labherd --version
+./bin/labherd help
+./bin/labherd help doctor
 ./bin/labherd nodes --controller http://127.0.0.1:8080
 ./bin/labherd nodes --free --model 4090 --min-vram 20G
 ./bin/labherd nodes --json
 ```
 
 `nodes` 只读取 Controller，默认地址为 `http://127.0.0.1:8080`。不需要 SSH 或个人配置。表格按 GPU 展示，磁盘按节点逐个列出。剩余显存取总量减已用，空闲时长来自 Controller。离线、失联、样本无效和缺少必要字段时不计入空闲。实时状态无法判定时不参与显存筛选。低负载但仍有计算进程的 GPU 也不计入空闲。
+
+## 命令帮助与 AI Agent
+
+运行 `labherd help` 查看常用命令。`labherd help nodes` 和 `labherd nodes --help` 等价，`doctor` 同理。帮助输出到标准输出，无需读取个人配置、访问 Controller 或连接 SSH。已发布的 rc.10 只有基础帮助，新版帮助需要更新发起端的个人 CLI。
+
+```bash
+labherd help-agent           # 给 AI Agent 阅读的操作指南
+labherd help-agent --json    # 给程序解析的命令、选项、示例和退出码
+labherd nodes --free --json
+labherd doctor --node train --purpose output --need 50G --json
+```
+
+将 `train` 换成个人配置中已授权的节点。非交互 SSH 会话若找不到命令，可用 `~/.local/bin/labherd`。网页账号、SSH 密钥和个人配置均无需粘贴到 AI 对话。
+
+机器可读指南的 `schema_version` 为 1，`cli_version` 标明程序版本。`commands` 按命令名索引。`example_argv` 是参数数组，按示例替换名称，避免拼接 shell 字符串。`flags[].effect` 标出临时写盘（`temporary_write`）、启动容器（`run_container`）、发布快照（`publish_snapshot`）、管理副本（`manage_replica`）和删除登记（`delete_registration`）。涉及写入的操作需先确认授权和目标，不能自动把预览升级为同步。
+
+查询和诊断时分开捕获标准输出、标准错误和退出码。即使退出码为 1 或 2，仍应读取已有的 JSON 报告。默认只读检查常返回 2，表示有条件尚未验证。先报告缺失的验证项，不要自动追加试写或启动容器。退出码 0 也不能保证有空闲卡，应单独检查 `nodes[].gpus[].load` 或 `reports[].free_gpus`。
 
 ## 个人配置
 
@@ -52,6 +71,140 @@ nodes:
 - 每个 `path` 必须在所声明的实际挂载点 `mount` 之下，使用不经过符号链接的绝对路径。不要登记其他人的目录。只检查配置中的目录，不从网页发现的盘自动增加候选。可以省略整个 `storage`，此时存储条件未验证。
 - 容量使用整数，裸值为字节。K、M、G、T 按 1024 的幂计算，也接受 MiB、GiB 等写法。`reserve` 省略时为零。预留仅用于估算，没有预分配磁盘。
 - `uses` 可列出 `code`、`dataset`、`environment`、`cache` 和 `output`。省略表示各用途都允许。`max_write` 可限制单次申请，省略表示没有配置上限，设为零会拒绝写入。此限制不统计目录累计占用，也不会修改系统配额。
+
+## 与网页共用项目
+
+将个人配置中的 `controller` 指向与浏览器相同的服务，用同一网页账号登录。密码只从终端或标准输入读取，CLI 不保存密码。登录会在 `$XDG_CONFIG_HOME/labherd/session.json`（默认 `~/.config/labherd/session.json`）保存一份仅本人可读写的会话。会话绑定 Controller 地址，默认不按时间过期。浏览器和 CLI 分别登录、分别退出。内网 HTTP 的风险与设置见[工作区可选时限](workspace.md#可选时限)。
+
+```bash
+labherd login --user researcher
+labherd projects
+labherd envs
+labherd datasets
+```
+
+已有记录直接使用。以下命令示范首次登记，路径要换成开发机上的实际目录。
+
+```bash
+labherd envs create vision --description 'Python 3.11 + PyTorch'
+labherd datasets create images --path /data/datasets/images
+labherd projects create demo --source /work/demo --env vision --dataset images --output /work/demo/outputs
+labherd projects edit demo --command 'python train.py'
+labherd projects show demo --json
+```
+
+三个资源命令均支持 `list`、`show`、`create`、`edit`、`archive` 和 `restore`。用名称或 ID 定位已有记录。选项放在操作和记录名后。编辑只填变更的项。项目用 `--env`、`--dataset` 引用已有记录，传空字符串可解除关联。手填项目独有值用 `--environment`、`--dataset-path`。同时编辑发生版本冲突时，先重新读取最新内容。相同账号在两端看到的是同一批已提交记录，草稿和个人 SSH 配置不会互传。
+
+## 从开发机准备代码
+
+开发机和目标机都要有 Linux、Python 3.8+、可读的 `/proc/self` 和 `rsync`。跨机传输还需已验证主机密钥的个人 SSH 连接。开发机在第一个终端中保持以下进程运行，目标机不需要安装 Runner。
+
+```bash
+labherd runner --source /work/demo
+```
+
+每个 `--source` 只授权一个与项目设置完全相同的真实绝对目录。可重复指定，不接受根目录、整个家目录或经过符号链接的路径。省略时不能从源码创建快照。个人配置授权的存储操作仍可使用。每个账号同一时间一个前台 Runner、一个准备任务。按 Ctrl+C 停止。切换 CLI 账号前先停止 Runner 并运行 `labherd logout`。会话撤销或达到部署者设置的时限后，需要重新登录并启动。修改本机节点或磁盘授权后也需要重启 Runner。
+
+单次准备任务默认不限时。如需限制每次检查、预览或同步的最长时间，可运行 `labherd runner --source /work/demo --job-timeout 2h`。省略该选项或传入 `0` 可关闭时限。时限从每次领取任务起算，当前任务超时后 Runner 仍可领取下一个任务。连接中断、退出账号或停止 Runner 仍会中止正在进行的操作，重试前请核对目标。
+
+在第二个终端按需运行以下命令，也可以在[网页准备代码](workspace.md#从网页准备代码)。
+
+```bash
+labherd nodes --free
+labherd target demo --node train --disk /mnt/ssd --gpu 0 --dataset-disk /mnt/large
+labherd prepare demo --check
+labherd jobs --json
+```
+
+- `target` 保存项目默认值。`prepare` 上的同名选项只覆盖本次请求。换节点会清空原节点的选卡和选盘偏好。第一次操作必须选节点。
+- `--disk` 接受已授权的代码目录或只有一个符合用途目录的挂载点。`auto` 按扣除预留和写入限制后可用的容量推荐。手选失败不会换盘。环境、数据、缓存和输出可用 `--environment-disk`、`--dataset-disk`、`--cache-disk`、`--output-disk` 分别保存偏好，准备代码时不自动传输这些目录。
+- `--gpu` 接受节点上的序号或 UUID。序号会转为 UUID，Runner 核对监控和宿主机设备。`auto` 只推荐监控判定空闲的卡。忙卡可以提前准备代码。推荐和手选均不锁定 GPU。
+- `--check` 只读检查组件、设备和代码目录。任务 `done` 表示检查完成，检查结论看 `result.status` 和 `result.report`。需要试写或容器测试时用下节的 `doctor`。
+
+等检查结束后再预览。命令返回排队记录，使用 `jobs` 查询最近 30 条记录，按 `id` 找到本次结果。状态从 `queued`、`running` 到 `done` 或 `failed`。在未收到响应时先查询，避免重复操作。
+
+```bash
+labherd prepare demo
+labherd jobs --json
+```
+
+默认只预览，不写入目标。确认 `result.storage`、`changes`、`transfer_bytes` 和 `snapshot_bytes` 后，输入该成功预览的任务 ID。预览默认不限时，仅同一 Runner 实例可用，成功同步后失效。确认时沿用预览目标，不能追加选盘或选卡参数。若已不在最近 30 条记录中，请重新预览。
+
+```bash
+read -r -p '已核对的预览 ID ' preview_id
+labherd prepare demo --sync "$preview_id"
+labherd jobs --json
+```
+
+### 快照与磁盘空间
+
+项目中的实验配置、CUDA 算子源码和预训练权重随代码同步，不按权重扩展名排除。**请先登记位于源码内的数据集和输出目录**，否则其中的普通文件也会进入快照。默认跳过这两个已登记目录、附加输入、本机授权的原件、符号链接、非普通文件、版本控制目录、常见缓存和常见凭据文件。完整默认列表见[发送端](../../internal/cli/sender.py)。不会读取 `.gitignore`，自定义命名的秘密文件应放在授权目录以外。每次最多 20 万个文件，预览仅列前 60 项变更。
+
+确认时开发机会在临时目录暂存完整源码，请确保 `TMPDIR` 位于源码之外且空间充足。同步前必须能核对监控与目标机的 GPU 清单。使用 rsync 和上一版快照作为基准，未修改的文件在目标机本地复制。预计传输量按新增和修改文件的完整字节数计算，不含协议开销。目标盘需要容纳完整新版本和文件系统开销。没有变化时复用上次快照。
+
+成功后 `result.snapshot` 给出目标目录下的 `.labherd/snapshots/项目ID/任务ID`。同级 `current` 文件保存当前版本 ID。历史版本独立保留，源端删除文件只影响新版本。不要直接改写快照。源码、基准版本、挂载或项目路径改变时请重新预览。若连接中断、磁盘满或配额耗尽，先检查任务结果、`current` 和磁盘，再重试。断线时可能留下 `.incoming-*` 暂存目录，核对任务已停止后再处理，不会自动清理旧版本。
+
+### 项目忽略规则
+
+同步前请更新开发机上的个人 CLI 并重启 Runner。旧版 Runner 不识别 `.labherdignore`，新版 Controller 只允许它检查环境，代码预览、同步和存储操作需要新版 Runner。
+
+在源码根目录放置 UTF-8 编码的 `.labherdignore`，最多 64 KiB。每行一条排除规则。空行和以 `#` 开头的行跳过。不带路径分隔符的模式匹配任意层的文件名或目录名，含路径或以 `/` 开头时按项目相对路径匹配。末尾 `/` 可省略。使用区分大小写的 `fnmatch` 模式，`*` 在相对路径中可跨目录。匹配到目录就跳过整棵子树。不支持 `!` 反选或 `..`。忽略文件本身不上传。
+
+```text
+wandb/
+logs/
+optuna_*.db
+/ops/build/
+*.egg-info/
+```
+
+## 盘点和管理副本
+
+工作区保存项目引用，Runner 所在机的个人配置决定能碰哪些文件。先在已有节点下补充 `origins`。示例中的路径和挂载点要换成实际值，`findmnt -T /实际路径` 可核对挂载点。没有授权的目录不会被遍历。
+
+```yaml
+nodes:
+  desk:
+    id: gpu-02
+    local: true
+    origins:
+      - {kind: environment, name: vision, path: /home/alice/miniconda3/envs/vision, mount: /}
+      - {kind: dataset, path: /data/images, mount: /data}
+      - {kind: input, path: /data/features.pth, mount: /data}
+      - {kind: output, path: /data/demo-results, mount: /data}
+    storage:
+      - {mount: /data, path: /data/researcher/labherd, reserve: 20G}
+```
+
+`environment` 按当前环境名匹配，`path` 是该节点上实际环境的前缀目录。其他原件按用途和项目或数据集的绝对路径匹配，支持单个文件或目录。每个原件都要精确指定，不能指向 `.labherd` 内部或包含托管根目录。按节点分别授权。原件授权允许读取并复制该路径的全部内容，代码忽略规则不作用于此。代码原件沿用 `--source`。修改配置后重启个人 Runner。
+
+```bash
+labherd projects edit demo --input /data/features.pth --input /data/annotations
+labherd envs show vision
+labherd datasets show images
+labherd storage scan
+labherd jobs --json
+labherd storage list --json
+```
+
+`--input` 可重复设置最多 16 个附加只读输入，整组替换。传 `--input ''` 清空。输入彼此、与数据集和输出均不能重叠，也不能包含源码目录。附加输入写入用途为 `dataset` 的目录。输出、环境和数据集分别使用 `output`、`environment` 和 `dataset` 目录。
+
+`scan` 返回任务 ID。等 `jobs` 中的任务结束后，查看 `storage list`。`assets[].projects` 给出关联项目，`locations[]` 按 `kind` 和 `asset_id` 对应资源，显示节点、挂载点、路径、逻辑字节数、文件数和位置 ID。没有 `copy_id` 表示只读原件。源码原件仅确认位置，大小在同步预览中计算。记录来自最近一次盘点或同步，`errors` 和 `unverified` 表示检查失败，已知的旧位置需重新核实。Runner 离线时仍可查询已保存的记录。
+
+以下操作各自独立。用实际的 `locations[].id` 替换 `LOCATION`。先不带 `--confirm` 执行，核对本人需要的来源、目标及受影响项目后，用相同命令追加 `--confirm TOKEN`，将 `TOKEN` 换成对应预览的 `confirm`。每次仅提交一个任务，完成后查看更新过的清单。任务领取时再次核对来源和关联项目，排队期间有变化须重新预览。传输前先复核来源，清理时将副本移到同盘隔离目录并复核目录身份和文件清单。如发现替换或变动，操作会中止，保留隔离目录供核查。
+
+```bash
+labherd storage copy LOCATION --node train --disk /mnt/large
+labherd storage move LOCATION --node desk --disk /data
+labherd storage clean LOCATION
+labherd datasets delete images
+labherd envs delete vision
+```
+
+- `copy` 允许复制已授权原件和托管副本。源码原件走 `prepare`。`move` 和 `clean` 只接受托管副本。目标必须明确指定，`--disk` 支持目录或用途唯一的挂载点。移动、清理不修改项目的目标偏好。移走当前代码快照后，原目录下次同步重新建立基准。目标已有当前快照时保留原基准。
+- `delete` 只删除共享登记并解除所有项目的显式关联，包含已归档项目。原件、托管副本和手填配置保留。失去登记的副本仍可在存储页查看和清理。项目引用变化后旧确认失效。若源码内有数据，建议同时配置本机 `origins` 或 `.labherdignore`，避免解绑后将数据放进快照。
+- 每次操作都需核对个人账号、监控设备和挂载点。目标须能容纳整份副本。跨机传输通过开发机上的个人 SSH 流式转发，无需在开发机暂存数据集。仅保留目录、普通文件内容、可执行标志和指向树内的相对符号链接。链接中的 `..` 只允许出现在路径开头，避免穿过其他链接后越界。绝对链接、外部链接和特殊文件会使传输失败。Conda 副本未重写前缀，不能据此判定可直接运行。
+- 文件落在 `.labherd/copies/用户ID/任务ID/data`，同级 `asset.json` 标识来源。不要手动修改托管内容。写满、断线、校验失败或文件变化时查看 `jobs` 和重新盘点的结果。清理失败可能同时保留新旧副本或留下 `.incoming-*`、`.removing-*` 目录，先核实任务和文件，再处理残留。不要在其他程序使用副本时移动或清理。
 
 ## 检查目标
 

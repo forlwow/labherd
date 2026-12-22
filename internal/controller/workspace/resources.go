@@ -132,13 +132,14 @@ func (s *Store) updateDataset(ctx context.Context, userID, id string, p resource
 			return errStale
 		}
 		if old != p.Path {
-			rows, err := tx.Query(ctx, "SELECT source_path,output_path FROM projects WHERE user_id=$1 AND dataset_id=$2", userID, id)
+			rows, err := tx.Query(ctx, "SELECT source_path,output_path,input_paths FROM projects WHERE user_id=$1 AND dataset_id=$2", userID, id)
 			if err != nil {
 				return err
 			}
 			var source, output string
-			_, err = pgx.ForEachRow(rows, []any{&source, &output}, func() error {
-				if containsDir(p.Path, source) || containsDir(p.Path, output) || containsDir(output, p.Path) {
+			var inputs []string
+			_, err = pgx.ForEachRow(rows, []any{&source, &output, &inputs}, func() error {
+				if !validInputs(inputs, source, p.Path, output) || containsDir(p.Path, source) || containsDir(p.Path, output) || containsDir(output, p.Path) {
 					return errLinkedPaths
 				}
 				return nil
@@ -182,7 +183,7 @@ func (h *handler) resources(w http.ResponseWriter, r *http.Request, userID strin
 	case errors.Is(err, pgx.ErrNoRows):
 		fail(w, http.StatusNotFound, "资源不存在")
 	case errors.Is(err, errLinkedPaths):
-		fail(w, http.StatusConflict, "新目录与关联项目的源码或输出目录冲突，请检查关联项目（包括已归档项目）")
+		fail(w, http.StatusConflict, "新目录与关联项目的源码、输入或输出目录冲突，请检查关联项目（包括已归档项目）")
 	case errors.Is(err, errStale):
 		fail(w, http.StatusConflict, "资源已被更新，请重新打开后再修改")
 	case errors.As(err, &pgErr) && pgErr.Code == "23505":

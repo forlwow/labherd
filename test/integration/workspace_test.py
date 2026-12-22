@@ -5,9 +5,11 @@ import os
 import secrets
 import shutil
 import subprocess
+import tempfile
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request
@@ -40,10 +42,12 @@ class WorkspaceTest(unittest.TestCase):
         self.assertEqual(result.returncode == 0, status in ("ready", "disabled"))
         self.assertNotIn("postgres://", result.stderr)
 
-    def api(self, endpoint, status=200, data=None, user=None, method=None):
+    def api(self, endpoint, status=200, data=None, user=None, method=None, runner_key=None):
         headers = {"X-LabHerd-Request": "workspace", "Content-Type": "application/json"}
         if user:
             headers.update({"Cookie": user[0], "X-LabHerd-User": user[1]})
+        if runner_key:
+            headers["X-LabHerd-Runner"] = runner_key
         request = Request(self.stack.url + "/api/v1/workspace/" + endpoint, headers=headers,
                           method=method, data=None if data is None else json.dumps(data).encode())
         try:
@@ -60,6 +64,13 @@ class WorkspaceTest(unittest.TestCase):
                 self.assertIn("SameSite=Strict", cookie)
                 self.assertNotIn("Secure", cookie)
                 self.assertNotIn("password", str(body))
+                if not self.env.get("LABHERD_SESSION_TTL"):
+                    self.assertIsNone(body["user"]["expires_at"])
+                    self.assertIn("Expires=", cookie)
+                    self.assertNotIn("Max-Age=", cookie)
+                else:
+                    self.assertIsNotNone(body["user"]["expires_at"])
+                    self.assertIn("Max-Age=21600", cookie)
                 return cookie.split(";")[0], body["user"]["id"]
             return body
 
@@ -83,13 +94,326 @@ class WorkspaceTest(unittest.TestCase):
                 break
             time.sleep(0.25)
         self.env = dict(os.environ, LABHERD_DATABASE_URL=f"postgres://postgres:{password}@{addr}/postgres?sslmode=disable")
+        self.env.pop("LABHERD_SESSION_TTL", None)
+        self.env.pop("LABHERD_PREVIEW_TTL", None)
+        if self._testMethodName == "test_optional_expiry":
+            self.env.update(LABHERD_SESSION_TTL="6h", LABHERD_PREVIEW_TTL="90m")
         if self._testMethodName == "test_project_paths":
             # Ensure dataset updates do not depend on the server's default isolation.
             self.env["LABHERD_DATABASE_URL"] += "&default_transaction_isolation=repeatable%20read"
         self.stack = monitoring.DiskFullTest()
         self.addCleanup(self.stack.doCleanups)
+        self.smi = "/bin/false"
+        if self._testMethodName == "test_runner":
+            tmp = tempfile.TemporaryDirectory()
+            self.addCleanup(tmp.cleanup)
+            self.smi = Path(tmp.name) / "nvidia-smi"
+            self.smi.write_text("""#!/bin/sh
+case "$1" in
+  --query-gpu=uuid,index,*) echo 'GPU-abc, 0, Test GPU, 24000, 570.0' ;;
+  --query-gpu=uuid,utilization.gpu,*) echo 'GPU-abc, 15, 100, 45, 85' ;;
+  --query-gpu=index,uuid,*) echo '0, GPU-abc, 570.0, 8.6' ;;
+  *) exit 1 ;;
+esac
+""", encoding="utf8")
+            self.smi.chmod(0o700)
         with patch.dict(os.environ, self.env):
-            self.stack.start(subprocess.DEVNULL)
+            self.stack.start(subprocess.DEVNULL, nvidia_smi=self.smi)
+
+    def test_optional_expiry(self):
+        self.admin("migrate")
+        password = secrets.token_hex(16)
+        self.admin("create-user", "owner", password=password)
+        user = self.api("login", data=dict(username="owner", password=password))
+        self.assertIsNotNone(self.api("session", user=user)["user"]["expires_at"])
+        self.assertEqual(self.sql("SELECT expires_at-created_at FROM sessions"), "06:00:00")
+        self.stack.wait_for("/api/v1/nodes/check")
+        key = secrets.token_urlsafe(32)
+        node = dict(node_id="check", alias="test", storage=[dict(mount="/", path="/target")])
+        self.api("runner/register", 201, dict(name="example", nodes=[node]), user, runner_key=key)
+        project = self.api("projects", 201, dict(name="trial", source_path="/source"), user)
+        req = dict(action="preview", project_id=project["id"], revision=project["revision"],
+                   target=dict(node_id="check", storage="/target"))
+        # A legacy Runner ignores .labherdignore even with no extra inputs.
+        self.api("preparations", 409, req, user)
+        self.api("preparations", 409, dict(req, action="sync", preview_id=project["id"]), user)
+        self.api("preparations", 201, dict(req, action="check"), user)
+        self.api("runner/poll", data={"stop": True}, user=user, runner_key=key)
+        self.api("runner/register", 201, dict(name="example", nodes=[node], storage_ops=True), user, runner_key=key)
+        job = self.api("preparations", 201, req, user)
+        self.api("runner/poll", data={}, user=user, runner_key=key)
+        self.api("runner/poll", data=dict(id=job["id"], result=dict(storage="/target", digest="digest")),
+                 user=user, runner_key=key)
+        self.sql("UPDATE preparations SET created_at=now()-interval '70 minutes'")
+        self.assertTrue(self.api("preparations", user=user)["jobs"][0]["confirmable"])
+        self.sql("UPDATE preparations SET created_at=now()-interval '2 hours'")
+        self.assertFalse(self.api("preparations", user=user)["jobs"][0].get("confirmable"))
+        self.api("preparations", 409, dict(req, action="sync", preview_id=job["id"]), user)
+        self.sql("UPDATE sessions SET expires_at=now()-interval '1 second'")
+        self.assertIsNone(self.api("session", user=user)["user"])
+        self.api("runner/poll", 401, {}, user, runner_key=key)
+        self.api("projects", 401, user=user)
+
+    def test_storage_claim(self):
+        self.admin("migrate")
+        password = secrets.token_hex(16)
+        self.admin("create-user", "owner", password=password)
+        user = self.api("login", data=dict(username="owner", password=password))
+        key = secrets.token_urlsafe(32)
+        nodes = [dict(node_id="a", alias="a", storage=[dict(mount="/", path="/disk")]),
+                 dict(node_id="b", alias="b", storage=[])]
+        self.api("runner/register", 201, dict(name="storage", nodes=nodes, storage_ops=True), user, runner_key=key)
+        dataset = self.api("datasets", 201, dict(name="images", path="/data"), user)
+        asset = dict(kind="dataset", asset_id=dataset["id"], name="images", source="/data", mount="/",
+                     version="v1", bytes=10, files=1)
+        origin = dict(asset, node_id="b", path="/data", root="")
+        copy = dict(asset, node_id="a", path="/disk/copy", root="/disk", copy_id="one")
+        other = dict(copy, path="/disk/other", copy_id="two")
+
+        def poll(**body):
+            return self.api("runner/poll", data=body, user=user, runner_key=key)["job"]
+
+        def scan(locations):
+            self.api("storage", 201, dict(action="scan"), user)
+            poll(id=poll()["id"], result=dict(inventory=dict(locations=locations)))
+            return self.api("storage", user=user)["locations"]
+
+        def queue_clean():
+            params = dict(action="clean", id=location_id)
+            preview = self.api("storage", data=params, user=user)
+            return self.api("storage", 201, dict(params, confirm=preview["confirm"]), user)
+
+        location_id = scan([copy, other, origin])[0]["id"]
+        queue_clean()
+        self.api("projects", 201, dict(name="new", source_path="/src", dataset_id=dataset["id"]), user)
+        self.assertIsNone(poll())
+        self.assertEqual(self.api("storage", user=user)["last_job"]["state"], "failed")
+        job = queue_clean()
+        self.assertEqual(poll()["id"], job["id"])
+        poll(id=job["id"], result=dict(inventory=dict(locations=[origin], errors={"a": "one disk offline"})))
+        kept = [loc for loc in self.api("storage", user=user)["locations"] if loc.get("copy_id")]
+        self.assertEqual([loc["copy_id"] for loc in kept], ["two"])
+        self.assertTrue(kept[0]["unverified"])
+        scan([copy, origin])
+        route = "datasets/" + dataset["id"] + "/delete"
+        preview = self.api(route, data={}, user=user)
+        self.api(route, data=dict(confirm=preview["confirm"]), user=user)
+        for locations in (self.api("storage", user=user)["locations"], scan([origin, copy])):
+            self.assertEqual([loc.get("copy_id") for loc in locations], ["one"])
+
+    def test_runner(self):
+        self.admin("migrate")
+        password = secrets.token_hex(18)
+        self.admin("create-user", "researcher", password=password)
+        self.admin("create-user", "other", password=password)
+        web = self.api("login", data=dict(username="researcher", password=password))
+        other = self.api("login", data=dict(username="other", password=password))
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        home = Path(tmp.name)
+        src = home / "source"
+        src.mkdir()
+        (src / "model.py").write_text("print('hello')", encoding="utf8")
+        dst = home / "target"
+        cfg = home / "config.yaml"
+        mount = subprocess.check_output(["findmnt", "-n", "-o", "TARGET", "-T", home], text=True).strip()
+        cfg.write_text(json.dumps({"controller": self.stack.url, "nodes": {
+            "gpu": {"id": "check", "local": True,
+                    "origins": [{"kind": "dataset", "mount": mount, "path": str(src / "imgs")}],
+                    "storage": [{"mount": mount, "path": str(home / "second"), "uses": ["dataset"]},
+                {"mount": mount, "path": str(dst)}, {"mount": mount, "path": str(home / "output"), "uses": ["output"]}]}
+        }}), encoding="utf8")
+        env = dict(os.environ, XDG_CONFIG_HOME=tmp.name, LABHERD_CONFIG=str(cfg), LABHERD_CONTROLLER_URL="",
+                   PATH=str(self.smi.parent) + os.pathsep + os.environ["PATH"])
+        binary = monitoring.BIN / "labherd"
+
+        def cli(*args, stdin=None, success=True):
+            run = subprocess.run([binary, *args, "--json"], input=stdin, capture_output=True,
+                                 text=True, env=env, timeout=12)
+            self.assertEqual(run.returncode == 0, success, run.stderr)
+            self.assertNotIn(password, run.stderr + run.stdout)
+            if success:
+                return json.loads(run.stdout)
+
+        cli("login", "--user", "researcher", stdin=password+"\n")
+        self.sql("UPDATE sessions SET created_at=now()-interval '30 days'")
+        # The rc.10 Controller can only scan finite, JSON-representable timestamps on rollback.
+        self.assertEqual(self.sql("SELECT count(*) FROM sessions WHERE isfinite(expires_at) "
+                                  "AND expires_at > now()+interval '100 years' "
+                                  "AND EXTRACT(YEAR FROM expires_at AT TIME ZONE 'Asia/Shanghai') <= 9999"), "3")
+        self.assertIsNone(self.api("session", user=web)["user"]["expires_at"])
+        self.assertEqual((home / "labherd/session.json").stat().st_mode & 0o777, 0o600)
+        self.api("preparations", 401)
+        self.api("runner/poll", 400, {}, web)
+        self.api("preparations", 403, user=(other[0], web[1]))
+        self.assertIsNone(cli("jobs")["runner"])
+        self.api("runner/register", 400, {"name": "missing-key", "nodes": []}, web)
+        cli("envs", "create", "my-env")
+        self.api("datasets", 201, dict(name="imgs", path=str(src / "imgs")), web)
+        p = cli("projects", "create", "trial", "--source", str(src), "--dataset", "imgs", "--env", "my-env")
+        self.assertEqual(self.api("projects", user=web)["projects"][0], p)
+        # Reapply the rc.11 migration over a populated rc.10 workspace.
+        self.sql((monitoring.BIN.parent / "migrations/0004_storage.down.sql").read_text(encoding="utf8"))
+        self.sql((monitoring.BIN.parent / "migrations/0003_personal_runner.down.sql").read_text(encoding="utf8"))
+        self.health("migration_required")
+        self.admin("migrate")
+        self.health("ready")
+        self.assertEqual(cli("projects", "show", "trial"), p)
+        (src / "imgs").mkdir()
+        (src / "imgs/pic").write_text("dataset", encoding="utf8")
+        (src / "feature.pth").write_text("features", encoding="utf8")
+        p = cli("projects", "edit", "trial", "--command", "never run a training command",
+                "--input", str(src / "feature.pth"))
+        self.assertEqual(p["input_paths"], [str(src / "feature.pth")])
+        cli("projects", "edit", "trial", "--input", str(src / "imgs/pic"), success=False)
+        self.assertEqual(p["environment"], "my-env")
+        self.assertEqual(p["dataset_path"], str(src / "imgs"))
+        self.assertEqual(self.api("projects", user=other)["projects"], [])
+        cli("prepare", "trial", "--node", "gpu", success=False)
+        proc = subprocess.Popen([binary, "runner", "--source", src], env=env, stderr=subprocess.DEVNULL)
+        self.addCleanup(monitoring.stop, proc)
+
+        def wait_for(job=None):
+            for _ in range(90):
+                self.assertIsNone(proc.poll())
+                data = self.api("preparations", user=web)
+                if not job and data["runner"]:
+                    return data
+                for item in data["jobs"]:
+                    if item["id"] == job and item["state"] in ("done", "failed"):
+                        return item
+                time.sleep(0.15)
+            self.fail("runner timeout")
+
+        self.assertEqual(wait_for()["runner"]["nodes"][0]["alias"], "gpu")
+        self.assertIsNone(self.api("preparations", user=other)["runner"])
+        cli("target", "trial", "--node", "gpu", "--disk", str(home / "output"), success=False)
+        p = cli("target", "trial", "--node", "gpu", "--disk", str(dst), "--gpu", "0", "--output-disk", str(home / "output"))
+        self.assertEqual(p["target"]["gpu_uuid"], "GPU-abc")
+        self.assertEqual(self.api("projects", user=web)["projects"][0]["target"], p["target"])
+        # A metadata edit must preserve the target, including independent output storage.
+        p = cli("projects", "edit", "trial", "--output", str(src / "logs"))
+        self.assertEqual(p["target"]["paths"]["output"], str(home / "output"))
+        self.assertEqual(p["target"]["gpu_uuid"], "GPU-abc")
+        req = dict(project_id=p["id"], revision=p["revision"], target=p["target"], action="preview")
+        self.api("preparations", 409, req, other)
+        self.api("preparations", 400, dict(req, action="exec"), web)
+        self.api("preparations", 400, dict(req, target=dict(p["target"], storage="/other")), web)
+        self.api("preparations", 400, dict(req, target=dict(p["target"], gpu_uuid="GPU-123")), web)
+        self.api("preparations", 409, dict(req, revision=1), web)
+        self.api("preparations", 400, dict(req, action="sync"), web)
+        self.api("preparations", 409, dict(req, action="sync", preview_id=p["id"]), web)
+        preview = self.api("preparations", 201, req, web)
+        result = wait_for(preview["id"])
+        self.assertEqual(result["state"], "done", result)
+        self.assertTrue(result["confirmable"])
+        self.assertEqual(result["result"]["added"], 1)
+        self.assertFalse(dst.exists())
+        (src / "model.py").write_text("updated", encoding="utf8")
+        stale = cli("prepare", "trial", "--sync", preview["id"])
+        self.assertEqual(wait_for(stale["id"])["state"], "failed")
+        self.assertFalse(dst.exists())
+        preview = cli("prepare", "trial")
+        self.assertEqual(wait_for(preview["id"])["state"], "done")
+        # Ordering must not depend on wall-clock corrections between preview and sync.
+        self.sql("UPDATE preparations SET created_at=now()+interval '5 minutes'")
+        job = self.api("preparations", 201, dict(req, action="sync", preview_id=preview["id"]), web)
+        result = wait_for(job["id"])
+        self.assertEqual(result["state"], "done", result)
+        snapshot = Path(result["result"]["snapshot"])
+        self.assertEqual((snapshot / "model.py").read_text(encoding="utf8"), "updated")
+        self.assertEqual(cli("jobs")["jobs"][0]["id"], job["id"])
+        inventory = cli("storage", "list")
+        self.assertEqual(len(inventory["locations"]), 1)
+        self.assertEqual(inventory["locations"][0]["path"], str(snapshot))
+        self.assertTrue(inventory["locations"][0]["current"])
+        self.assertFalse(cli("jobs")["jobs"][1].get("confirmable"))
+        self.api("preparations", 409, dict(req, action="sync", preview_id=preview["id"]), web)
+        self.assertEqual(self.api("preparations", user=other)["jobs"], [])
+        checked = cli("prepare", "trial", "--check")
+        self.assertIn("report", wait_for(checked["id"])["result"])
+        self.sql("""CREATE FUNCTION reject_preparation() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN RAISE EXCEPTION 'full' USING ERRCODE='53100'; END $$;
+                    CREATE TRIGGER disk_full BEFORE INSERT ON preparations
+                    FOR EACH ROW EXECUTE FUNCTION reject_preparation()""")
+        self.api("preparations", 503, req, web)
+        self.api("storage", 503, {"action": "scan"}, web)
+        self.health("write_failed")
+        self.assertTrue(cli("nodes")["nodes"])
+        self.sql("DROP TRIGGER disk_full ON preparations")
+        self.health("ready")
+        fresh = cli("prepare", "trial")
+        self.assertTrue(wait_for(fresh["id"])["confirmable"])
+        self.sql("UPDATE preparations SET created_at=now()-interval '30 days'")
+        self.assertTrue(cli("jobs")["jobs"][0]["confirmable"])
+        reused = cli("prepare", "trial", "--sync", fresh["id"])
+        self.assertEqual(wait_for(reused["id"])["result"]["snapshot"], str(snapshot))
+        def complete(job):
+            result = wait_for(job["id"])
+            self.assertEqual(result["state"], "done", result)
+            return self.api("storage", user=web)
+
+        view = complete(cli("storage", "scan"))
+        self.assertFalse(view["errors"])
+        self.assertEqual(len(view["locations"]), 3)
+        self.assertTrue(any(loc["path"] == str(snapshot) for loc in view["locations"]))
+        self.assertEqual(self.api("storage", user=other)["locations"], [])
+        original = next(loc for loc in view["locations"] if loc["kind"] == "dataset")
+        self.api("storage", 400, {"action": "clean", "id": original["id"]}, web)
+        copy = ("storage", "copy", original["id"], "--node", "gpu", "--disk", str(dst))
+        preview = cli(*copy)
+        self.assertEqual([p["name"] for p in preview["projects"]], ["trial"])
+        self.api("storage", 409, {"action": "copy", "id": original["id"], "node_id": "check",
+                                  "root": str(dst), "confirm": "stale"}, web)
+        view = complete(cli(*copy, "--confirm", preview["confirm"]))
+        made = next(loc for loc in view["locations"] if loc["kind"] == "dataset" and loc.get("copy_id"))
+        self.assertEqual(Path(made["path"], "pic").read_text(encoding="utf8"), "dataset")
+        move = dict(action="move", id=made["id"], node_id="check", root=str(home / "second"))
+        preview = self.api("storage", data=move, user=web)
+        view = complete(self.api("storage", 201, dict(move, confirm=preview["confirm"]), web))
+        self.assertFalse(Path(made["path"]).exists())
+        self.assertTrue(cli("projects", "show", "trial")["dataset_id"])
+        moved = next(loc for loc in view["locations"] if loc["root"] == str(home / "second"))
+        cli("projects", "create", "second", "--source", str(src), "--dataset", "imgs", "--env", "my-env")
+        self.assertEqual(len(cli("datasets", "show", "imgs")["projects"]), 2)
+        before = cli("datasets", "delete", "imgs")
+        cli("projects", "archive", "second")
+        cli("datasets", "delete", "imgs", "--confirm", before["confirm"], success=False)
+        for kind, name, attr in [("datasets", "imgs", "dataset"), ("envs", "my-env", "environment")]:
+            preview = cli(kind, "delete", name)
+            self.assertEqual(sorted(p["archived"] for p in preview["projects"]), [False, True])
+            route = ("environments" if kind == "envs" else kind)+"/"+preview["resource"]["id"]+"/delete"
+            self.api(route, 404, dict(confirm=preview["confirm"]), other)
+            if kind == "datasets":
+                self.sql("""CREATE TRIGGER delete_full BEFORE DELETE ON datasets
+                            FOR EACH ROW EXECUTE FUNCTION reject_preparation()""")
+                self.api(route, 503, dict(confirm=preview["confirm"]), web)
+                self.assertEqual(len(cli(kind, "show", name)["projects"]), 2)
+                self.sql("DROP TRIGGER delete_full ON datasets")
+            self.assertTrue(cli(kind, "delete", name, "--confirm", preview["confirm"])["deleted"])
+            for p in self.api("projects", user=web)["projects"]:
+                self.assertEqual(p[attr+"_id"], "")
+                self.assertFalse(p["dataset_path" if attr == "dataset" else attr])
+        self.assertTrue(Path(moved["path"]).exists())
+        self.assertTrue(any(a.get("detached") for a in cli("storage")["assets"]))
+        clean = ("storage", "clean", moved["id"])
+        complete(cli(*clean, "--confirm", cli(*clean)["confirm"]))
+        self.assertFalse(Path(moved["path"]).exists())
+        self.assertEqual((src / "imgs/pic").read_text(encoding="utf8"), "dataset")
+        self.sql("UPDATE runners SET updated_at=now()-interval '1 minute'")
+        self.assertIsNone(self.api("preparations", user=web)["runner"])
+        monitoring.stop(proc)
+        proc = subprocess.Popen([binary, "runner", "--source", src, "--job-timeout", "1ns"], env=env,
+                                stderr=subprocess.DEVNULL)
+        self.addCleanup(monitoring.stop, proc)
+        wait_for()
+        limited = wait_for(cli("prepare", "trial")["id"])
+        self.assertEqual(limited["state"], "failed")
+        self.assertIn("--job-timeout", limited["result"]["message"])
+        cli("logout")
+        self.assertIsNone(self.api("preparations", user=web)["runner"])
+        self.assertFalse((home / "labherd/session.json").exists())
+        cli("projects", success=False)
 
     def test_project_paths(self):
         self.admin("migrate")
@@ -99,6 +423,10 @@ class WorkspaceTest(unittest.TestCase):
         data = {"name": "images", "path": "/repo/data"}
         dataset = self.api("datasets", 201, data, user)
         draft = dict(name="test", source_path="/repo", output_path="/repo/out")
+        paths = [f"/input/{i}/" + "文"*220 for i in range(16)]
+        many = self.api("projects", 201, dict(draft, name="many", input_paths=paths), user)
+        self.assertEqual(many["input_paths"], paths)
+        self.api("projects", 400, dict(draft, name="overflow", input_paths=paths+["/other"]), user)
         for output in ("/repo", "/repo/data", "/repo/data/tmp"):
             self.api("projects", 400, dict(draft, dataset_path=data["path"], output_path=output), user)
             self.api("projects", 400, dict(draft, dataset_id=dataset["id"], output_path=output), user)
@@ -251,7 +579,7 @@ class WorkspaceTest(unittest.TestCase):
             self.health("migration_required")
             self.sql(f"ALTER TABLE {table} RENAME COLUMN old_column TO {column}")
         self.health("ready")
-        for table in ("projects", "datasets", "environments", "sessions", "users"):
+        for table in ("storage_reports", "preparations", "runners", "projects", "datasets", "environments", "sessions", "users"):
             self.assertEqual(self.sql("SELECT count(*) FROM " + table), "0")
         for name in ("alice", "bob", "reader"):
             self.admin("create-user", name, "viewer" if name == "reader" else "user", creds["password"])
@@ -265,6 +593,9 @@ class WorkspaceTest(unittest.TestCase):
         self.assertEqual(self.api("session", user=alice)["user"]["username"], "alice")
         self.api("projects", 403, user=reader)
         self.api("projects", 403, {}, reader)
+        self.api("preparations", 403, user=reader)
+        self.api("runner/register", 403, {}, reader)
+        self.api("preparations", 403, {}, reader)
         self.api("projects", 403, {}, (bob[0], alice[1]))
         draft = {"name": "实验", "source_path": "/data/src", "environment": "vision",
                  "command": "python train.py", "dataset_path": "/data/images", "output_path": "/data/out"}

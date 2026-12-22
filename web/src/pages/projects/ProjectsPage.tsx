@@ -29,10 +29,12 @@ import {
   type ProjectDraft,
   type Workspace,
 } from '../../api/workspace';
+import { StoragePanel } from './StoragePanel';
+import { PreparationDialog } from './PreparationDialog';
 import { ProjectEditor } from './ProjectEditor';
 import { ResourceList } from './ResourceList';
 import type { SaveResource } from './ResourceDialog';
-import { pathConflict, withProject, withResource } from './projectConfig';
+import { pathConflict, withProject, withResource, withoutResource } from './projectConfig';
 import classes from './ProjectsPage.module.css';
 
 type Dialog =
@@ -87,6 +89,9 @@ function Projects({
   refreshSession: () => Promise<unknown>;
   revoke: (userID: string) => void;
 }) {
+  const [tab, setTab] = useState<string | null>('projects');
+  const [storageProject, setStorageProject] = useState('');
+  const [preparing, setPreparing] = useState<string | null>(null);
   const [view, setView] = useState('active');
   const [dialog, setDialog] = useState<Dialog | null>(null);
   const [isBusy, setBusy] = useState(false);
@@ -95,6 +100,7 @@ function Projects({
   const queryKey = ['projects', userID];
   const query = useQuery({
     queryKey,
+    refetchInterval: 15_000,
     enabled: !locked,
     queryFn: async ({ signal }) => {
       try {
@@ -110,6 +116,7 @@ function Projects({
   });
   const projects = query.data?.projects ?? [];
   const catalog = query.data?.catalog;
+  const selected = projects.find((p) => p.id === preparing && !p.archived);
   function handleRequestError(e: unknown) {
     if (accessDenied(e)) revoke(userID);
     if (e instanceof ApiError && (e.status === 409 || e.status === 404)) void query.refetch();
@@ -206,10 +213,31 @@ function Projects({
             </Paper>
           ) : (
             filtered.map((project) => (
-              <ProjectRow key={project.id} project={project} catalog={catalog} onOpen={setDialog} />
+              <ProjectRow
+                key={project.id}
+                project={project}
+                catalog={catalog}
+                onOpen={setDialog}
+                onStorage={() => {
+                  setStorageProject(project.id);
+                  setTab('storage');
+                }}
+                onPrepare={() => setPreparing(project.id)}
+              />
             ))
           )}
         </>
+      )}
+      {selected && (
+        <PreparationDialog
+          key={selected.id}
+          locked={locked}
+          project={selected}
+          userID={userID}
+          onClose={() => setPreparing(null)}
+          onError={handleRequestError}
+          onSave={(p) => remember((value) => withProject(value, p))}
+        />
       )}
       {dialog && dialog.kind !== 'archive' && (
         <ProjectEditor
@@ -293,18 +321,39 @@ function Projects({
       ) : !query.data || accessDenied(query.error) ? null : !catalog ? (
         projectPanel
       ) : (
-        <Tabs defaultValue="projects" keepMounted={false}>
+        <Tabs
+          value={tab}
+          onChange={(value) => {
+            setTab(value);
+            setStorageProject('');
+          }}
+          keepMounted={false}
+        >
           {!locked && (
             <Tabs.List mb="md">
               <Tabs.Tab value="projects">项目</Tabs.Tab>
               <Tabs.Tab value="environments">环境</Tabs.Tab>
               <Tabs.Tab value="datasets">数据集</Tabs.Tab>
+              <Tabs.Tab value="storage">存储</Tabs.Tab>
             </Tabs.List>
           )}
+          <Tabs.Panel value="storage">
+            {!locked && (
+              <StoragePanel
+                userID={userID}
+                projects={projects}
+                initialProject={storageProject}
+                onError={handleRequestError}
+              />
+            )}
+          </Tabs.Panel>
           <Tabs.Panel value="projects">{projectPanel}</Tabs.Panel>
           {(['environments', 'datasets'] as const).map((kind) => (
             <Tabs.Panel value={kind} key={kind}>
               <ResourceList
+                userID={userID}
+                onError={handleRequestError}
+                onDeleted={(result) => remember((value) => withoutResource(value, kind, result))}
                 kind={kind}
                 locked={locked}
                 resources={catalog[kind]}
@@ -323,10 +372,14 @@ function ProjectRow({
   project: p,
   catalog,
   onOpen,
+  onPrepare,
+  onStorage,
 }: {
   project: Project;
   catalog?: Catalog;
   onOpen: (dialog: Dialog) => void;
+  onPrepare: () => void;
+  onStorage: () => void;
 }) {
   const environment = catalog?.environments.find((item) => item.id === p.environment_id);
   const dataset = catalog?.datasets.find((item) => item.id === p.dataset_id);
@@ -355,8 +408,24 @@ function ProjectRow({
           <Text ff="monospace" size="sm" c="dimmed">
             {p.source_path}
           </Text>
+          {p.target?.node_id && (
+            <Text size="xs" c="dimmed">
+              默认目标 · {p.target.node_id} · {p.target.storage || '推荐磁盘'} ·{' '}
+              {p.target.gpu_uuid || '推荐 GPU'}
+            </Text>
+          )}
         </Stack>
         <Group gap="xs">
+          {catalog && (
+            <Button variant="default" size="xs" onClick={onStorage}>
+              查看分布
+            </Button>
+          )}
+          {!p.archived && p.target && (
+            <Button variant="light" size="xs" onClick={onPrepare}>
+              准备代码
+            </Button>
+          )}
           {!p.archived && (
             <Button
               variant="default"
@@ -388,6 +457,7 @@ function ProjectRow({
               p.environment ? p.environment + (environment ? '（关联）' : '（手填）') : '',
             ],
             ['数据集目录', p.dataset_path],
+            ['附加输入', p.input_paths?.join('\n') ?? ''],
             ['输出目录', p.output_path],
             ['启动命令', p.command],
             ['更新时间', new Date(p.updated_at).toLocaleString('zh-CN')],

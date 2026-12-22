@@ -1,10 +1,11 @@
+import type { Target } from './preparations';
 import { ApiError, requestJSON } from './client';
 
 export interface Account {
   id: string;
   username: string;
   role: 'user' | 'viewer';
-  expires_at: string;
+  expires_at: string | null;
 }
 
 export interface Session {
@@ -15,6 +16,7 @@ export interface Session {
 export interface ProjectDraft {
   name: string;
   source_path: string;
+  input_paths?: string[];
   environment: string;
   environment_id?: string;
   dataset_path: string;
@@ -26,6 +28,7 @@ export interface ProjectDraft {
 }
 
 export interface Project extends ProjectDraft {
+  target?: Target;
   id: string;
   updated_at: string;
 }
@@ -58,7 +61,7 @@ export interface Workspace {
 
 const BASE = '/api/v1/workspace/';
 
-function send<T>(route: string, method: 'POST' | 'PUT', data: unknown, userID?: string) {
+export function send<T>(route: string, method: 'POST' | 'PUT', data: unknown, userID?: string) {
   return requestJSON<T>(BASE + route, {
     method,
     mode: 'same-origin',
@@ -125,6 +128,7 @@ export function projectDraft(p: Project | null): ProjectDraft {
   return {
     name: p?.name ?? '',
     source_path: p?.source_path ?? '',
+    input_paths: p?.input_paths,
     environment_id: p?.environment_id,
     dataset_id: p?.dataset_id,
     environment: p?.environment_id ? '' : (p?.environment ?? ''),

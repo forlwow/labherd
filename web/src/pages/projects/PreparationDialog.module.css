@@ -1,0 +1,21 @@
+.wrap {
+  overflow-wrap: anywhere;
+}
+.details {
+  font-size: var(--mantine-font-size-sm);
+}
+.details summary {
+  cursor: pointer;
+  color: var(--mantine-color-dimmed);
+  padding-block: 4px;
+}
+.list {
+  padding: var(--mantine-spacing-sm);
+  white-space: pre-wrap;
+  overflow: auto;
+  max-height: 14rem;
+  margin: 0;
+  border-radius: var(--mantine-radius-sm);
+  background: var(--mantine-color-default-hover);
+  font-size: var(--mantine-font-size-xs);
+}

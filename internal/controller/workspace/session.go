@@ -15,13 +15,19 @@ import (
 
 // Session contains public account information, never credentials or session tokens.
 type Session struct {
-	ID        string    `json:"id"`
-	Username  string    `json:"username"`
-	Role      string    `json:"role"`
-	ExpiresAt time.Time `json:"expires_at"`
+	ID        string     `json:"id"`
+	Username  string     `json:"username"`
+	Role      string     `json:"role"`
+	ExpiresAt *time.Time `json:"expires_at"` // nil for sessions without an expiry.
 }
 
 var errUnauthorized = errors.New("invalid credentials or session")
+
+// Keep the existing NOT NULL column and rc.10 rollback compatible. The old
+// Controller scans time.Time directly and cannot decode PostgreSQL infinity.
+// Leave room for local offsets so older JSON encoders stay within year 9999.
+// The API exposes this sentinel as null, and the browser gets a persistent cookie.
+var persistentExpiry = time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC)
 
 // 使用不存在的账号登录时也执行一次同等成本的密码校验。
 var dummyHash = sync.OnceValues(func() ([]byte, error) {
@@ -62,7 +68,8 @@ func (s *Store) login(ctx context.Context, name, password string) (Session, stri
 			return err
 		}
 		return tx.QueryRow(ctx, `INSERT INTO sessions (user_id, token_hash, expires_at)
-		    VALUES ($1,$2,now()+interval '12 hours') RETURNING expires_at`, user.ID, digest(token)).Scan(&user.ExpiresAt)
+		    VALUES ($1,$2,CASE WHEN $3::bigint=0 THEN $4::timestamptz ELSE now()+$3*interval '1 second' END)
+		    RETURNING NULLIF(expires_at,$4)`, user.ID, digest(token), int64(s.sessionTTL/time.Second), persistentExpiry).Scan(&user.ExpiresAt)
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		err = errUnauthorized
@@ -75,9 +82,9 @@ func (s *Store) login(ctx context.Context, name, password string) (Session, stri
 
 func (s *Store) session(ctx context.Context, token string) (Session, error) {
 	var user Session
-	err := s.db.QueryRow(ctx, `SELECT u.id, u.username, u.role, s.expires_at
+	err := s.db.QueryRow(ctx, `SELECT u.id, u.username, u.role, NULLIF(s.expires_at,$2)
 	    FROM sessions s JOIN users u ON u.id=s.user_id
-	    WHERE token_hash=$1 AND expires_at>now() AND NOT u.disabled`, digest(token)).
+	    WHERE token_hash=$1 AND expires_at>now() AND NOT u.disabled`, digest(token), persistentExpiry).
 		Scan(&user.ID, &user.Username, &user.Role, &user.ExpiresAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		err = errUnauthorized

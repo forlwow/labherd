@@ -70,7 +70,7 @@ func run(output io.Writer) error {
 	}
 	if url := os.Getenv("LABHERD_DATABASE_URL"); url != "" || *action != "" {
 		var err error
-		store, err = workspace.Open(url)
+		store, err = openWorkspace(url)
 		if err != nil {
 			if *action != "" {
 				return err
@@ -119,7 +119,7 @@ func run(output io.Writer) error {
 	defer grpcSrv.Stop()
 
 	mux := http.NewServeMux()
-	mux.Handle(workspace.Prefix, workspace.Handler(store, log))
+	mux.Handle(workspace.Prefix, workspace.Handler(store, log, reg))
 	mux.Handle("/api/", api.NewHandler(reg, log))
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if store != nil {
@@ -170,13 +170,17 @@ func run(output io.Writer) error {
 	return nil
 }
 
+func openWorkspace(url string) (*workspace.Store, error) {
+	return workspace.Open(url, os.Getenv("LABHERD_SESSION_TTL"), os.Getenv("LABHERD_PREVIEW_TTL"))
+}
+
 func checkWorkspace(url string) error {
 	if url == "" {
 		fmt.Println("disabled")
 		return nil
 	}
 	status := "unavailable"
-	if store, err := workspace.Open(url); err == nil {
+	if store, err := openWorkspace(url); err == nil {
 		defer store.Close()
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()

@@ -8,19 +8,14 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/forlwow/labherd/internal/common/version"
 )
 
-const help = `labherd nodes   [--node NAME] [--free] [--model 4090] [--min-vram 20G]
-labherd doctor  (--node NAME | --all) [--storage PATH] [--purpose output] [--need 50G] [--write-test] [--gpu-test IMAGE] [--gpu N]
-
-通用参数放在子命令之后。--config 指定个人配置，--controller 指定 HTTP 地址，--json 输出 JSON。
-nodes 只读取监控。doctor 默认只读，仅访问个人配置中的目标。用子命令 --help 查看选项。
-`
-
 type options struct {
+	configPath, controller               string
 	node, model, image, storage, purpose string
 	free, all, write, json               bool
 	gpu                                  int
@@ -33,43 +28,36 @@ func Run(ctx context.Context, args []string, out, stderr io.Writer) error {
 }
 
 func run(ctx context.Context, args []string, out, stderr io.Writer, policy policies) error {
-	if len(args) == 0 || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
-		_, err := io.WriteString(out, help)
-		return err
+	if len(args) == 0 || args[0] == "help" || isHelp(args[0]) {
+		return showHelp(out, args)
 	}
 	cmd := args[0]
+	if slices.Contains(workspaceCommands, cmd) {
+		return privateRun(ctx, cmd, args[1:], out, stderr)
+	}
 	switch cmd {
 	case "-version", "--version", "version":
 		_, err := fmt.Fprintln(out, "labherd", version.Version)
 		return err
+	case "help-agent":
+		return showAgentHelp(out, args[1:])
 	case "nodes", "doctor":
 	default:
 		return fmt.Errorf("unknown command %q (see labherd --help)", cmd)
 	}
-	fs := flag.NewFlagSet("labherd "+cmd, flag.ContinueOnError)
-	fs.SetOutput(stderr)
-	path := fs.String("config", os.Getenv("LABHERD_CONFIG"), "个人配置路径，默认 ~/.config/labherd/config.yaml")
-	addr := fs.String("controller", os.Getenv("LABHERD_CONTROLLER_URL"), "Controller HTTP 地址")
-	o := options{gpu: -1}
-	fs.BoolVar(&o.json, "json", false, "输出 JSON")
-	fs.StringVar(&o.node, "node", "", "配置中的别名或节点 ID")
-	if cmd == "nodes" {
-		fs.BoolVar(&o.free, "free", false, "只显示空闲卡")
-		fs.StringVar(&o.model, "model", "", "型号包含的文字")
-		fs.Func("min-vram", "最少剩余显存，如 20G", sizeFlag(&o.minVRAM))
-	} else {
-		fs.BoolVar(&o.all, "all", false, "检查个人配置中的全部节点")
-		fs.StringVar(&o.storage, "storage", "", "仅核验所选节点配置中的一个工作目录，配合 --node 使用")
-		fs.StringVar(&o.purpose, "purpose", "", "筛选目录用途 code、dataset、environment、cache 或 output")
-		fs.Func("need", "扣除预留后单个目录至少需要的空间，如 50G", sizeFlag(&o.need))
-		fs.BoolVar(&o.write, "write-test", false, "在合格目录实测临时写入、同步、改名和清理")
-		fs.StringVar(&o.image, "gpu-test", "", "用目标机已有的可信镜像逐卡验证 GPU UUID")
-		fs.IntVar(&o.gpu, "gpu", -1, "只验证指定宿主机 GPU 序号")
-	}
+	var o options
+	fs := commandFlags(cmd, &o)
+	// Keep private environment values out of help and usage messages.
+	o.configPath = os.Getenv("LABHERD_CONFIG")
+	o.controller = os.Getenv("LABHERD_CONTROLLER_URL")
+	// The caller reports parse errors. Do not print them twice or dump flag values.
+	fs.SetOutput(io.Discard)
+	fs.Usage = func() {}
 	if err := fs.Parse(args[1:]); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
-			return nil
+			return printCommandHelp(out, cmd)
 		}
+		_, _ = fmt.Fprintf(stderr, "查看选项请运行 labherd help %s\n", cmd)
 		return err
 	}
 	if fs.NArg() != 0 {
@@ -90,12 +78,12 @@ func run(ctx context.Context, args []string, out, stderr io.Writer, policy polic
 			return errors.New("use doctor (--node NAME [--storage PATH] | --all), optionally --gpu-test IMAGE [--gpu N]")
 		}
 	}
-	cfg, err := readConfig(*path)
+	cfg, err := readConfig(o.configPath)
 	if err != nil {
 		return err
 	}
-	if *addr != "" {
-		cfg.Controller = *addr
+	if o.controller != "" {
+		cfg.Controller = o.controller
 	}
 	if err := policy.authorize(cfg.identity(), listNodes, resource{}); err != nil {
 		return err
@@ -108,6 +96,28 @@ func run(ctx context.Context, args []string, out, stderr io.Writer, policy polic
 		return err
 	}
 	return list(out, nodes, o)
+}
+
+func commandFlags(cmd string, o *options) *flag.FlagSet {
+	fs := flag.NewFlagSet("labherd "+cmd, flag.ContinueOnError)
+	fs.StringVar(&o.configPath, "config", "", "个人配置 `PATH`，默认 ~/.config/labherd/config.yaml")
+	fs.StringVar(&o.controller, "controller", "", "Controller 地址 `URL`，默认 http://127.0.0.1:8080")
+	fs.BoolVar(&o.json, "json", false, "向标准输出写入 JSON")
+	fs.StringVar(&o.node, "node", "", "节点别名或节点 ID `NAME`")
+	if cmd == "nodes" {
+		fs.BoolVar(&o.free, "free", false, "只显示空闲卡，排除低负载和状态未知的卡")
+		fs.StringVar(&o.model, "model", "", "型号包含的文字 `TEXT`，例如 4090")
+		fs.Func("min-vram", "最少剩余显存 `SIZE`，例如 20G", sizeFlag(&o.minVRAM))
+	} else {
+		fs.BoolVar(&o.all, "all", false, "检查个人配置中的全部节点，与 --node 二选一")
+		fs.StringVar(&o.storage, "storage", "", "仅核验已登记的绝对路径 `PATH`，须配合 --node")
+		fs.StringVar(&o.purpose, "purpose", "", "筛选目录用途 `USE`，可选 code、dataset、environment、cache 或 output")
+		fs.Func("need", "扣除预留后单个目录至少需要的空间 `SIZE`，例如 50G", sizeFlag(&o.need))
+		fs.BoolVar(&o.write, "write-test", false, "在合格目录临时写入 4 KiB，改名、读回并清理")
+		fs.StringVar(&o.image, "gpu-test", "", "用目标机已有的可信镜像 `IMAGE`启动临时容器，逐卡验证 GPU UUID")
+		fs.IntVar(&o.gpu, "gpu", -1, "只验证指定宿主机 GPU 序号 `N`，须配合 --gpu-test")
+	}
+	return fs
 }
 
 func sizeFlag(dst *uint64) func(string) error {

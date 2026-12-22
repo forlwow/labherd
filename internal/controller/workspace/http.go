@@ -9,8 +9,11 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
+
+	"github.com/forlwow/labherd/internal/controller/registry"
 )
 
 // Prefix is isolated from public monitoring endpoints and scopes the session cookie.
@@ -19,6 +22,7 @@ const Prefix = "/api/v1/workspace/"
 const cookieName = "labherd_session"
 
 type handler struct {
+	nodes *registry.Registry
 	store *Store
 	log   *slog.Logger
 	slots chan struct{}
@@ -28,8 +32,8 @@ type handler struct {
 }
 
 // Handler serves the private API. A nil store explicitly advertises monitoring-only mode.
-func Handler(store *Store, log *slog.Logger) http.Handler {
-	h := &handler{store: store, log: log, slots: make(chan struct{}, 2)}
+func Handler(store *Store, log *slog.Logger, nodes *registry.Registry) http.Handler {
+	h := &handler{store: store, log: log, nodes: nodes, slots: make(chan struct{}, 2)}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET "+Prefix+"session", h.current)
 	mux.HandleFunc("POST "+Prefix+"login", h.login)
@@ -41,7 +45,17 @@ func Handler(store *Store, log *slog.Logger) http.Handler {
 		mux.HandleFunc("PUT "+Prefix+collection+"/{id}", private)
 	}
 	register("projects", h.projects)
+	mux.HandleFunc("GET "+Prefix+"storage", h.personal(h.storage))
+	mux.HandleFunc("POST "+Prefix+"storage", h.personal(h.storage))
+	mux.HandleFunc("POST "+Prefix+"runner/register", h.personal(h.registerRunner))
+	mux.HandleFunc("POST "+Prefix+"runner/poll", h.personal(h.poll))
+	mux.HandleFunc("GET "+Prefix+"preparations", h.personal(h.preparations))
+	mux.HandleFunc("POST "+Prefix+"preparations", h.personal(h.submit))
+	mux.HandleFunc("PUT "+Prefix+"targets/{id}", h.personal(h.target))
 	for _, kind := range []resourceKind{environments, datasets} {
+		mux.HandleFunc("POST "+Prefix+string(kind)+"/{id}/delete", h.personal(func(w http.ResponseWriter, r *http.Request, uid string) {
+			h.deleteResource(w, r, uid, kind)
+		}))
 		register(string(kind), func(w http.ResponseWriter, r *http.Request, userID string) {
 			h.resources(w, r, userID, kind)
 		})
@@ -64,7 +78,15 @@ func Handler(store *Store, log *slog.Logger) http.Handler {
 				fail(w, http.StatusUnsupportedMediaType, "需要 JSON 请求")
 				return
 			}
-			r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
+			limit := int64(16 << 10)
+			if r.URL.Path == Prefix+"projects" || strings.HasPrefix(r.URL.Path, Prefix+"projects/") {
+				// Up to 16 extra paths, each up to 1024 Unicode characters.
+				limit = 256 << 10
+			}
+			if r.URL.Path == Prefix+"runner/poll" || r.URL.Path == Prefix+"runner/register" {
+				limit = 4 << 20
+			}
+			r.Body = http.MaxBytesReader(w, r.Body, limit)
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 		defer cancel()
@@ -102,14 +124,21 @@ func sessionToken(r *http.Request) string {
 	return cookies[0].Value
 }
 
-func setCookie(w http.ResponseWriter, r *http.Request, value string) {
+func setCookie(w http.ResponseWriter, r *http.Request, value string, ttl time.Duration) {
 	// #nosec G124 -- ADR 0011 permits plain HTTP on the trusted LAN. TLS requests always set Secure.
 	c := &http.Cookie{
 		Name: cookieName, Value: value, Path: Prefix, HttpOnly: true,
-		SameSite: http.SameSiteStrictMode, Secure: r.TLS != nil, MaxAge: 12 * 60 * 60,
+		SameSite: http.SameSiteStrictMode, Secure: r.TLS != nil,
 	}
-	if value == "" {
+	switch {
+	case value == "":
 		c.MaxAge = -1
+	case ttl > 0:
+		c.MaxAge = int(ttl / time.Second)
+	default:
+		// Omitting both attributes would discard the login on browser exit.
+		// Browsers can still cap how long they retain a persistent cookie.
+		c.Expires = persistentExpiry
 	}
 	http.SetCookie(w, c)
 }
@@ -183,7 +212,7 @@ func (h *handler) login(w http.ResponseWriter, r *http.Request) {
 		h.unavailable(w, err)
 		return
 	}
-	setCookie(w, r, token)
+	setCookie(w, r, token, h.store.sessionTTL)
 	respond(w, http.StatusOK, sessionView{Enabled: true, User: &user})
 }
 
@@ -194,7 +223,7 @@ func (h *handler) logout(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	setCookie(w, r, "")
+	setCookie(w, r, "", 0)
 	respond(w, http.StatusOK, sessionView{Enabled: true})
 }
 

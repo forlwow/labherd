@@ -43,6 +43,7 @@ type storage struct {
 	Path      string   `json:"path"`
 	Mount     string   `json:"mount"`
 	Device    *uint64  `json:"device,omitempty"`
+	MountID   string   `json:"mount_id,omitempty"`
 	Available *uint64  `json:"available_bytes,omitempty"`
 	Reserve   uint64   `json:"reserve_bytes"`
 	Usable    uint64   `json:"usable_bytes"`

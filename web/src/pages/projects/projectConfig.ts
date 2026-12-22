@@ -1,3 +1,4 @@
+import type { Deletion } from '../../api/storage';
 import {
   projectDraft,
   type Catalog,
@@ -68,6 +69,40 @@ export function withResource(workspace: Workspace, kind: ResourceKind, item: Res
       if (kind === 'datasets' && project.dataset_id === item.id)
         return { ...project, dataset_path: item.path ?? '' };
       return project;
+    }),
+  };
+}
+
+export function withoutResource(
+  workspace: Workspace,
+  kind: ResourceKind,
+  result: Deletion,
+): Workspace {
+  const { catalog } = workspace;
+  if (!catalog || !result.deleted) return workspace;
+  const id = result.resource.id;
+  const use = kind === 'datasets' ? 'dataset' : 'environment';
+  const revisions = new Map(result.projects.map((p) => [p.id, p.revision]));
+  return {
+    catalog: { ...catalog, [kind]: catalog[kind].filter((r) => r.id !== id) },
+    projects: workspace.projects.map((project) => {
+      if ((use === 'dataset' ? project.dataset_id : project.environment_id) !== id) return project;
+      const updated = { ...project };
+      // Never give an older, possibly incomplete draft a newer revision.
+      if (revisions.get(project.id) === project.revision) updated.revision++;
+      if (use === 'dataset') {
+        updated.dataset_id = '';
+        updated.dataset_path = '';
+      } else {
+        updated.environment_id = '';
+        updated.environment = '';
+      }
+      if (project.target?.paths) {
+        const paths = { ...project.target.paths };
+        delete paths[use];
+        updated.target = { ...project.target, paths };
+      }
+      return updated;
     }),
   };
 }
