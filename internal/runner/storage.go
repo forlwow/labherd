@@ -36,4 +36,6 @@ type StorageWork struct {
 	Owner  string    `json:"owner"`
 	Assets []Asset   `json:"assets,omitempty"`
 	From   *Location `json:"from,omitempty"`
+	// Confirmation binds the queued operation to its source and referencing projects.
+	Confirmation string `json:"confirmation,omitempty"`
 }

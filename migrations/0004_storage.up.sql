@@ -4,5 +4,6 @@ ALTER TABLE preparations ALTER COLUMN project_id DROP NOT NULL;
 CREATE TABLE storage_reports (
     user_id uuid PRIMARY KEY REFERENCES users ON DELETE CASCADE,
     report jsonb NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
     updated_at timestamptz NOT NULL DEFAULT now()
 );

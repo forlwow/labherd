@@ -146,6 +146,8 @@ labherd jobs --json
 
 ### 项目忽略规则
 
+同步前请更新开发机上的个人 CLI 并重启 Runner。旧版 Runner 不识别 `.labherdignore`，新版 Controller 只允许它检查环境，代码预览、同步和存储操作需要新版 Runner。
+
 在源码根目录放置 UTF-8 编码的 `.labherdignore`，最多 64 KiB。每行一条排除规则。空行和以 `#` 开头的行跳过。不带路径分隔符的模式匹配任意层的文件名或目录名，含路径或以 `/` 开头时按项目相对路径匹配。末尾 `/` 可省略。使用区分大小写的 `fnmatch` 模式，`*` 在相对路径中可跨目录。匹配到目录就跳过整棵子树。不支持 `!` 反选或 `..`。忽略文件本身不上传。
 
 ```text
@@ -189,7 +191,7 @@ labherd storage list --json
 
 `scan` 返回任务 ID。等 `jobs` 中的任务结束后，查看 `storage list`。`assets[].projects` 给出关联项目，`locations[]` 按 `kind` 和 `asset_id` 对应资源，显示节点、挂载点、路径、逻辑字节数、文件数和位置 ID。没有 `copy_id` 表示只读原件。源码原件仅确认位置，大小在同步预览中计算。记录来自最近一次盘点或同步，`errors` 和 `unverified` 表示检查失败，已知的旧位置需重新核实。Runner 离线时仍可查询已保存的记录。
 
-以下操作各自独立。用实际的 `locations[].id` 替换 `LOCATION`。先不带 `--confirm` 执行，核对本人需要的来源、目标及受影响项目后，用相同命令追加 `--confirm TOKEN`，将 `TOKEN` 换成对应预览的 `confirm`。每次仅提交一个任务，完成后查看更新过的清单。
+以下操作各自独立。用实际的 `locations[].id` 替换 `LOCATION`。先不带 `--confirm` 执行，核对本人需要的来源、目标及受影响项目后，用相同命令追加 `--confirm TOKEN`，将 `TOKEN` 换成对应预览的 `confirm`。每次仅提交一个任务，完成后查看更新过的清单。任务领取时再次核对来源和关联项目，排队期间有变化须重新预览。传输前先复核来源，清理时将副本移到同盘隔离目录并复核目录身份和文件清单。如发现替换或变动，操作会中止，保留隔离目录供核查。
 
 ```bash
 labherd storage copy LOCATION --node train --disk /mnt/large

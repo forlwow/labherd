@@ -94,7 +94,7 @@ func readReport(ctx context.Context, tx pgx.Tx, uid string) (runner.Report, *tim
 }
 
 // A failed node check cannot establish that any old copy disappeared.
-func saveReport(ctx context.Context, tx pgx.Tx, uid string, rep *runner.Report) error {
+func saveReport(ctx context.Context, tx pgx.Tx, uid string, rep *runner.Report, removed *runner.Location) error {
 	old, _, err := readReport(ctx, tx, uid)
 	if err != nil {
 		return err
@@ -124,6 +124,11 @@ func saveReport(ctx context.Context, tx pgx.Tx, uid string, rep *runner.Report) 
 		known[fingerprint(loc.Node, loc.Path, loc.ID)] = true
 	}
 	for _, loc := range old.Locations {
+		// An unrelated failure on the same host must not resurrect a copy
+		// whose removal the Runner has positively acknowledged.
+		if removed != nil && *removed == loc {
+			continue
+		}
 		if rep.Errors[loc.Node] != "" && !known[fingerprint(loc.Node, loc.Path, loc.ID)] {
 			loc.Unverified = true
 			rep.Locations = append(rep.Locations, loc)
@@ -134,7 +139,7 @@ func saveReport(ctx context.Context, tx pgx.Tx, uid string, rep *runner.Report) 
 	return err
 }
 
-func (v *storageView) load(ctx context.Context, tx pgx.Tx, uid string) error {
+func (v *storageView) loadInventory(ctx context.Context, tx pgx.Tx, uid string) error {
 	var err error
 	v.Assets, err = catalogAssets(ctx, tx, uid)
 	if err != nil {
@@ -160,10 +165,17 @@ func (v *storageView) load(ctx context.Context, tx pgx.Tx, uid string) error {
 			v.Assets = append(v.Assets, a)
 			known[loc.Kind+loc.ID] = a
 		}
-		if loc.Copy == "" && a.Source != loc.Source {
+		if loc.Copy == "" && (a.Detached || a.Source != loc.Source) {
 			continue
 		}
 		v.Locations = append(v.Locations, observation{loc, fingerprint(loc.Node, loc.Path, loc.Kind, loc.ID)[:24]})
+	}
+	return nil
+}
+
+func (v *storageView) load(ctx context.Context, tx pgx.Tx, uid string) error {
+	if err := v.loadInventory(ctx, tx, uid); err != nil {
+		return err
 	}
 	j, err := scanJob(tx.QueryRow(ctx, "SELECT "+jobFields+" FROM preparations WHERE user_id=$1 AND project_id IS NULL ORDER BY sequence_no DESC LIMIT 1", uid))
 	if err == nil {
@@ -259,10 +271,35 @@ func (v *storageView) plan(req storageRequest, uid, rid string) (runner.Work, *s
 			return work, plan, nil
 		}
 		if key == req.Confirm {
+			data.Confirmation = key
 			return work, nil, nil
 		}
 	}
 	return work, nil, errPreview
+}
+
+// Rebuild the work at claim time. Changes to other projects only refresh
+// the inventory. Changes to the confirmed source or its references cancel it.
+func claimStorage(ctx context.Context, tx pgx.Tx, uid, rid string, inv *runner.Registration, work runner.Work) (runner.Work, error) {
+	v := storageView{Runner: inv}
+	if err := v.loadInventory(ctx, tx, uid); err != nil {
+		return runner.Work{}, err
+	}
+	req := storageRequest{Action: work.Action, Node: work.Target.Node, Root: work.Target.Storage}
+	if work.Action != "scan" {
+		from := work.StorageWork.From
+		if from == nil || work.StorageWork.Confirmation == "" {
+			return runner.Work{}, errPreview
+		}
+		req.ID = fingerprint(from.Node, from.Path, from.Kind, from.ID)[:24]
+		req.Confirm = work.StorageWork.Confirmation
+	}
+	resolved, _, err := v.plan(req, uid, rid)
+	if err != nil {
+		return runner.Work{}, err
+	}
+	resolved.StorageWork.Confirmation = ""
+	return resolved, nil
 }
 
 func (h *handler) storage(w http.ResponseWriter, r *http.Request, uid string) {

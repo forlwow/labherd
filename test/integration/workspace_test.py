@@ -134,6 +134,12 @@ esac
         project = self.api("projects", 201, dict(name="trial", source_path="/source"), user)
         req = dict(action="preview", project_id=project["id"], revision=project["revision"],
                    target=dict(node_id="check", storage="/target"))
+        # A legacy Runner ignores .labherdignore even with no extra inputs.
+        self.api("preparations", 409, req, user)
+        self.api("preparations", 409, dict(req, action="sync", preview_id=project["id"]), user)
+        self.api("preparations", 201, dict(req, action="check"), user)
+        self.api("runner/poll", data={"stop": True}, user=user, runner_key=key)
+        self.api("runner/register", 201, dict(name="example", nodes=[node], storage_ops=True), user, runner_key=key)
         job = self.api("preparations", 201, req, user)
         self.api("runner/poll", data={}, user=user, runner_key=key)
         self.api("runner/poll", data=dict(id=job["id"], result=dict(storage="/target", digest="digest")),
@@ -147,6 +153,53 @@ esac
         self.assertIsNone(self.api("session", user=user)["user"])
         self.api("runner/poll", 401, {}, user, runner_key=key)
         self.api("projects", 401, user=user)
+
+    def test_storage_claim(self):
+        self.admin("migrate")
+        password = secrets.token_hex(16)
+        self.admin("create-user", "owner", password=password)
+        user = self.api("login", data=dict(username="owner", password=password))
+        key = secrets.token_urlsafe(32)
+        nodes = [dict(node_id="a", alias="a", storage=[dict(mount="/", path="/disk")]),
+                 dict(node_id="b", alias="b", storage=[])]
+        self.api("runner/register", 201, dict(name="storage", nodes=nodes, storage_ops=True), user, runner_key=key)
+        dataset = self.api("datasets", 201, dict(name="images", path="/data"), user)
+        asset = dict(kind="dataset", asset_id=dataset["id"], name="images", source="/data", mount="/",
+                     version="v1", bytes=10, files=1)
+        origin = dict(asset, node_id="b", path="/data", root="")
+        copy = dict(asset, node_id="a", path="/disk/copy", root="/disk", copy_id="one")
+        other = dict(copy, path="/disk/other", copy_id="two")
+
+        def poll(**body):
+            return self.api("runner/poll", data=body, user=user, runner_key=key)["job"]
+
+        def scan(locations):
+            self.api("storage", 201, dict(action="scan"), user)
+            poll(id=poll()["id"], result=dict(inventory=dict(locations=locations)))
+            return self.api("storage", user=user)["locations"]
+
+        def queue_clean():
+            params = dict(action="clean", id=location_id)
+            preview = self.api("storage", data=params, user=user)
+            return self.api("storage", 201, dict(params, confirm=preview["confirm"]), user)
+
+        location_id = scan([copy, other, origin])[0]["id"]
+        queue_clean()
+        self.api("projects", 201, dict(name="new", source_path="/src", dataset_id=dataset["id"]), user)
+        self.assertIsNone(poll())
+        self.assertEqual(self.api("storage", user=user)["last_job"]["state"], "failed")
+        job = queue_clean()
+        self.assertEqual(poll()["id"], job["id"])
+        poll(id=job["id"], result=dict(inventory=dict(locations=[origin], errors={"a": "one disk offline"})))
+        kept = [loc for loc in self.api("storage", user=user)["locations"] if loc.get("copy_id")]
+        self.assertEqual([loc["copy_id"] for loc in kept], ["two"])
+        self.assertTrue(kept[0]["unverified"])
+        scan([copy, origin])
+        route = "datasets/" + dataset["id"] + "/delete"
+        preview = self.api(route, data={}, user=user)
+        self.api(route, data=dict(confirm=preview["confirm"]), user=user)
+        for locations in (self.api("storage", user=user)["locations"], scan([origin, copy])):
+            self.assertEqual([loc.get("copy_id") for loc in locations], ["one"])
 
     def test_runner(self):
         self.admin("migrate")

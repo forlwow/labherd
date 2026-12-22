@@ -29,6 +29,8 @@ func (h *handler) runnerError(w http.ResponseWriter, err error) {
 		fail(w, 409, "已有运行中的实例或任务，请稍后重试")
 	case errors.Is(err, errOffline):
 		fail(w, 409, "个人 Runner 离线，请在开发机启动 labherd runner")
+	case errors.Is(err, errLegacy):
+		fail(w, 409, "请升级个人 Runner 后重新连接，旧版无法应用完整的代码排除规则")
 	case errors.Is(err, errTarget):
 		fail(w, 400, "请检查节点、GPU 和 Runner 已授权的磁盘用途")
 	case errors.Is(err, errStale):
@@ -172,17 +174,22 @@ func (h *handler) poll(w http.ResponseWriter, r *http.Request, uid string) {
 			}
 			rep := p.Result.Inventory
 			p.Result.Inventory = nil
-			tag, err := tx.Exec(ctx, `UPDATE preparations SET state=$4,result=$5,updated_at=now(),request=request #- '{storage_work,assets}'
-                WHERE id=$1 AND user_id=$2 AND runner_id=$3 AND state='running'`, p.ID, uid, rid, state, p.Result)
-			if err != nil {
-				return err
-			}
-			if tag.RowsAffected() == 0 {
+			var work runner.Work
+			err = tx.QueryRow(ctx, `UPDATE preparations SET state=$4,result=$5,updated_at=now(),request=request #- '{storage_work,assets}'
+                WHERE id=$1 AND user_id=$2 AND runner_id=$3 AND state='running' RETURNING request`, p.ID, uid, rid, state, p.Result).Scan(&work)
+			if errors.Is(err, pgx.ErrNoRows) {
 				// A response can be lost after commit. Only acknowledge this worker's own completed job.
 				return tx.QueryRow(ctx, "SELECT id FROM preparations WHERE id=$1 AND user_id=$2 AND runner_id=$3 AND state=$4", p.ID, uid, rid, state).Scan(&p.ID)
 			}
+			if err != nil {
+				return err
+			}
 			if rep != nil {
-				return saveReport(ctx, tx, uid, rep)
+				var removed *runner.Location
+				if !p.Failed && work.StorageWork != nil && (work.Action == "clean" || work.Action == "move") {
+					removed = work.StorageWork.From
+				}
+				return saveReport(ctx, tx, uid, rep, removed)
 			}
 			return nil
 		}
@@ -194,7 +201,24 @@ func (h *handler) poll(w http.ResponseWriter, r *http.Request, uid string) {
 		if err != nil {
 			return err
 		}
+		var inv runner.Registration
+		if err = tx.QueryRow(ctx, "SELECT inventory FROM runners WHERE user_id=$1 AND id=$2", uid, rid).Scan(&inv); err != nil {
+			return err
+		}
+		if j.Request.Action != "check" && !inv.StorageOps {
+			_, err = tx.Exec(ctx, `UPDATE preparations SET state='failed',updated_at=now(),result='{"message":"请升级个人 Runner 后重新连接"}' WHERE id=$1`, j.ID)
+			return err
+		}
 		if j.Request.StorageWork != nil {
+			j.Request, err = claimStorage(ctx, tx, uid, rid, &inv, j.Request)
+			if errors.Is(err, errPreview) || errors.Is(err, errTarget) {
+				_, err = tx.Exec(ctx, `UPDATE preparations SET state='failed',updated_at=now(),request=request #- '{storage_work,assets}',
+					result='{"message":"位置或关联项目已变化，请重新盘点并确认"}' WHERE id=$1`, j.ID)
+				return err
+			}
+			if err != nil {
+				return err
+			}
 			job = &j
 			return nil
 		}
@@ -331,8 +355,8 @@ func (h *handler) submit(w http.ResponseWriter, r *http.Request, uid string) {
 		if p.Archived || p.Revision != req.Revision {
 			return errStale
 		}
-		if len(p.Inputs) > 0 && !inv.StorageOps {
-			return errTarget
+		if req.Action != "check" && !inv.StorageOps {
+			return errLegacy
 		}
 		work := runner.Work{Request: req, ProjectName: p.Name, Inputs: p.Inputs, Source: p.SourcePath, Dataset: p.DatasetPath, Output: p.OutputPath}
 		if req.Action == "sync" {
