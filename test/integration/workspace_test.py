@@ -285,28 +285,48 @@ esac
         self.assertEqual(p["dataset_path"], str(src / "imgs"))
         self.assertEqual(self.api("projects", user=other)["projects"], [])
         cli("prepare", "trial", "--node", "gpu", success=False)
-        # Keep a real local rsync in flight for a heartbeat without allocating a large dataset.
+        # Transfer the small file with real rsync, then hold the second file
+        # until both clients observe the same heartbeat. No wall-clock rate assumptions.
         real_rsync = shutil.which("rsync")
         self.assertIsNotNone(real_rsync)
-        slow_rsync = self.smi.parent / "rsync"
-        slow_rsync.write_text(f'#!/bin/sh\nexec {shlex.quote(real_rsync)} --bwlimit=128 "$@"\n', encoding="utf8")
-        slow_rsync.chmod(0o700)
+        resume = home / "resume"
+        staged_rsync = self.smi.parent / "rsync"
+        staged_rsync.write_text(f"""#!/bin/sh
+set -eu
+case " $* " in
+  *" --info=progress2,name0 "*)
+    {shlex.quote(real_rsync)} --max-size=512 "$@"
+    remaining=200
+    while [ ! -f {shlex.quote(str(resume))} ]; do
+      [ "$remaining" -gt 0 ] || exit 1
+      sleep 0.1
+      remaining=$((remaining - 1))
+    done
+    ;;
+esac
+exec {shlex.quote(real_rsync)} "$@"
+""", encoding="utf8")
+        staged_rsync.chmod(0o700)
         proc = subprocess.Popen([binary, "runner", "--source", src], env=env, stderr=subprocess.DEVNULL)
         self.addCleanup(monitoring.stop, proc)
 
         def wait_for(job=None, on_progress=None):
+            last = None
             for _ in range(150 if on_progress else 90):
                 self.assertIsNone(proc.poll())
                 data = self.api("preparations", user=web)
                 if not job and data["runner"]:
                     return data
                 for item in data["jobs"]:
-                    if item["id"] == job and on_progress and "progress" in item:
+                    if item["id"] != job:
+                        continue
+                    last = (item["state"], item.get("progress"))
+                    if on_progress and "progress" in item:
                         on_progress(item)
-                    if item["id"] == job and item["state"] in ("done", "failed"):
+                    if item["state"] in ("done", "failed"):
                         return item
                 time.sleep(0.15)
-            self.fail("runner timeout")
+            self.fail(f"runner timeout, last state and progress: {last}")
 
         self.assertEqual(wait_for()["runner"]["nodes"][0]["alias"], "gpu")
         self.assertIsNone(self.api("preparations", user=other)["runner"])
@@ -336,7 +356,7 @@ esac
         stale = cli("prepare", "trial", "--sync", preview["id"])
         self.assertEqual(wait_for(stale["id"])["state"], "failed")
         self.assertFalse(dst.exists())
-        (src / "weights.bin").write_bytes(bytes(1024 * 1024))
+        (src / "weights.bin").write_bytes(bytes(1024))
         preview = cli("prepare", "trial")
         self.assertEqual(wait_for(preview["id"])["state"], "done")
         # Ordering must not depend on wall-clock corrections between preview and sync.
@@ -345,22 +365,23 @@ esac
         seen = []
 
         def progress(item):
-            if not seen and item["progress"]["stage"] == "transfer":
+            if not seen and item["progress"]["stage"] == "transfer" and item["progress"]["bytes"]:
                 self.assertEqual(item["state"], "running")
                 self.assertNotIn("result", item)
                 seen.append(item["progress"])
                 self.assertEqual(cli("jobs")["jobs"][0]["progress"], seen[0])
                 self.assertEqual(self.api("preparations?latest=1", user=other)["jobs"], [])
+                resume.touch()
 
         result = wait_for(job["id"], progress)
         self.assertEqual(result["state"], "done", result)
         self.assertTrue(seen)
-        self.assertGreater(seen[0]["bytes"], 0)
-        self.assertLess(seen[0]["bytes"], seen[0]["total_bytes"])
-        self.assertEqual(seen[0]["total_bytes"], 1024 * 1024 + len("updated"))
+        self.assertEqual(seen[0]["bytes"], len("updated"))
+        self.assertEqual(seen[0]["total_bytes"], 1024 + len("updated"))
         self.assertNotIn("progress", result)
         snapshot = Path(result["result"]["snapshot"])
         self.assertEqual((snapshot / "model.py").read_text(encoding="utf8"), "updated")
+        self.assertEqual((snapshot / "weights.bin").read_bytes(), bytes(1024))
         self.assertEqual(cli("jobs")["jobs"][0]["id"], job["id"])
         inventory = cli("storage", "list")
         self.assertEqual(len(inventory["locations"]), 1)
