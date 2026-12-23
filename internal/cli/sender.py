@@ -94,12 +94,17 @@ def send_files(ssh, req, stage, previous, total):
         with subprocess.Popen([*args, "--", stage + "/", dest], stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, text=True, errors="replace") as proc:
             for line in proc.stdout:
-                match = re.match(r"\s*(\d+)\s+\d+%", line)
-                if match and last < int(match[1]) <= total:
-                    last = int(match[1])
+                match = re.match(r"\s*(\d+(?:,\d{3})*)\s+\d+%", line)
+                if match and last < (done := int(match[1].replace(",", ""))) < total:
+                    last = done
                     progress("transfer", last, total)
             if proc.wait():
                 raise subprocess.CalledProcessError(proc.returncode, "rsync")
+        # Progress lines are optional, and the last one can precede an I/O
+        # error. Only a successful exit completes the transfer. The receiver
+        # still verifies the snapshot before publishing it.
+        if total:
+            progress("transfer", total, total)
 
     if ssh:
         args.extend(["-e", shlex.join(SSH), "--rsync-path=" + remote_cmd(req, True)])

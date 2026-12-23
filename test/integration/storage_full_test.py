@@ -34,6 +34,30 @@ def replica_receiver():
     return receiver
 
 
+class TransferProgressTest(unittest.TestCase):
+    def test_rsync_exit_decides_completion(self):
+        sender = replica_receiver()
+        source = Path(__file__).resolve().parents[2] / "internal/cli/sender.py"
+        exec(compile(source.read_text(encoding="utf8"), "sender.py", "exec"), sender)
+        sender["receive"] = mock.Mock()
+        for lines, status, expected in [
+            ([], 0, [0, 4096]),
+            ([" 1,024 25%", " 4096 100%"], 0, [0, 1024, 4096]),
+            ([" 1024 25%", " 4096 100%"], 23, [0, 1024]),
+        ]:
+            with self.subTest(status=status, lines=lines), mock.patch.object(subprocess, "Popen") as popen:
+                child = popen.return_value.__enter__.return_value
+                child.stdout, child.returncode = lines, status
+                child.wait.return_value = status
+                sender["progress"] = report = mock.Mock()
+                if status:
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        sender["send_files"]("", {}, "/stage", "", 4096)
+                else:
+                    sender["send_files"]("", {}, "/stage", "", 4096)
+                self.assertEqual(report.call_args_list, [mock.call("transfer", n, 4096) for n in expected])
+
+
 class ReplicaConsistencyTest(unittest.TestCase):
     def setUp(self):
         self.receiver = replica_receiver()
