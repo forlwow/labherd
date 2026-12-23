@@ -15,9 +15,10 @@ import (
 	"github.com/forlwow/labherd/internal/runner"
 )
 
-var workspaceCommands = []string{"login", "logout", "projects", "envs", "datasets", "runner", "prepare", "jobs", "target", "storage", "run", "runs", "status", "cancel"}
+var workspaceCommands = []string{"login", "logout", "projects", "envs", "datasets", "runner", "prepare", "jobs", "target", "storage", "run", "runs", "status", "cancel", "logs", "files", "stat", "head", "cat", "tail", "pull", "clean", "results", "notifications", "annotate", "rerun"}
 
 type privateOptions struct {
+	resultOptions
 	config, controller, user, name, node, disk, gpu, sync, confirm string
 	json, check, execute, hold, dryRun                             bool
 	sources, inputs, argv                                          []string
@@ -34,6 +35,7 @@ func privateFlags(cmd string, o *privateOptions) *flag.FlagSet {
 	if cmd != "runner" {
 		fs.BoolVar(&o.json, "json", false, "输出 JSON")
 	}
+	resultFlags(fs, cmd, o)
 	switch cmd {
 	case "login":
 		fs.StringVar(&o.user, "user", "", "网页用户名 `NAME`，密码从终端或标准输入读取")
@@ -46,15 +48,17 @@ func privateFlags(cmd string, o *privateOptions) *flag.FlagSet {
 		fs.StringVar(&o.node, "node", "", "目标节点 ID 或别名 `NAME`")
 		fs.StringVar(&o.disk, "disk", "", "目标目录或唯一挂载点 `PATH`")
 		fs.StringVar(&o.confirm, "confirm", "", "核对预览后确认该操作 `TOKEN`")
-	case "run", "prepare", "target":
-		if cmd == "run" {
+	case "run", "rerun", "prepare", "target":
+		if cmd == "run" || cmd == "rerun" {
 			fs.BoolVar(&o.hold, "hold", false, "准备时临时占用所选卡显存，GPU 验证前释放")
 			fs.BoolVar(&o.dryRun, "dry-run", false, "仅生成只读预览，不启动或占卡")
-			fs.StringVar(&o.confirm, "confirm", "", "确认预览并启动实验，沿用预览的全部选项 `ID`")
+			if cmd == "run" {
+				fs.StringVar(&o.confirm, "confirm", "", "确认预览并启动实验，沿用预览的全部选项 `ID`")
+			}
 		}
 		fs.StringVar(&o.node, "node", "", "节点 ID 或别名 `NAME`")
 		suffix := "，auto 推荐"
-		if cmd == "run" {
+		if cmd == "run" || cmd == "rerun" {
 			suffix = "，须指定或已有明确默认值"
 		}
 		fs.StringVar(&o.disk, "disk", "", "已登记的代码目录或唯一挂载点 `PATH`"+suffix)
@@ -104,7 +108,7 @@ func privateRun(ctx context.Context, cmd string, args []string, out, stderr io.W
 	var o privateOptions
 	fs := privateFlags(cmd, &o)
 	o.controller, o.config = os.Getenv("LABHERD_CONTROLLER_URL"), os.Getenv("LABHERD_CONFIG")
-	if cmd == "run" {
+	if cmd == "run" || cmd == "rerun" {
 		if i := slices.Index(args, "--"); i >= 0 {
 			if i+1 == len(args) {
 				return errors.New("-- 后请给出完整的启动命令")
@@ -133,10 +137,13 @@ func privateRun(ctx context.Context, cmd string, args []string, out, stderr io.W
 	if empty != "" {
 		return fmt.Errorf("--%s 不能为空", empty)
 	}
+	if cmd == "runner" && (o.readSlots < 1 || o.readSlots > 16 || o.writeSlots < 1 || o.writeSlots > 2) {
+		return errors.New("读取并发应为 1 到 16，取回并发应为 1 到 2")
+	}
 	if o.jobTimeout < 0 {
 		return errors.New("--job-timeout 不能为负数")
 	}
-	if len(pos) > 0 && !slices.Contains([]string{"projects", "envs", "datasets", "target", "prepare", "storage", "run", "status", "cancel"}, cmd) {
+	if len(pos) > 0 && slices.Contains([]string{"login", "logout", "jobs", "runner", "runs"}, cmd) {
 		return fmt.Errorf("unexpected argument %q", pos[0])
 	}
 	cfg, err := readConfig(o.config)
@@ -163,7 +170,18 @@ func privateRun(ctx context.Context, cmd string, args []string, out, stderr io.W
 		value = map[string]string{"message": "已退出"}
 	case "runner":
 		return startRunner(ctx, c, cfg, o, stderr)
-	case "runs", "status", "cancel":
+	case "logs", "files", "stat", "head", "cat", "tail", "pull", "clean", "results", "notifications":
+		return c.resultsCommand(ctx, cmd, pos, o, out, stderr)
+	case "annotate":
+		value, err = c.annotate(ctx, pos, o)
+	case "rerun":
+		value, err = c.rerun(ctx, cfg, pos, o, stderr)
+	case "runs":
+		value, err = c.history(ctx, cfg, o)
+	case "status", "cancel":
+		if o.watch {
+			return c.watchRun(ctx, pos, o, out, stderr)
+		}
 		value, err = c.queryRuns(ctx, cmd, pos)
 	case "run":
 		value, err = c.submitRun(ctx, cfg, pos, o, stderr)
@@ -187,7 +205,7 @@ func privateRun(ctx context.Context, cmd string, args []string, out, stderr io.W
 	if err != nil {
 		return err
 	}
-	if v, ok := value.(runner.Run); ok && cmd == "run" && (v.State == "failed" || v.State == "canceled") {
+	if v, ok := value.(runner.Run); ok && (cmd == "run" || cmd == "rerun") && (v.State == "failed" || v.State == "canceled") {
 		if o.json {
 			if err = json.NewEncoder(out).Encode(v); err != nil {
 				return err
@@ -207,11 +225,21 @@ func privateRun(ctx context.Context, cmd string, args []string, out, stderr io.W
 				return err
 			}
 			for _, r := range v.Runs {
-				if _, err = fmt.Fprintf(out, "%s  %-12s  %s  %s  %s\n", r.ID, safe(r.State), safe(r.Work.ProjectName), safe(r.Work.Target.Node), safe(r.Message)); err != nil {
+				message := r.Message
+				if r.ExitCode != nil {
+					message = fmt.Sprintf("退出码 %d  %s", *r.ExitCode, message)
+				}
+				if r.Diagnosis != nil {
+					message += "  " + r.Diagnosis.Summary
+				}
+				if _, err = fmt.Fprintf(out, "%s  %-12s  %s  %s  %s\n", safe(r.ID), safe(r.State), safe(runTitle(r)), safe(r.Work.Target.Node), safe(message)); err != nil {
 					return err
 				}
 			}
-			return nil
+			if v.More {
+				_, err = fmt.Fprintf(stderr, "继续查询请加 --offset %d\n", o.offset+len(v.Runs))
+			}
+			return err
 		}
 	}
 	enc := json.NewEncoder(out)

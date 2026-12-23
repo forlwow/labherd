@@ -86,6 +86,9 @@ func (c *workspaceClient) request(ctx context.Context, method, path string, inpu
 		// #nosec G124 -- This is an outbound Cookie header, scoped to the saved URL. Redirects are disabled.
 		req.AddCookie(&http.Cookie{Name: "labherd_session", Value: c.Token})
 	}
+	if path == "runner/register" {
+		req.Header.Set("X-LabHerd-Results", "1")
+	}
 	if c.secret != "" {
 		req.Header.Set("X-LabHerd-Runner", c.secret)
 	}

@@ -1,14 +1,10 @@
 import { Alert, Badge, Group, Paper, Stack, Text } from '@mantine/core';
-import { isFinished, isPreview, RUN_STATES, type Run } from '../../api/runs';
+import { displayCommand, isFinished, isPreview, RUN_STATES, type Run } from '../../api/runs';
 import { kinds } from '../../api/storage';
 import type { Node } from '../../api/types';
 import { formatBytes, formatDuration, shortGpuModel } from '../../utils/format';
 import { TaskProgress } from './TaskProgress';
 import classes from './ProjectsPage.module.css';
-
-function displayArg(value: string) {
-  return /^[a-zA-Z0-9_./=@:+,-]+$/.test(value) ? value : "'" + value.replaceAll("'", "'\\''") + "'";
-}
 
 export function RunStatus({ run }: { run: Run }) {
   const canceling = run.cancel_requested && !isFinished(run);
@@ -54,6 +50,12 @@ export function RunActivity({ run }: { run: Run }) {
           {run.message}
         </Text>
       )}
+      {run.diagnosis && (
+        <Text c={run.state === 'failed' ? 'red' : 'orange'} fw={600} size="sm">
+          {run.state !== 'failed' && '日志提示 · '}
+          {run.diagnosis.summary}
+        </Text>
+      )}
       {active && run.cancel_requested ? (
         <Text size="sm" c="orange">
           已请求取消，等待个人 Runner 核实是否停止。
@@ -73,6 +75,11 @@ export function RunActivity({ run }: { run: Run }) {
             运行时长 {formatDuration(run.started_at, run.finished_at ?? run.updated_at)}
           </Text>
         )}
+        {run.last_output_at && (
+          <Text size="xs" c="dimmed">
+            最近输出 {new Date(run.last_output_at).toLocaleString('zh-CN')}
+          </Text>
+        )}
         {run.exit_code != null && <Text size="xs">退出码 {run.exit_code}</Text>}
         <Text size="xs" c="dimmed">
           更新于 {new Date(run.updated_at).toLocaleString('zh-CN')}
@@ -86,7 +93,7 @@ export function RunDetails({ run }: { run: Run }) {
   const { work, plan } = run;
   const { target } = work;
   const argv = plan?.argv ?? run.argv;
-  const command = argv?.map(displayArg).join(' ') || run.command;
+  const command = displayCommand(run);
   return (
     <Stack gap="xs" className={classes.wrap}>
       <Text size="xs" ff="monospace" c="dimmed">

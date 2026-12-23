@@ -1,5 +1,6 @@
 """使用一次性本机 PostgreSQL、Controller、Agent 验收工作区，不使用部署数据库。"""
 
+import base64
 import json
 import os
 import secrets
@@ -45,12 +46,14 @@ class WorkspaceTest(unittest.TestCase):
         self.assertEqual(result.returncode == 0, status in ("ready", "disabled"))
         self.assertNotIn("postgres://", result.stderr)
 
-    def api(self, endpoint, status=200, data=None, user=None, method=None, runner_key=None):
+    def api(self, endpoint, status=200, data=None, user=None, method=None, runner_key=None, results=False):
         headers = {"X-LabHerd-Request": "workspace", "Content-Type": "application/json"}
         if user:
             headers.update({"Cookie": user[0], "X-LabHerd-User": user[1]})
         if runner_key:
             headers["X-LabHerd-Runner"] = runner_key
+        if results:
+            headers["X-LabHerd-Results"] = "1"
         request = Request(self.stack.url + "/api/v1/workspace/" + endpoint, headers=headers,
                           method=method, data=None if data is None else json.dumps(data).encode())
         try:
@@ -107,7 +110,7 @@ class WorkspaceTest(unittest.TestCase):
         self.stack = monitoring.DiskFullTest()
         self.addCleanup(self.stack.doCleanups)
         self.smi = "/bin/false"
-        if self._testMethodName in ("test_runner", "test_runs", "test_execution"):
+        if self._testMethodName in ("test_runner", "test_runs", "test_execution", "test_results"):
             tmp = tempfile.TemporaryDirectory()
             self.addCleanup(tmp.cleanup)
             self.smi = Path(tmp.name) / "nvidia-smi"
@@ -374,11 +377,172 @@ esac
         action(next_run, "confirm")
         report(dict(id=next_run, state="succeeded", exit_code=0, container="def"))
         self.assertEqual(action(next_run)["state"], "succeeded")
+        self.sql((monitoring.BIN.parent / "migrations/0006_results.down.sql").read_text(encoding="utf8"))
         self.sql(rollback)
         self.health("migration_required")
         self.admin("migrate")
         self.assertEqual(self.api("projects", user=owner)["projects"][0], project)
         self.health("ready")
+
+    def test_results(self):
+        """Lost replies, phase fencing, personal history and rollback without a GPU."""
+        self.admin("migrate")
+        password = secrets.token_hex(16)
+        for name in ("owner", "other"):
+            self.admin("create-user", name, password=password)
+        owner, other = [self.api("login", data=dict(username=name, password=password)) for name in ("owner", "other")]
+        key = secrets.token_urlsafe(32)
+        self.stack.wait_for("/api/v1/nodes/check")
+        node = dict(node_id="check", alias="gpu", storage=[dict(mount="/", path="/work")])
+        config = dict(name="runner", execution=True, storage_ops=True, nodes=[node])
+        self.api("runner/register", 201, config, owner, runner_key=key)
+        self.api("runner/results", 409, {}, owner, runner_key=key)
+        self.api("runner/poll", data={"stop": True}, user=owner, runner_key=key)
+        self.assertTrue(self.api("runner/register", 201, config, owner, runner_key=key, results=True)["results"])
+        self.api("runner/results", 403, {}, owner, runner_key=secrets.token_urlsafe(32))
+        project = self.api("projects", 201, dict(name="trial", source_path="/project", command="python train.py"), owner)
+        target = dict(node_id="check", gpu_uuid="GPU-abc", storage="/work")
+
+        def reserve(name):
+            return self.api("runs/preview", 201, dict(project_id=project["id"], name=name,
+                                                     revision=1, target=target), owner)["id"]
+
+        def experiment(name):
+            run = reserve(name)
+            plan = dict(argv=["python", "train.py"], digest="digest", binding="bound", inputs=[],
+                        image="image", image_id="digest", snapshot_id=run, sync_digest="base",
+                        output_path="/work/.labherd/runs/" + run + "/output")
+            report(run, "ready", plan=plan)
+            self.assertTrue(self.api("runs/" + run + "/confirm", data={}, user=owner)["confirmed"])
+            return run
+
+        def report(run, state, **values):
+            update = dict(id=run, state=state, **values)
+            self.api("runner/runs", data=dict(updates=[update]), user=owner, runner_key=key)
+
+        def poll(*updates, status=200, **options):
+            body = dict(dict(read_slots=2, write_slots=1, updates=updates), **options)
+            return self.api("runner/results", status, body, owner, runner_key=key).get("tasks")
+
+        def submit(run, action, status=201, user=owner, **options):
+            return self.api("runs/" + run + "/results", status, dict(action=action, **options), user)
+
+        def get(task, user=owner, status=200):
+            return self.api("results/" + task, status, user=user)
+
+        def confirm(task, user=owner, status=200):
+            return self.api("results/" + task + "/confirm", status, {}, user)
+
+        unconfirmed = reserve("withdrawn")
+        self.api("runs/" + unconfirmed + "/cancel", data={}, user=owner)
+        submit(unconfirmed, "files", 409)
+        run = experiment("earlier")
+        submit(run, "clean", 409)
+        submit(run, "read", 404, other, path="file")
+        submit(run, "read", 400, path="../launch.json")
+        submit(run, "pull", 400, version="skip-preview")
+        report(run, "running", diagnosis=dict(kind="cuda_oom", summary="recovered", evidence="CUDA out of memory"),
+               last_output_at="2026-04-01T12:01:00Z")
+        report(run, "running")
+        observed = self.api("runs/" + run, user=owner)
+        self.assertEqual(observed["diagnosis"]["kind"], "cuda_oom")
+        self.assertTrue(observed["last_output_at"])
+        self.assertEqual(self.api("notifications", user=owner)["unread"], 1)
+        read = submit(run, "read", area="logs", path="stderr.log")["id"]
+        pull = submit(run, "pull", path="best.pth")["id"]
+        self.assertEqual(self.sql("SELECT count(*) FROM result_tasks"), "1")
+        submit(run, "pull", 409, path="best.pth")
+        get(read, other, 404)
+        get(pull, other, 404)
+        confirm(pull, other, 404)
+        confirm(pull, status=409)
+        for _ in range(2):
+            tasks = poll()
+            self.assertEqual({t["id"] for t in tasks}, {pull, read})
+            self.assertTrue(all(t["run"]["confirmed"] and t["run"]["owner"] == owner[1] for t in tasks))
+        self.assertFalse(poll(active=[pull, read]))
+        ready = dict(id=pull, state="done", result=dict(version="v1", destination="/results", bytes=4))
+        poll(dict(id=read, state="done", result=dict(data="ZGF0YQ==", eof=True)), ready)
+        self.assertNotIn("run", get(read))
+        self.assertEqual(get(read)["result"]["data"], "ZGF0YQ==")
+        self.assertNotIn("ZGF0YQ==", self.sql("SELECT * FROM result_tasks"))
+        self.assertEqual(get(pull)["state"], "ready")
+        for _ in range(2):
+            self.assertEqual(confirm(pull)["request"]["version"], "v1")
+        self.assertEqual(poll(ready)[0]["request"]["version"], "v1")
+        progress = dict(id=pull, state="running", version="v1", progress=dict(stage="transfer", bytes=1, total_bytes=4))
+        self.assertFalse(poll(ready, active=[pull]))
+        self.assertFalse(poll(progress))
+        self.assertEqual(get(pull)["progress"]["bytes"], 1)
+        poll(dict(id=pull, version="v1", state="done", result=dict(data="ZGF0YQ==")), status=400)
+        self.assertEqual(get(pull)["state"], "running")
+        # Keep reading logs when a transfer cannot commit its terminal ack.
+        self.sql("""CREATE FUNCTION tasks_full() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN RAISE EXCEPTION 'disk full' USING ERRCODE = '53100'; END; $$;
+                    CREATE TRIGGER disk BEFORE UPDATE ON result_tasks FOR EACH ROW EXECUTE FUNCTION tasks_full();""")
+        failed = dict(id=pull, state="failed", version="v1", error="destination full")
+        poll(failed, status=503, read_slots=0)
+        second = submit(run, "files")["id"]
+        poll(reads_only=True, write_slots=1, status=400)
+        self.assertEqual(poll(reads_only=True, write_slots=0)[0]["id"], second)
+        poll(dict(id=second, state="done", result={}), reads_only=True, write_slots=0)
+        self.assertEqual(get(second)["state"], "done")
+        self.sql("DROP TRIGGER disk ON result_tasks")
+        self.assertEqual(get(pull)["state"], "running")
+        rollback = (monitoring.BIN.parent / "migrations/0006_results.down.sql").read_text()
+        guarded = subprocess.run(["docker", "exec", self.cid, "psql", "-U", "postgres", "-v", "ON_ERROR_STOP=1",
+                                  "-Atc", rollback], capture_output=True, text=True, timeout=10)
+        self.assertNotEqual(guarded.returncode, 0)
+        self.assertIn("verify and stop active result operations", guarded.stderr)
+        report(run, "succeeded", exit_code=0)
+        poll(failed)
+        poll(failed)
+        self.assertEqual(get(pull)["state"], "failed")
+        self.assertEqual(self.api("runs/" + run, user=owner)["state"], "succeeded")
+        self.assertEqual(self.api("results", user=other)["tasks"], [])
+        notices = self.api("notifications", user=owner)
+        self.assertEqual(notices["unread"], 3)
+        self.assertEqual({n["kind"] for n in notices["notifications"]}, {"run_succeeded", "pull_failed", "diagnosis"})
+        self.assertNotIn("CUDA out of memory", str(notices))
+        mark = dict(id=notices["notifications"][0]["id"])
+        self.api("notifications/read", 404, mark, other)
+        self.assertEqual(self.api("notifications/read", data=mark, user=owner)["unread"], 2)
+        self.assertEqual(self.api("notifications/read", data={}, user=owner)["unread"], 0)
+        self.sql(f"""INSERT INTO notifications (user_id,run_id,kind,message,is_read)
+                   SELECT '{owner[1]}','{run}','diagnosis','newer',true FROM generate_series(1,51);
+                   UPDATE notifications SET is_read=false WHERE id='{mark["id"]}'""")
+        remaining = self.api("notifications", user=owner)
+        self.assertEqual(remaining["unread"], 1)
+        self.assertEqual(remaining["notifications"][0]["id"], mark["id"])
+        second_run = experiment("newer")
+        report(second_run, "failed", exit_code=1, diagnosis=dict(kind="exception", summary="failed"))
+        edit = "runs/" + run + "/edit"
+        self.api(edit, 404, dict(name="test"), other)
+        self.assertEqual(self.api(edit, data=dict(note="test", name="Renamed"), user=owner)["name"], "Renamed")
+        history = "runs?history=1&limit=1"
+        first = self.api(history, user=owner)
+        self.assertTrue(first["more"])
+        self.assertEqual(first["runs"][0]["id"], second_run)
+        self.assertEqual(self.api(history + "&offset=1", user=owner)["runs"][0]["id"], run)
+        self.assertFalse(self.api(history + "&offset=2", user=owner)["runs"])
+        self.assertFalse(self.api(history, user=other)["runs"])
+        filtered = history + "&q=renamed&state=succeeded&node_id=check&project_id=" + project["id"]
+        self.assertEqual(self.api(filtered, user=owner)["runs"][0]["id"], run)
+        self.sql("CREATE TRIGGER disk BEFORE INSERT ON result_tasks FOR EACH ROW EXECUTE FUNCTION tasks_full()")
+        submit(run, "pull", 503)
+        self.health("write_failed")
+        self.stack.wait_for("/api/v1/nodes/check")
+        self.sql("DROP TRIGGER disk ON result_tasks")
+        self.health("ready")
+        task = submit(run, "clean")["id"]
+        poll()
+        self.api("runner/poll", data=dict(stop=True), user=owner, runner_key=key)
+        self.assertEqual(get(task)["state"], "failed")
+        self.sql(rollback)
+        self.health("migration_required")
+        self.admin("migrate")
+        self.health("ready")
+        self.assertEqual(self.api("runs/" + run, user=owner)["state"], "succeeded")
 
     def test_execution(self):
         """Use both clients, the real worker, rsync and storage, with a simulated Docker daemon."""
@@ -438,6 +602,15 @@ esac
                 time.sleep(.2)
             self.fail(r)
 
+        def wait_result(task_id, expected):
+            for _ in range(100):
+                task = self.api("results/" + task_id, user=web)
+                if task["state"] == expected:
+                    return task
+                self.assertIn(task["state"], ("queued", "running"), task)
+                time.sleep(.15)
+            self.fail(task)
+
         first = runner()
         argv = ["python", "train.py", "--name", "two words", "", "--json", "$HOME"]
         preview = cli("run", "trial", "--node", "gpu", "--disk", str(disk), "--gpu", "0", "--json", "--", *argv)
@@ -449,6 +622,39 @@ esac
         started = wait(rid, "running")
         self.assertEqual(started["container"], cli("status", rid, "--json")["container"])
         self.assertEqual(cli("projects", "show", "trial", "--json")["command"], project["command"])
+        # The simulated container writes to the same private directories as a
+        # real worker. Interactive reads leave no local results or SQL history.
+        endpoint = "runs/" + rid + "/results"
+        output = Path(started["plan"]["output_path"])
+        saved = source / ".labherd" / "results" / rid / "output" / "loss.txt"
+        loss = "step=1 loss=0.42\n"
+        (output / "loss.txt").write_text(loss)
+        logfile = output.parent / "logs" / "stderr.log"
+        logfile.write_text("RuntimeError: CUDA out of memory\n")
+        read = self.api(endpoint, 201, dict(action="read", path="loss.txt"), web)
+        data = wait_result(read["id"], "done")["result"]["data"]
+        self.assertEqual(base64.b64decode(data), loss.encode())
+        self.assertEqual(cli("cat", rid, "loss.txt", "--json")["text"], loss)
+        self.assertEqual(cli("logs", rid, "--stderr", "--json")["text"], logfile.read_text())
+        self.assertFalse(saved.exists())
+        self.assertFalse(cli("results", rid, "--json")["tasks"])
+        self.api(endpoint, 409, dict(action="clean"), web)
+        for _ in range(60):
+            run = self.api("runs/" + rid, user=web)
+            if run.get("diagnosis"):
+                break
+            time.sleep(.2)
+        self.assertEqual(run["diagnosis"]["kind"], "cuda_oom")
+        self.assertTrue(run["last_output_at"])
+        self.assertEqual(run["state"], "running")
+
+        pull = cli("pull", rid, "loss.txt", "--json")
+        self.assertEqual(pull["state"], "ready")
+        self.assertFalse(saved.exists())
+        self.api("results/" + pull["id"] + "/confirm", data={}, user=web)
+        wait_result(pull["id"], "done")
+        self.assertEqual(saved.read_text(), loss)
+        self.assertEqual(cli("status", rid, "--json")["state"], "running")
         monitoring.stop(first)
         self.assertEqual(cli("status", rid, "--json")["state"], "unknown")
         runner()
@@ -463,6 +669,23 @@ esac
         calls = [json.loads(line) for line in (tools / "calls.jsonl").read_text().splitlines()]
         self.assertEqual([c for c in calls if c[0] == "start" and "--attach" not in c], [["start", started["container"]]])
         self.assertEqual(len([c for c in calls if c[0] == "stop"]), 1)
+        # Only temporary data in this disposable fixture is eligible for
+        # cleanup. Confirm from the opposite client to the one that previewed it.
+        clean = self.api(endpoint, 201, dict(action="clean"), web)
+        wait_result(clean["id"], "ready")
+        self.assertTrue(list(output.parent.glob("work-*")))
+        cli("clean", "--confirm", clean["id"], "--json")
+        wait_result(clean["id"], "done")
+        self.assertFalse(list(output.parent.glob("work-*")))
+        self.assertFalse((output.parent / "tmp").exists())
+        self.assertFalse((tools / ("labherd-" + rid)).exists())
+        for name in ("owner.json", "launch.json", "manifest.json"):
+            self.assertTrue((output.parent / name).is_file())
+        self.assertEqual((output / "loss.txt").read_text(), loss)
+        self.assertEqual(saved.read_text(), loss)
+        self.assertEqual(logfile.read_text(), "RuntimeError: CUDA out of memory\n")
+        self.assertEqual((source / "train.py").read_text(), "pass")
+        self.assertEqual(cli("status", rid, "--json")["state"], "canceled")
 
     def test_runner(self):
         self.admin("migrate")
@@ -792,6 +1015,7 @@ exec {shlex.quote(real_rsync)} "$@"
                                 for name in ("owner", "another", "observer")]
         # Existing projects keep manual values even if a resource later has the same name.
         rollback = (monitoring.BIN.parent / "migrations/0002_project_resources.down.sql").read_text(encoding="utf-8")
+        self.sql((monitoring.BIN.parent / "migrations/0006_results.down.sql").read_text(encoding="utf8"))
         self.sql(rollback)
         self.health("migration_required")
         self.sql("""INSERT INTO projects(user_id,name,source_path,environment,dataset_path,output_path,command)
@@ -908,6 +1132,9 @@ exec {shlex.quote(real_rsync)} "$@"
         self.api("runner/register", 403, {}, reader)
         self.api("runner/runs", 403, {}, reader)
         self.api("runs", 403, user=reader)
+        self.api("results", 403, user=reader)
+        self.api("notifications", 403, user=reader)
+        self.api("runner/results", 403, {}, reader)
         self.api("runs/preview", 403, {}, reader)
         self.api("preparations", 403, {}, reader)
         self.api("projects", 403, {}, (bob[0], alice[1]))

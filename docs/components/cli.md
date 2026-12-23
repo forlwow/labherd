@@ -25,6 +25,8 @@ CGO_ENABLED=0 make labherd
 ```bash
 labherd help runner          # 查看源码授权、执行授权和前台运行方式
 labherd help run             # 查看选卡、传参、确认和输出位置
+labherd help logs            # 跟随输出或分别读取标准输出和标准错误
+labherd help pull            # 核对取回范围、冲突与确认方法
 labherd help-agent           # 给 AI Agent 阅读的操作指南
 labherd help-agent --json    # 给程序解析的命令、选项、示例和退出码
 labherd nodes --free --json
@@ -214,7 +216,7 @@ labherd envs delete vision
 
 ## 运行单卡实验
 
-先按[工作区升级说明](workspace.md#备份和升级)应用 0005，升级 Controller、网页和发起端 CLI。执行权限默认关闭。启用后，登录同一账号的人可以让个人 Runner 在授权节点的容器里运行程序、读取已挂载的输入和写入自己的实验目录。只在可信内网和个人设备上使用，命令参数会出现在实验记录中，不要放口令或令牌。
+先按[工作区升级说明](workspace.md#备份和升级)应用至 0006，升级 Controller、网页和发起端 CLI。执行权限默认关闭。启用后，登录同一账号的人可以让个人 Runner 在授权节点的容器里运行程序、读取已挂载的输入和写入自己的实验目录。只在可信内网和个人设备上使用，命令参数会出现在实验记录中，不要放口令或令牌。
 
 ### 配置运行环境
 
@@ -285,7 +287,62 @@ labherd status ID --json
 
 训练程序在独立工作副本中运行，容器内源码路径和输入路径沿用原绝对路径。每次只看见一张卡，程序应使用容器内的 `cuda:0`。将结果写到项目设置的输出目录，或读取 `LABHERD_OUTPUT`，未配置时为 `/labherd/output`。可用 `LABHERD_RUN_ID` 标记实验。容器不能向其他任意宿主机路径写入。
 
-在目标机按 `status` 给出的路径查看文件。每个编号有独立的 `<输出盘目录>/.labherd/runs/<ID>/`，其中 `output/` 放结果和检查点，`logs/` 放检查日志及训练的 `stdout.log`、`stderr.log`，`manifest.json` 记录启动时的实际参数与挂载。代码盘同编号目录保留控制记录、工作副本和临时文件。失败或取消时可能只有部分文件。结束后容器与实验目录保留供核对，当前需自行管理占用。实时读日志和按需取回结果见[后续计划](../product/personal-experiments.md)。
+目标机的 `<输出盘目录>/.labherd/runs/<ID>/` 按实验隔离。`output/` 放结果和检查点，`logs/` 放检查日志与训练输出，`manifest.json` 记录启动时的参数与挂载。代码盘同编号目录保留控制记录、工作副本和临时文件。失败或取消时可能只有部分文件。
+
+### 训练中查看日志和结果
+
+将 `ID` 替换为 `labherd runs` 返回的完整实验编号。先核对 `labherd runs --json` 中的 `runner.results`。文件访问要求新版个人 Runner 在线，以 `--execute` 运行且仍授权该实验的原源码目录和实际目标。网页和 CLI 使用同一实验和个人账号。仅查看状态、历史或通知无需连接目标机。
+
+```bash
+labherd status ID --watch
+labherd logs ID -f
+labherd logs ID --stderr -n 50
+labherd files ID --logs
+labherd files ID
+labherd stat ID checkpoints/best.pt
+labherd head ID metrics.csv -n 2
+labherd tail ID metrics.csv -n 20 -f
+labherd cat ID evaluation.json
+```
+
+- 新实验独立保存 `stdout.log`、`stderr.log` 及按采集顺序合并的 `combined.log`。不同进程写入的先后顺序可能与采集顺序不同。旧实验没有合并日志时 CLI 回退到标准输出，另用 `--stderr` 查看错误。程序需要自行刷新缓冲区，训练容器已设置 `PYTHONUNBUFFERED=1`。
+- `logs` 初次显示最近 100 行，`head`、`tail` 默认 10 行。尾部读取限于最近 256 KiB。`-f` 从上次读取位置继续，替换或截断后提示并重读，实验结束后再读一次。Ctrl+C 只退出查看。未使用 `-f` 时按首次观察到的长度读取，避免不断追赶正在增长的文件。查看文本不创建本地结果副本，二进制文件请用 `pull`。
+- `files`、`stat`、`head`、`tail`、`cat`、`pull` 的路径相对 `output/`，加 `--logs` 改为相对 `logs/`。禁止绝对路径、向上跳转、跨挂载和链接。文本查看按字节分块，正在写入时最后一行可能尚未完整。没有 TensorBoard 或固定格式的训练脚本也可以直接看输出。
+- 退出码和容器状态决定训练结果。异常提示仅作排查线索。CUDA 显存不足、容器被系统内存回收、无确证的退出码 137 分别显示。遇到文件、权限或空间错误时，结合 `status` 的证据和 `logs --stderr` 查看上下文。脚本捕获异常后仍可能继续训练。
+- 用 `--json` 接入脚本时，`logs`、`head`、`tail`、`cat` 按块输出，`files` 按页输出，`status --watch` 按次输出，每行一个 JSON 对象。`labherd help-agent --json` 列出选项、风险及返回格式。
+
+### 按需取回文件
+
+```bash
+labherd pull ID checkpoints/best.pt
+labherd pull ID samples
+labherd pull ID --all
+labherd pull ID stdout.log --logs
+labherd results ID
+```
+
+每条 `pull` 只预览一次所选范围。选择文件、目录或整个区域，核对文件数、字节数、冲突、来源和目标。用返回的**任务编号**替换 `TASK_ID` 后执行 `labherd pull --confirm TASK_ID`。这会提交后台操作，完成后用 `labherd results ID` 核实 `done`。保留目标机原文件，按原相对路径写入开发机的 `<源码目录>/.labherd/results/<ID>/output/` 或 `logs/`。该目录不进入源码快照。已有同名文件时默认拒绝替换，确需覆盖才在预览时加 `--overwrite`，再核对并确认新任务。
+
+单个取回任务允许最多十万个文件和目录，超出时按子目录选择。单独取回追加写的 `.log` 或 `.jsonl` 文件时，只取预览时已有的前缀。正在变化的检查点或目录请等写完后重新预览。建议训练代码先写临时文件，完成后改名。传输中断或磁盘写满后，先核对已完成的文件，再重新预览并确认。可复用的暂存内容会重新校验，按文件发布。一次取回多个文件时，最终落盘期间发生故障可能只有部分文件已完成。取回失败单独记录，不改写训练状态。
+
+读取、取回和训练控制各自调度。同一实验同时只执行一次取回或清理。Runner 默认允许 12 个读取、1 个取回或清理，按需用 `--read-workers`（1～16）、`--transfer-workers`（1～2）调整。加 `--pull-rate 20971520` 可以把每项取回限制在约 20 MiB/s，默认 0 不限速。
+
+### 管理历史和临时空间
+
+```bash
+labherd runs --history --project demo --state failed --limit 20 --offset 0
+labherd runs --search baseline --node train --since 2026-01-01T00:00:00Z
+labherd annotate ID --name baseline --note '学习率 0.0001'
+labherd notifications
+labherd notifications --read all
+labherd rerun ID
+labherd rerun ID --name low-lr -- python train.py --lr 0.00005
+labherd clean ID
+```
+
+- 历史只列已确认的实验，包含运行中记录。按创建时间筛选，`--since` 含起点，`--before` 不含终点。搜索覆盖实验编号、实验名、项目名和备注。新建实验也可传 `run PROJECT --name NAME`。编辑名称或备注不改变冻结的运行参数。
+- `rerun` 默认复用原实验的实际参数与目标，使用项目**当前源码和输入**，始终先生成新预览。覆盖命令时给出完整参数。确认前对比摘要和挂载，使用 `labherd run --confirm NEW_ID` 提交新实验。旧输出不变，原实验也不会停止。
+- `clean ID` 仅预览已结束实验的可释放空间。核对后用 `labherd clean --confirm TASK_ID` 删除专属临时目录、工作副本和已退出容器。保留控制记录、日志、结果、共享快照、副本及原件。放在工作副本里且未写入输出目录的文件会随之删除。状态或目录身份无法核实时停止操作。
 
 ## 检查目标
 

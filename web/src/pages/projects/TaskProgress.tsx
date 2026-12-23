@@ -28,16 +28,24 @@ const states = { queued: '排队中', running: '执行中', done: '已完成', f
 export function TaskProgress({
   progress: p,
   queued,
+  isRunCleanup,
 }: {
   progress?: TransferProgress;
   queued?: boolean;
+  isRunCleanup?: boolean;
 }) {
   const transferring = p?.stage === 'transfer';
   const ratio =
     transferring && (p.total_bytes || p.total_files)
       ? Math.floor(100 * (p.total_bytes ? p.bytes / p.total_bytes : p.files / p.total_files))
       : null;
-  const phase = queued ? '等待 Runner 领取' : p ? stages[p.stage] : 'Runner 正在执行';
+  const phase = queued
+    ? '等待 Runner 领取'
+    : !p
+      ? 'Runner 正在执行'
+      : isRunCleanup && p.stage === 'clean'
+        ? '清理本次实验临时空间'
+        : stages[p.stage];
   return (
     <Stack gap={6} role="status">
       <Group gap="xs" justify="space-between">

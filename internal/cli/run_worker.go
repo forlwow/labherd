@@ -36,7 +36,7 @@ func (w *runWorker) update() *runner.RunUpdate {
 	return w.final
 }
 
-func serveRuns(ctx context.Context, c *workspaceClient, cfg config, allowed map[string]os.FileInfo) error {
+func serveRuns(ctx context.Context, c *workspaceClient, cfg config, allowed map[string]os.FileInfo, results bool) error {
 	workers := map[string]*runWorker{}
 	var wg sync.WaitGroup
 	defer func() {
@@ -50,6 +50,9 @@ func serveRuns(ctx context.Context, c *workspaceClient, cfg config, allowed map[
 		for _, w := range workers {
 			if u := w.update(); u != nil {
 				v := *u
+				if !results {
+					v.Diagnosis, v.LastOutput = nil, nil
+				}
 				// Keep newly published files visible even if preparation was interrupted.
 				if w.stopping {
 					if v.Inventory == nil || v.Inventory == w.reported {

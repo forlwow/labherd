@@ -53,6 +53,8 @@ func (h *handler) registerRunner(w http.ResponseWriter, r *http.Request, uid str
 		fail(w, 400, "请提供 Runner 名称和已授权的节点")
 		return
 	}
+	// Negotiate via a header so older Controllers can still decode registration.
+	v.Results = v.Execution && r.Header.Get("X-LabHerd-Results") == "1"
 	tag, err := h.store.db.Exec(r.Context(), `INSERT INTO runners(user_id,session_id,secret_hash,inventory)
         SELECT user_id,id,$3,$4 FROM sessions WHERE user_id=$1 AND token_hash=$2 AND expires_at>now()
         ON CONFLICT(user_id) DO UPDATE SET id=gen_random_uuid(),session_id=excluded.session_id,
@@ -66,7 +68,7 @@ func (h *handler) registerRunner(w http.ResponseWriter, r *http.Request, uid str
 		h.runnerError(w, errBusy)
 		return
 	}
-	respond(w, 201, map[string]bool{"progress": true, "execution": true})
+	respond(w, 201, map[string]bool{"progress": true, "execution": true, "results": true})
 }
 
 const jobFields = "id,state,request,result,created_at"

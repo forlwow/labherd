@@ -240,3 +240,46 @@ call("cancel", "canceled")
 call("cancel", "canceled")
 call("launch", "canceled")
 assert len(launches()) == 2
+
+# A log signature is evidence, not a replacement for the Docker exit state.
+for code, oom, line, kind in (
+        (1, False, "Traceback (most recent call last):\nRuntimeError: CUDA out of memory. Tried to allocate", "cuda_oom"),
+        (0, False, "torch.cuda.OutOfMemoryError: recovered, retry succeeded", "cuda_oom"),
+        (1, False, "FileNotFoundError: missing 'config.yml'", "missing_file"),
+        (1, False, "RuntimeError: CUDA out of memory\nValueError: bad input", "exception"),
+        (1, False, "OSError: [Errno 28] No space left on device", "disk_full"),
+        (137, True, "CUDA out of memory", "host_oom"),
+        (137, False, "", "killed"),
+        (74, False, "", "io"),
+        (0, False, "90%|######### | 90/100\r", None)):
+    with _area(req["output_root"], "runs/" + req["id"] + "/logs") as parent:
+        outdir = Path(_run_base(req["output_root"], req)) / "logs"
+        (outdir / "stderr.log").write_text(line)
+        st = {"Status": "exited", "OOMKilled": oom, "ExitCode": code}
+        result = _terminal_state({"Id": "a" * 64, "State": st})
+        result["output_path"] = str(outdir.parent / "output")
+        _diagnose(req, result, st)
+        assert result.get("diagnosis", {}).get("kind") == kind, result
+        assert result["state"] == ("failed" if code else "succeeded")
+        assert bool(result.get("last_output_at")) == bool(line)
+        if kind == "cuda_oom":
+            result = dict(state="running", output_path=result["output_path"])
+            _diagnose(req, result, {"Status": "running"})
+            assert result["diagnosis"]["kind"] == kind and result["state"] == "running"
+        (outdir / "stderr.log").unlink()
+
+logdir = Path(tempfile.mkdtemp(dir=tmp))
+child = subprocess.run([sys.executable, "-I", "-B", "-c", _TRAIN.replace("/labherd/logs", str(logdir)),
+                        sys.executable, "-c", "import sys; print('train'); print('progress',file=sys.stderr)"],
+                       capture_output=True)
+assert child.returncode == 0, child
+assert sorted((logdir / "combined.log").read_text().splitlines()) == ["progress", "train"]
+assert (logdir / "stdout.log").read_text().strip() == "train"
+assert (logdir / "stderr.log").read_text().strip() == "progress"
+
+# A full log volume must not turn a successful child into a successful run.
+logdir = Path(tempfile.mkdtemp(dir=tmp))
+fault = "import os\ndef no_space(*args): raise OSError(28, 'No space left on device')\nos.fsync = no_space\n"
+child = subprocess.run([sys.executable, "-I", "-B", "-c", fault + _TRAIN.replace("/labherd/logs", str(logdir)),
+                        sys.executable, "-c", "print('last message')"], capture_output=True)
+assert child.returncode == 74, child

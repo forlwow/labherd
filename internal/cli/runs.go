@@ -48,7 +48,7 @@ func (c *workspaceClient) runAction(ctx context.Context, id, action string) (run
 func (c *workspaceClient) submitRun(ctx context.Context, cfg config, pos []string, o privateOptions, stderr io.Writer) (runner.Run, error) {
 	var r runner.Run
 	if o.confirm != "" {
-		if len(pos) > 0 || o.node+o.disk+o.gpu != "" || len(o.paths)+len(o.argv) > 0 || o.hold || o.dryRun {
+		if len(pos) > 0 || o.node+o.disk+o.gpu+o.name != "" || len(o.paths)+len(o.argv) > 0 || o.hold || o.dryRun {
 			return r, errors.New("确认时沿用预览，单独使用 labherd run --confirm ID")
 		}
 		return c.runAction(ctx, o.confirm, "confirm")
@@ -83,6 +83,9 @@ func (c *workspaceClient) submitRun(ctx context.Context, cfg config, pos []strin
 	if view.Runner == nil || !view.Runner.Execution {
 		return r, errors.New("请在开发机用 labherd runner --execute --source 项目绝对路径 授权实验执行")
 	}
+	if o.original != nil {
+		project.Target = o.original.Work.Target
+	}
 	target, err := resolveTarget(ctx, cfg, view.Runner, project.Target, o)
 	if err != nil {
 		return r, err
@@ -90,7 +93,7 @@ func (c *workspaceClient) submitRun(ctx context.Context, cfg config, pos []strin
 	if target.GPU == "" || target.Storage == "" {
 		return r, errors.New("运行实验需明确指定 --gpu 和 --disk 或保存对应的默认目标")
 	}
-	req := runner.RunRequest{ProjectID: project.ID, Revision: project.Revision, Target: target, Argv: o.argv, Hold: o.hold}
+	req := runner.RunRequest{Name: o.name, ProjectID: project.ID, Revision: project.Revision, Target: target, Argv: o.argv, Hold: o.hold}
 	if err = c.request(ctx, "POST", "runs/preview", req, &r); err != nil {
 		return r, err
 	}
@@ -107,6 +110,9 @@ func (c *workspaceClient) submitRun(ctx context.Context, cfg config, pos []strin
 		if r, err = c.runAction(ctx, r.ID, "status"); err != nil {
 			return r, err
 		}
+	}
+	if o.original != nil && r.Plan != nil && r.Plan.Digest != o.original.Plan.Digest {
+		_, _ = fmt.Fprintf(stderr, "源码版本已改变，原摘要 %.12s，本次 %.12s，请核对新预览。\n", safe(o.original.Plan.Digest), safe(r.Plan.Digest))
 	}
 	if r.State != "ready" || r.Plan == nil || o.dryRun || o.json || !term.IsTerminal(0) || !term.IsTerminal(2) {
 		return r, nil
@@ -125,7 +131,16 @@ func (c *workspaceClient) submitRun(ctx context.Context, cfg config, pos []strin
 func displayRun(w io.Writer, r runner.Run) error {
 	t := r.Work.Target
 	var b strings.Builder
-	fmt.Fprintf(&b, "%s  %s  %s\n节点 %s  GPU %s  工作目录 %s\n", safe(r.ID), safe(r.Work.ProjectName), safe(r.State), safe(t.Node), safe(t.GPU), safe(t.Storage))
+	fmt.Fprintf(&b, "%s  %s  %s\n节点 %s  GPU %s  工作目录 %s\n", safe(r.ID), safe(runTitle(r)), safe(r.State), safe(t.Node), safe(t.GPU), safe(t.Storage))
+	if r.Note != "" {
+		fmt.Fprintf(&b, "备注 %s\n", safe(r.Note))
+	}
+	if r.Diagnosis != nil {
+		fmt.Fprintf(&b, "异常提示 %s · %s\n", safe(r.Diagnosis.Summary), safe(r.Diagnosis.Evidence))
+	}
+	if r.LastOutput != nil {
+		fmt.Fprintf(&b, "最近输出 %s\n", r.LastOutput.Local().Format(time.DateTime))
+	}
 	if p := r.Plan; p != nil {
 		fmt.Fprintf(&b, "参数 %q\n镜像 %s  临时占位 %t\n代码 %s  增量 %d 字节  总传输 %d 字节\n", p.Argv, safe(p.Image), r.Hold, safe(p.Digest), p.CodeBytes, p.Transfer)
 		fmt.Fprintf(&b, "快照 %s\n", safe(p.SnapshotID))

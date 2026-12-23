@@ -33,6 +33,12 @@ func TestRun_HelpOffline(t *testing.T) {
 		{[]string{"help", "status"}, "output_path"},
 		{[]string{"help", "cancel"}, "labherd status ID"},
 		{[]string{"runner", "--help"}, "--execute"},
+		{[]string{"help", "logs"}, "--stderr"},
+		{[]string{"tail", "--help"}, "-f"},
+		{[]string{"pull", "--help"}, "--confirm TASK_ID"},
+		{[]string{"clean", "--help"}, "保留日志"},
+		{[]string{"help", "rerun"}, "NEW_ID"},
+		{[]string{"help", "runs"}, "--history"},
 		{[]string{"runner", "--help"}, "--job-timeout DURATION"},
 		{[]string{"doctor", "--all", "--write-test", "--help"}, "--gpu-test IMAGE"},
 		{[]string{"help-agent"}, "result.status"},
@@ -87,6 +93,9 @@ func TestRun_AgentGuide(t *testing.T) {
 		{"runner", "--execute", "authorize_execution"},
 		{"run", "--confirm", "launch_experiment"},
 		{"run", "--hold", "hold_gpu_memory"},
+		{"pull", "--confirm", "retrieve_results"},
+		{"clean", "--confirm", "clean_experiment"},
+		{"pull", "--overwrite", "allow_replace_on_confirmation"},
 	} {
 		if !slices.ContainsFunc(g.Commands[tc.cmd].Flags, func(f flagHelp) bool {
 			return f.Name == tc.name && f.Effect == tc.effect

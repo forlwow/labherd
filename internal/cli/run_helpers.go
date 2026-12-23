@@ -7,7 +7,9 @@ import (
 	"encoding/json"
 	"errors"
 	"maps"
+	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -25,6 +27,7 @@ var runBridgeSource string
 var runHostSource string
 
 type runReply struct {
+	FileResult *runner.FileResult `json:"file_result,omitempty"`
 	runner.RunUpdate
 	LibrariesDigest string            `json:"libraries_digest"`
 	ImageID         string            `json:"image_id"`
@@ -74,6 +77,21 @@ func (s *runSession) host(ctx context.Context, op string, extra map[string]any) 
 	req := map[string]any{
 		"id": r.ID, "owner": r.Owner, "op": op, "account": s.target.Account,
 		"gpu": r.Work.Target.GPU, "root": s.dirs["code"], "container": r.Container,
+	}
+	if op == "status" || op == "cancel" {
+		// Recovering a container remains possible after a policy change. Read
+		// log evidence only when both the source and output are still authorized.
+		if info, err := os.Lstat(r.Work.Source); err == nil && s.allowed[r.Work.Source] != nil && os.SameFile(info, s.allowed[r.Work.Source]) {
+			path := r.Work.Target.Paths["output"]
+			if path == "" {
+				path = r.Work.Target.Storage
+			}
+			for _, d := range s.target.Storage {
+				if d.Path == path && d.OwnerID == s.cfg.identity().ID && (len(d.Uses) == 0 || slices.Contains(d.Uses, "output")) {
+					req["output_root"] = d
+				}
+			}
+		}
 	}
 	maps.Copy(req, extra)
 	var report func(runner.Progress)

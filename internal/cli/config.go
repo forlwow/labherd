@@ -21,6 +21,7 @@ type runCommands struct {
 }
 
 type config struct {
+	pullRate    uint64                 // Per-transfer bytes/sec, set only by the local Runner.
 	Experiments map[string]runCommands `yaml:"experiments"`
 	Controller  string                 `yaml:"controller"`
 	User        *principal             `yaml:"user"`

@@ -36,6 +36,7 @@ func inventory(cfg config, name string) (runner.Registration, error) {
 }
 
 func startRunner(ctx context.Context, c *workspaceClient, cfg config, o privateOptions, stderr io.Writer) error {
+	cfg.pullRate = o.pullRate
 	inv, err := inventory(cfg, o.name)
 	if err != nil {
 		return err
@@ -63,7 +64,7 @@ func startRunner(ctx context.Context, c *workspaceClient, cfg config, o privateO
 	var key [32]byte
 	rand.Read(key[:])
 	c.secret = base64.RawURLEncoding.EncodeToString(key[:])
-	var capabilities struct{ Progress, Execution bool }
+	var capabilities struct{ Progress, Execution, Results bool }
 	if err = c.request(ctx, "POST", "runner/register", inv, &capabilities); err != nil {
 		return err
 	}
@@ -105,12 +106,20 @@ func startRunner(ctx context.Context, c *workspaceClient, cfg config, o privateO
 	_, _ = fmt.Fprintln(stderr, "已授权执行本人确认的单卡实验，可用 labherd runs 查看。")
 	work, cancel := context.WithCancel(ctx)
 	defer cancel()
-	done := make(chan error, 2)
+	done := make(chan error, 3)
+	loops := 2
+	if capabilities.Results {
+		loops++
+		_, _ = fmt.Fprintf(stderr, "已启用实验文件访问，最多并发 %d 个读取、%d 个取回或清理。\n", o.readSlots, o.writeSlots)
+		go func() { done <- serveResults(work, c, cfg, allowed, o) }()
+	}
 	go func() { done <- runner.Serve(work, poll, execute) }()
-	go func() { done <- serveRuns(work, c, cfg, allowed) }()
+	go func() { done <- serveRuns(work, c, cfg, allowed, capabilities.Results) }()
 	err = <-done
 	cancel()
-	<-done
+	for i := 1; i < loops; i++ {
+		<-done
+	}
 	return err
 }
 
