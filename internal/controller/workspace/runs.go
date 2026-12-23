@@ -48,7 +48,7 @@ func (h *handler) runError(w http.ResponseWriter, err error) {
 // The frozen submission, validated plan and changing observations are kept
 // separate. No heartbeat can alter the command or resource binding.
 const runFields = `spec,id,runner_id,project_binding,plan,status,state,cancel_requested,
-	confirmed_at,created_at,updated_at,started_at,finished_at`
+	confirmed_at,created_at,updated_at,started_at,finished_at,name,note`
 
 type storedRun struct {
 	runner.Run
@@ -60,7 +60,9 @@ func scanRun(row pgx.Row) (storedRun, error) {
 	var v storedRun
 	var u runner.RunUpdate
 	err := row.Scan(&v.Run, &v.ID, &v.rid, &v.binding, &v.Plan, &u, &v.State, &v.CancelRequested,
-		&v.confirmed, &v.Created, &v.Updated, &v.Started, &v.Finished)
+		&v.confirmed, &v.Created, &v.Updated, &v.Started, &v.Finished, &v.Name, &v.Note)
+	v.Confirmed = v.confirmed != nil
+	v.Diagnosis, v.LastOutput = u.Diagnosis, u.LastOutput
 	v.Message, v.Progress, v.Container = u.Message, u.Progress, u.Container
 	v.ExitCode, v.Operator, v.OutputPath = u.ExitCode, u.Operator, u.OutputPath
 	return v, err
@@ -115,11 +117,19 @@ func listRuns(ctx context.Context, tx pgx.Tx, uid string, forRunner bool) ([]run
 }
 
 func (h *handler) runs(w http.ResponseWriter, r *http.Request, uid string) {
-	var view runner.Runs
+	view := runner.Runs{Results: true}
+	filter, ok := historyQuery(r.URL.Query())
+	if !ok {
+		fail(w, http.StatusBadRequest, "请检查实验筛选条件、时间和分页范围")
+		return
+	}
 	ctx := r.Context()
 	err := h.withRuns(ctx, uid, func(tx pgx.Tx, _ string, inv *runner.Registration) error {
 		var err error
 		view.Runner = inv
+		if filter != nil {
+			return filter.list(ctx, tx, uid, &view)
+		}
 		view.Runs, err = listRuns(ctx, tx, uid, false)
 		return err
 	})
@@ -212,7 +222,7 @@ func runSpec(ctx context.Context, tx pgx.Tx, uid string, req runner.RunRequest) 
 func (h *handler) previewRun(w http.ResponseWriter, r *http.Request, uid string) {
 	var req runner.RunRequest
 	if !decode(r, &req) || !idPattern.MatchString(req.ProjectID) || req.Revision < 1 ||
-		!validText(req.Command, 2048) || req.Argv != nil && (req.Command != "" || !runner.ValidArgv(req.Argv)) ||
+		!validText(req.Name, 80) || !validText(req.Command, 2048) || req.Argv != nil && (req.Command != "" || !runner.ValidArgv(req.Argv)) ||
 		req.Target.GPU == "" || req.Target.Storage == "" {
 		h.runError(w, errRunInput)
 		return
@@ -250,8 +260,8 @@ func (h *handler) previewRun(w http.ResponseWriter, r *http.Request, uid string)
 				}
 			}
 		}
-		v, err = scanRun(tx.QueryRow(ctx, `INSERT INTO runs(user_id,project_id,runner_id,project_binding,spec)
-			VALUES($1,$2,$3,$4,$5) RETURNING `+runFields, uid, req.ProjectID, rid, binding, spec))
+		v, err = scanRun(tx.QueryRow(ctx, `INSERT INTO runs(user_id,project_id,runner_id,project_binding,spec,name)
+			VALUES($1,$2,$3,$4,$5,$6) RETURNING `+runFields, uid, req.ProjectID, rid, binding, spec, strings.TrimSpace(req.Name)))
 		return err
 	})
 	if err != nil {

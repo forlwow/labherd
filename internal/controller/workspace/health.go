@@ -36,6 +36,8 @@ func (s *Store) Check(ctx context.Context) string {
 		"SELECT id,user_id,session_id,secret_hash,inventory,updated_at FROM runners",
 		"SELECT sequence_no,id,user_id,runner_id,project_id,request,state,result,created_at,updated_at FROM preparations",
 		"SELECT " + runFields + ",user_id,project_id FROM runs",
+		"SELECT " + resultFields + ",user_id,runner_id FROM result_tasks",
+		"SELECT id,user_id,run_id,kind,message,is_read,created_at,updated_at FROM notifications",
 		"SELECT " + environmentFields + " FROM environments",
 		"SELECT " + datasetFields + " FROM datasets",
 	} {
@@ -65,7 +67,13 @@ func (s *Store) Check(ctx context.Context) string {
 	    SELECT account.id,'check','/src','','','/out','',env.id,data.id FROM account,env,data RETURNING user_id,id
 	), experiment AS (
 	    INSERT INTO runs(user_id,runner_id,project_id,project_binding,spec)
-	    SELECT project.user_id,worker.id,project.id,'check','{}' FROM project,worker
+	    SELECT project.user_id,worker.id,project.id,'check','{}' FROM project,worker RETURNING id,user_id,runner_id
+	), transfer AS (
+	    INSERT INTO result_tasks(user_id,runner_id,run_id,request)
+	    SELECT user_id,runner_id,id,'{"action":"pull"}' FROM experiment
+	), notice AS (
+	    INSERT INTO notifications(user_id,run_id,kind,message)
+	    SELECT user_id,id,'check','check' FROM experiment
 	)
 	INSERT INTO preparations(user_id,runner_id,project_id,request)
 	SELECT project.user_id,worker.id,project.id,'{}' FROM project,worker`)

@@ -27,6 +27,7 @@ type Node struct {
 
 // Registration contains the public capabilities of this instance.
 type Registration struct {
+	Results    bool   `json:"results,omitempty"`
 	Execution  bool   `json:"execution,omitempty"`
 	StorageOps bool   `json:"storage_ops,omitempty"`
 	Name       string `json:"name"`

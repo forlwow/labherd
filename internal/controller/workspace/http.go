@@ -29,6 +29,7 @@ type handler struct {
 	mu    sync.Mutex
 	hits  map[string]int
 	reset time.Time
+	reads readQueue
 }
 
 // Handler serves the private API. A nil store explicitly advertises monitoring-only mode.
@@ -55,6 +56,14 @@ func Handler(store *Store, log *slog.Logger, nodes *registry.Registry) http.Hand
 	mux.HandleFunc("POST "+Prefix+"runs/preview", h.personal(h.previewRun))
 	mux.HandleFunc("POST "+Prefix+"runs/{id}/confirm", h.personal(h.confirmRun))
 	mux.HandleFunc("POST "+Prefix+"runs/{id}/cancel", h.personal(h.cancelRun))
+	mux.HandleFunc("POST "+Prefix+"runs/{id}/edit", h.personal(h.editRun))
+	mux.HandleFunc("POST "+Prefix+"runs/{id}/results", h.personal(h.submitResult))
+	mux.HandleFunc("GET "+Prefix+"results", h.personal(h.results))
+	mux.HandleFunc("GET "+Prefix+"results/{id}", h.personal(h.result))
+	mux.HandleFunc("POST "+Prefix+"results/{id}/confirm", h.personal(h.confirmResult))
+	mux.HandleFunc("POST "+Prefix+"runner/results", h.personal(h.resultPoll))
+	mux.HandleFunc("GET "+Prefix+"notifications", h.personal(h.notifications))
+	mux.HandleFunc("POST "+Prefix+"notifications/read", h.personal(h.notifications))
 	mux.HandleFunc("GET "+Prefix+"preparations", h.personal(h.preparations))
 	mux.HandleFunc("POST "+Prefix+"preparations", h.personal(h.submit))
 	mux.HandleFunc("PUT "+Prefix+"targets/{id}", h.personal(h.target))
@@ -91,6 +100,9 @@ func Handler(store *Store, log *slog.Logger, nodes *registry.Registry) http.Hand
 			}
 			if r.URL.Path == Prefix+"runner/poll" || r.URL.Path == Prefix+"runner/register" || r.URL.Path == Prefix+"runner/runs" {
 				limit = 4 << 20
+			}
+			if r.URL.Path == Prefix+"runner/results" {
+				limit = 8 << 20
 			}
 			r.Body = http.MaxBytesReader(w, r.Body, limit)
 		}

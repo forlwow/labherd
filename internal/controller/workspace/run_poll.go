@@ -24,20 +24,8 @@ func (h *handler) runPoll(w http.ResponseWriter, r *http.Request, uid string) {
 	ctx := r.Context()
 	var view runner.Runs
 	err := h.withRuns(ctx, uid, func(tx pgx.Tx, rid string, inv *runner.Registration) error {
-		if inv == nil {
-			return errUnauthorized
-		}
-		var authenticated bool
-		if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM runners r JOIN sessions s ON s.id=r.session_id
-			WHERE r.user_id=$1 AND r.id=$2 AND r.secret_hash=$3 AND s.token_hash=$4 AND s.expires_at>now())`,
-			uid, rid, digest(secret), digest(sessionToken(r))).Scan(&authenticated); err != nil {
+		if err := checkRunner(ctx, tx, r, uid, rid, inv); err != nil {
 			return err
-		}
-		if !authenticated {
-			return errUnauthorized
-		}
-		if !inv.Execution {
-			return errExecution
 		}
 		for _, u := range poll.Updates {
 			if err := applyRunUpdate(ctx, tx, uid, rid, u); err != nil {
@@ -102,6 +90,9 @@ func terminalRun(state string) bool {
 // a completed container after reconnecting. Recovery never transitions back to
 // a launchable phase, and a success must include a confirmed zero exit code.
 func validRunUpdate(v storedRun, u runner.RunUpdate) bool {
+	if d := u.Diagnosis; d != nil && (d.Kind == "" || d.Summary == "" || !validText(d.Kind, 64) || !validText(d.Summary, 240) || !validText(d.Evidence, 512)) {
+		return false
+	}
 	if u.Started != nil && (v.confirmed == nil || u.Container == "" || u.Started.IsZero() || (u.State != "running" && !terminalRun(u.State) && u.State != "unknown")) ||
 		u.Finished != nil && (u.Started == nil || u.Finished.Before(*u.Started) || !terminalRun(u.State)) {
 		return false
@@ -154,6 +145,12 @@ func applyRunUpdate(ctx context.Context, tx pgx.Tx, uid, rid string, u runner.Ru
 		if err = mergeRunReport(ctx, tx, v.Run, u.Inventory); err != nil {
 			return err
 		}
+	}
+	if u.LastOutput == nil {
+		u.LastOutput = v.LastOutput
+	}
+	if u.Diagnosis == nil && !terminalRun(u.State) {
+		u.Diagnosis = v.Diagnosis
 	}
 	if u.Container == "" {
 		u.Container = v.Container

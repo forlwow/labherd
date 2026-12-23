@@ -25,6 +25,7 @@ func ValidArgv(argv []string) bool {
 // RunRequest names a project and an explicit single device. Argv preserves CLI
 // argument boundaries. A single command is parsed by the Runner without a shell.
 type RunRequest struct {
+	Name      string   `json:"name,omitempty"`
 	ProjectID string   `json:"project_id"`
 	Revision  int64    `json:"revision"`
 	Target    Target   `json:"target"`
@@ -65,6 +66,11 @@ type RunPlan struct {
 
 // Run retains the original project inputs independently of future edits.
 type Run struct {
+	LastOutput      *time.Time `json:"last_output_at,omitempty"`
+	Name            string     `json:"name,omitempty"`
+	Note            string     `json:"note,omitempty"`
+	Confirmed       bool       `json:"confirmed,omitempty"`
+	Diagnosis       *Diagnosis `json:"diagnosis,omitempty"`
 	ID              string     `json:"id"`
 	Owner           string     `json:"owner"`
 	Work            Work       `json:"work"`
@@ -91,12 +97,16 @@ type Run struct {
 
 // Runs is scoped to the authenticated workspace.
 type Runs struct {
-	Runner *Registration `json:"runner"`
-	Runs   []Run         `json:"runs"`
+	More    bool          `json:"more,omitempty"`
+	Results bool          `json:"results,omitempty"`
+	Runner  *Registration `json:"runner"`
+	Runs    []Run         `json:"runs"`
 }
 
 // RunUpdate acknowledges execution or recovery for one durable experiment.
 type RunUpdate struct {
+	LastOutput *time.Time `json:"last_output_at,omitempty"`
+	Diagnosis  *Diagnosis `json:"diagnosis,omitempty"`
 	// Docker timestamps from the same target remain useful across an outage.
 	Started    *time.Time `json:"started_at,omitempty"`
 	Finished   *time.Time `json:"finished_at,omitempty"`
