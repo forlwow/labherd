@@ -24,7 +24,7 @@ export function pageRange(offset: number) {
 
 export function trimPage(page: OutputWindow, offset: number) {
   let skip = Math.min(Math.max(0, offset - page.start), page.bytes.length);
-  while (skip > 0 && (page.bytes[skip] & 0xc0) === 0x80) skip--;
+  while (skip > 0 && ((page.bytes[skip] ?? 0) & 0xc0) === 0x80) skip--;
   return { ...page, start: page.start + skip, bytes: page.bytes.subarray(skip) };
 }
 
