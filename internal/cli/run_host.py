@@ -218,6 +218,79 @@ def _stop(container):
         raise ValueError("未能确认停止实验。" + message)
 
 
+# Diagnostic evidence is best effort. No log can determine the container state,
+# delay cancellation, or turn a confirmed exit into an uncertain one.
+def _diagnose(req, result, state):
+    from datetime import datetime, timezone
+    if result["state"] not in ("running", "succeeded", "failed"):
+        return
+    root = req.get("output_root")
+    samples = []
+    if root and _run_base(root, req) + "/output" == result.get("output_path"):
+        try:
+            with _area(root, "runs/" + req["id"] + "/logs", False) as logs:
+                if logs is not None:
+                    for name in ("stderr.log", "stdout.log"):
+                        try:
+                            with os.fdopen(plain_fd(logs, name), "rb") as f:
+                                st = os.fstat(f.fileno())
+                                if (not st.st_size or st.st_nlink != 1 or st.st_uid != os.geteuid()
+                                        or mount_id(f.fileno()) != mount_id(logs)):
+                                    continue
+                                stamp = datetime.fromtimestamp(st.st_mtime, timezone.utc).isoformat()
+                                result["last_output_at"] = max(result.get("last_output_at", ""), stamp)
+                                f.seek(max(0, st.st_size - 32768))
+                                samples.append(f.read(32768).decode("utf-8", errors="replace"))
+                        except (OSError, ValueError, OverflowError):
+                            continue
+        except (OSError, ValueError):
+            pass
+    failed = result["state"] == "failed"
+    code = result.get("exit_code")
+    if state.get("OOMKilled"):
+        result["diagnosis"] = dict(kind="host_oom", summary="容器因系统内存不足被终止", evidence="Docker OOMKilled")
+    elif failed and code == 137:
+        result["diagnosis"] = dict(kind="killed", summary="可能被强制终止，原因待核实", evidence="exit 137")
+    elif failed and code in (126, 127):
+        result["diagnosis"] = dict(kind="launch", summary="请核对程序路径和执行权限", evidence="exit " + str(code))
+    else:
+        diagnosis = _classify([state.get("Error") or ""] + samples, failed)
+        if diagnosis:
+            result["diagnosis"] = diagnosis
+        elif failed and code == 74:
+            result["diagnosis"] = dict(kind="io", summary="可能发生日志写入故障，请检查磁盘或程序退出原因",
+                                       evidence="exit 74")
+
+
+def _classify(samples, failed):
+    # Use the final exception of a chained traceback. Warnings are observations,
+    # including when the program handles its own error and returns success.
+    patterns = [
+        (r"torch\.cuda\.OutOfMemoryError\b|CUDA (?:error: )?out of memory\b|CUDA_ERROR_OUT_OF_MEMORY",
+         "cuda_oom", "GPU 显存不足"),
+        (r"No space left on device|Disk quota exceeded|\[Errno (?:28|122)\]|磁盘空间不足|写入配额耗尽",
+         "disk_full", "磁盘空间或写入配额不足"),
+        (r"FileNotFoundError:|No such file or directory", "missing_file", "找不到文件或目录"),
+        (r"PermissionError:|Permission denied", "permission", "权限不足"),
+        (r"^(?:[\w.]+\.)?([A-Za-z_][\w]{0,70}(?:Error|Exception)|Exception):", "exception", "程序异常"),
+    ]
+    for sample in samples:
+        # Limit work even for a terminal dumping huge numbers of progress updates.
+        if not sample:
+            continue
+        for raw in reversed(sample.splitlines()[-200:]):
+            line = re.sub(r"\x1b\[[0-9;]*m", "", raw[:1024]).strip()
+            for expr, kind, label in patterns:
+                match = re.search(expr, line, flags=re.I)
+                if not match:
+                    continue
+                if kind == "exception":
+                    label += " · " + match.group(1)
+                evidence = "".join(c if c.isprintable() else " " for c in line)[:400]
+                return dict(kind=kind, summary=label if failed else "输出中出现" + label, evidence=evidence)
+    return None
+
+
 def _terminal_state(container):
     state = container["State"]
     times = {}
@@ -319,6 +392,7 @@ def _status(req, fd, name, binding, cancel):
     elif _exists(fd, "cancel") and _read(fd, "cancel") and result["state"] in ("failed", "succeeded"):
         result.update(state="canceled", message="训练已停止，保留已有输出")
     result.update(operator=record.get("operator", ""), output_path=record.get("output_path", ""))
+    _diagnose(req, result, container["State"])
     return result
 
 
@@ -328,13 +402,20 @@ def _status(req, fd, name, binding, cancel):
 _TRAIN = r"""
 import os, selectors, signal, subprocess, sys
 os.umask(0o077)
-with open("/labherd/logs/stdout.log", "xb") as out, open("/labherd/logs/stderr.log", "xb") as err:
+def io_failure(kind, value, trace):
+    if issubclass(kind, OSError):
+        # The log filesystem itself may be full, including at fsync/close.
+        os._exit(74)
+    sys.__excepthook__(kind, value, trace)
+sys.excepthook = io_failure
+with open("/labherd/logs/stdout.log", "xb") as out, open("/labherd/logs/stderr.log", "xb") as err, open("/labherd/logs/combined.log", "xb") as combined:
     try:
         p = subprocess.Popen(sys.argv[1:], stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
     except OSError as exc:
-        err.write(("Failed to start training: %s\n" % exc).encode("utf-8", errors="replace"))
-        err.flush()
-        os.fsync(err.fileno())
+        for f in (err, combined):
+            f.write(("Failed to start training: %s\n" % exc).encode("utf-8", errors="replace"))
+            f.flush()
+            os.fsync(f.fileno())
         sys.exit(127 if isinstance(exc, FileNotFoundError) else 126)
     def forward(signum, frame):
         if p.poll() is None:
@@ -350,10 +431,12 @@ with open("/labherd/logs/stdout.log", "xb") as out, open("/labherd/logs/stderr.l
                     if data:
                         event.data.write(data)
                         event.data.flush()
+                        combined.write(data)
+                        combined.flush()
                     else:
                         sel.unregister(event.fd)
         code = p.wait()
-        for f in (out, err):
+        for f in (out, err, combined):
             os.fsync(f.fileno())
     finally:
         forward(signal.SIGKILL, None)
@@ -879,7 +962,11 @@ def _host_request(req):
                         return dict(state="unknown", message=("启动状态待核实。" + str(exc))[:400])
                     if _exists(fd, "cancel"):
                         return dict(state="canceled", message="已取消启动，保留已写入的文件")
-                    return dict(state="failed", message=str(exc)[:400])
+                    failure = dict(state="failed", message=str(exc)[:400])
+                    diagnosis = _classify([str(exc)], True)
+                    if diagnosis:
+                        failure["diagnosis"] = diagnosis
+                    return failure
             finally:
                 with _locked(fd):
                     _release(fd)
