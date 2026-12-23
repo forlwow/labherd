@@ -1,8 +1,32 @@
 """Single endpoint for a storage operation. Opens everything relative to pinned directories."""
 
+import signal
+import time
 import uuid
 
 CHUNK = 1024 * 1024
+
+
+def progress(stage, done=0, total=0, files=0, count=0):
+    # Never put progress in the payload stream or include filenames.
+    print("LH-PROGRESS", json.dumps(dict(stage=stage, bytes=done, total_bytes=total,
+                                         files=files, total_files=count)), file=sys.stderr, flush=True)
+
+
+class CopyProgress:
+    def __init__(self, loc):
+        self.total, self.count = loc["bytes"], loc.get("files", 0)
+        self.done = self.files = self.last = 0
+        self.update()
+
+    def update(self, size=0, files=0):
+        self.done += size
+        if self.count:
+            self.files += files
+        now = time.monotonic()
+        if now - self.last >= 0.5:
+            self.last = now
+            progress("transfer", self.done, self.total, self.files, self.count)
 
 
 def checked_id(value):
@@ -112,7 +136,7 @@ class Tree:
         return self
 
 
-def unpack(fd, record, limit, depth=0):
+def unpack(fd, record, limit, stats, depth=0):
     kind, name, *rest = record
     checked_name(name)
     stream = sys.stdin.buffer
@@ -121,7 +145,7 @@ def unpack(fd, record, limit, depth=0):
         child = open_folder(fd, name)
         try:
             while (entry := read_line(stream)) != ["end"]:
-                limit = unpack(child, entry, limit, depth+1)
+                limit = unpack(child, entry, limit, stats, depth+1)
             os.fsync(child)
         finally:
             os.close(child)
@@ -137,11 +161,14 @@ def unpack(fd, record, limit, depth=0):
                 if not block:
                     raise ValueError("文件传输中断")
                 dst.write(block)
+                stats.update(size=len(block))
                 size -= len(block)
             dst.flush()
             os.fsync(dst.fileno())
+        stats.update(files=1)
     elif depth and kind == "link":
         os.symlink(link_target(rest[0], depth - 1), name, dir_fd=fd)
+        stats.update(files=1)
     else:
         raise ValueError("未知文件类型")
     return limit
@@ -157,7 +184,7 @@ def storage_path(req, code=None):
 @contextlib.contextmanager
 def folder(req, code=None, create=False):
     path = storage_path(req, code)
-    with directory(path, req["root"]["mount"], create, keep=True) as (handle, partial):
+    with directory(path, req["root"]["mount"], create, req["root"].get("mount_id"), keep=True) as (handle, partial):
         if partial:
             yield None
             return
@@ -178,7 +205,7 @@ def current(fd):
 
 
 def location(req, asset, fd, name, path, copy="", active=False, stream=None):
-    tree = Tree(stream).walk(fd, name)
+    tree = Tree(stream, verify=req.get("verify_content", False)).walk(fd, name)
     version = fingerprint([tree.version.hexdigest(), mount_id(fd), asset])
     return dict(asset, node_id=req["node"], root=req["root"]["path"] if copy else "",
                 path=path, mount=req["root"]["mount"], copy_id=copy, version=version,
@@ -328,10 +355,29 @@ def send_or_clean(req):
         return {"removed": key}
 
 
+@contextlib.contextmanager
+def receive_signals():
+    # The CLI cancels the entire helper process group. Let the recipient
+    # unwind any partial writes, then finish publication or cleanup atomically.
+    signals = (signal.SIGTERM, signal.SIGHUP)
+    def protect():
+        for sig in signals:
+            signal.signal(sig, signal.SIG_IGN)
+    def interrupt(signum, frame):
+        protect()
+        raise InterruptedError("副本接收已取消")
+    previous = {sig: signal.signal(sig, interrupt) for sig in signals}
+    try:
+        yield protect
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
 def receive_copy(req):
     asset, key = req["asset"], checked_id(req["job"])
     code = asset["asset_id"] if asset["kind"] == "code" else None
-    with folder(req, code, True) as fd:
+    with folder(req, code, True) as fd, receive_signals() as protect:
         need = req["from"]["bytes"]
         space_check(fd, dict(req["root"]), need, False)
         pending = ".incoming-" + secrets.token_hex(16)
@@ -342,14 +388,17 @@ def receive_copy(req):
             header = read_line(stream)
             if header[1] != "data" or (code and header[0] != "dir"):
                 raise ValueError("无效的传输根目录")
-            if unpack(stage, header, need) != 0:
+            stats = CopyProgress(req["from"])
+            if unpack(stage, header, need, stats) != 0:
                 raise ValueError("传输大小不符")
             expected, = read_line(stream)
+            progress("verify", stats.done, need, stats.files, stats.count)
             tree = Tree(verify=True).walk(stage, "data")
             if tree.content.hexdigest() != expected or tree.size != need:
                 raise ValueError("写入后读回校验失败")
             if key in os.listdir(fd):
                 raise ValueError("目标副本已存在")
+            protect()
             if code:
                 os.rename("data", key, src_dir_fd=stage, dst_dir_fd=fd)
                 if not current(fd):
@@ -368,9 +417,12 @@ def receive_copy(req):
                 pending = None
             os.fsync(fd)
         finally:
-            os.close(stage)
-            if pending:
-                remove_tree(fd, pending)
+            protect()
+            try:
+                if pending:
+                    remove_tree(fd, pending, stage)
+            finally:
+                os.close(stage)
     return {"verified": key}
 
 

@@ -80,24 +80,57 @@ def remote(ssh, req):
     return json.loads(p.stdout)
 
 
-def send_files(ssh, req, stage, previous):
-    args = ["rsync", "--checksum", "--recursive", "--perms"]
+def send_files(ssh, req, stage, previous, total):
+    # %b makes rsync print this record after each file, without its path.
+    # Short transfers can finish without a parseable progress2 sample.
+    args = ["rsync", "--checksum", "--recursive", "--perms", "--info=progress2",
+            "--out-format=LH-FILE %i %l %b", "--no-human-readable", "--outbuf=N"]
     if previous:
         args.append("--copy-dest=../" + previous)
+
+    def run(dest):
+        # rsync's percentage includes unchanged --copy-dest files. Divide the
+        # actual logical transfer count by the verified diff size instead.
+        progress("transfer", 0, total)
+        last = completed = 0
+        next_report = 0
+        with subprocess.Popen([*args, "--", stage + "/", dest], stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, text=True, errors="replace") as proc:
+            for line in proc.stdout:
+                # Count only sent files, never unchanged --copy-dest entries.
+                # Both sources describe the same bytes, so never add them.
+                record = re.match(r"LH-FILE [<>]f\S*\s+(\d+)\s+", line)
+                if record:
+                    completed += int(record[1])
+                sample = re.match(r"\s*(\d+(?:,\d{3})*)\s+\d+(?:\.\d+)?%", line)
+                done = max(completed, int(sample[1].replace(",", "")) if sample else 0)
+                if last < done < total and time.monotonic() >= next_report:
+                    last = done
+                    next_report = time.monotonic() + 0.5
+                    progress("transfer", last, total)
+            if proc.wait():
+                raise subprocess.CalledProcessError(proc.returncode, "rsync")
+        # Progress lines are optional, and the last one can precede an I/O
+        # error. Only a successful exit completes the transfer. The receiver
+        # still verifies the snapshot before publishing it.
+        if total:
+            progress("transfer", total, total)
+
     if ssh:
         args.extend(["-e", shlex.join(SSH), "--rsync-path=" + remote_cmd(req, True)])
-        subprocess.run([*args, "--", stage + "/", ssh + ":./"], check=True, stdin=subprocess.DEVNULL)
+        run(ssh + ":./")
     else:
         original = os.open(".", os.O_DIRECTORY | os.O_RDONLY)
         try:
             receive(req)
-            subprocess.run([*args, "--", stage + "/", "./"], check=True, stdin=subprocess.DEVNULL)
+            run("./")
         finally:
             os.fchdir(original)
             os.close(original)
 
 
 def prepare(args):
+    progress("inspect")
     req, work, ssh = args["request"], args["work"], args["ssh"]
     sync = work["action"] == "sync"
     source = work["source_path"]
@@ -130,20 +163,28 @@ def prepare(args):
         size = sum(v[0] for v in entries.values())
         expected = fingerprint(entries)
         digest = fingerprint([req["project"], req["root"]["path"], req["device"], req["mount_id"], expected, base])
-        out.update(added=len(new), changed=len(changed), deleted=len(removed), snapshot_bytes=size,
+        out.update(source_digest=expected, snapshot_id=(last if last and not (new or changed or removed) else req["job"]),
+                   added=len(new), changed=len(changed), deleted=len(removed), snapshot_bytes=size,
                    transfer_bytes=sum(entries[k][0] for k in new | changed), changes=changes, digest=digest)
         if (new or changed or removed) and size > args["usable"]:
             return dict(out, shortfall_bytes=size-args["usable"], error="目标盘空间或写入预算不足")
         if not sync:
             return out
-        if digest != work["digest"]:
+        # Two GPUs can confirm the same change before either transfer
+        # finishes. Keep the promised snapshot ID and use --copy-dest from
+        # the identical version. Never accept a different source or disk.
+        identical = req.get("run_digest") == expected and old == entries
+        if digest != work["digest"] and not identical:
             raise ValueError("源码、目标盘或基准快照已改变，请重新预览")
-        if not new and not changed and not removed and last:
+        if identical:
+            out["snapshot_id"] = req["job"]
+        elif not new and not changed and not removed and last:
             out["snapshot"] = os.path.join(req["root"]["path"], ".labherd", "snapshots", req["project"], last)
             return out
         req["nonce"] = secrets.token_hex(16)
         try:
-            send_files(ssh, dict(req, op="receive", size=size), stage, last)
+            send_files(ssh, dict(req, op="receive", size=size), stage, last, out["transfer_bytes"])
+            progress("verify", out["transfer_bytes"], out["transfer_bytes"])
             out.update(remote(ssh, dict(req, op="publish", expected=expected, base=base)))
         except BaseException:
             try:

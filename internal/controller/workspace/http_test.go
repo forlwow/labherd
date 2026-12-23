@@ -14,7 +14,7 @@ import (
 func TestHandler_MonitorOnly(t *testing.T) {
 	t.Parallel()
 	h := Handler(nil, slog.New(slog.DiscardHandler), nil)
-	for _, endpoint := range []string{"session", "projects", "environments", "datasets", "login", "logout", "runner/register", "runner/poll", "preparations", "targets"} {
+	for _, endpoint := range []string{"session", "projects", "environments", "datasets", "login", "logout", "runner/register", "runner/poll", "preparations", "targets", "runner/runs", "runs", "runs/preview"} {
 		w := httptest.NewRecorder()
 		method := http.MethodGet
 		if endpoint == "login" || endpoint == "logout" {

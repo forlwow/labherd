@@ -22,9 +22,17 @@ func TestRun_HelpOffline(t *testing.T) {
 		{[]string{"-h"}, "help-agent"},
 		{[]string{"--help"}, "help-agent"},
 		{[]string{"help"}, "help-agent"},
+		{[]string{"help"}, "run PROJECT --dry-run"},
 		{[]string{"help", "nodes"}, "--min-vram SIZE"},
 		{[]string{"nodes", "-h"}, "--min-vram SIZE"},
 		{[]string{"help", "doctor"}, "--storage PATH"},
+		{[]string{"help", "run"}, "--confirm ID"},
+		{[]string{"help", "run"}, "--json -- python train.py --lr"},
+		{[]string{"help", "run"}, "LABHERD_OUTPUT"},
+		{[]string{"help", "runner"}, "labherd runner --execute --source"},
+		{[]string{"help", "status"}, "output_path"},
+		{[]string{"help", "cancel"}, "labherd status ID"},
+		{[]string{"runner", "--help"}, "--execute"},
 		{[]string{"runner", "--help"}, "--job-timeout DURATION"},
 		{[]string{"doctor", "--all", "--write-test", "--help"}, "--gpu-test IMAGE"},
 		{[]string{"help-agent"}, "result.status"},
@@ -39,7 +47,7 @@ func TestRun_HelpOffline(t *testing.T) {
 			t.Errorf("%v: %v stderr=%q stdout=%q", tc.args, err, &stderr, &out)
 		}
 	}
-	for _, name := range []string{"nodes", "doctor"} {
+	for _, name := range []string{"nodes", "doctor", "runner", "run", "runs", "status", "cancel"} {
 		a, _ := invoke(t, "help", name)
 		b, _ := invoke(t, name, "--help")
 		if a != b {
@@ -70,6 +78,22 @@ func TestRun_AgentGuide(t *testing.T) {
 			t.Errorf("missing exit code %d", i)
 		}
 	}
+	for _, want := range []string{"runner.execution", "state=ready", "run --confirm ID --json", "cancel_requested", "state=succeeded", "LABHERD_OUTPUT"} {
+		if !strings.Contains(strings.Join(g.Guidance, "\n"), want) {
+			t.Errorf("missing guidance for %s", want)
+		}
+	}
+	for _, tc := range []struct{ cmd, name, effect string }{
+		{"runner", "--execute", "authorize_execution"},
+		{"run", "--confirm", "launch_experiment"},
+		{"run", "--hold", "hold_gpu_memory"},
+	} {
+		if !slices.ContainsFunc(g.Commands[tc.cmd].Flags, func(f flagHelp) bool {
+			return f.Name == tc.name && f.Effect == tc.effect
+		}) {
+			t.Errorf("missing warning for %s %s", tc.cmd, tc.name)
+		}
+	}
 	effects := map[string]string{"--write-test": "temporary_write", "--gpu-test": "run_container"}
 	for cmd, result := range map[string]string{"nodes": "nodes[]", "doctor": "reports[]"} {
 		c := g.Commands[cmd]
@@ -94,7 +118,7 @@ func TestRun_AgentGuide(t *testing.T) {
 func TestRun_HelpErrors(t *testing.T) {
 	t.Setenv("LABHERD_CONFIG", "/private/config")
 	for _, args := range [][]string{
-		{"help", "run"},
+		{"help", "unrecognized"},
 		{"help", "doctor", "--all"},
 		{"help-agent", "--all"},
 		{"help-agent", "--json", "--write-test"},

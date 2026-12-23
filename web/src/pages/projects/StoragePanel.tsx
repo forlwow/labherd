@@ -30,24 +30,31 @@ import {
 } from '../../api/storage';
 import { workspaceError, type Project } from '../../api/workspace';
 import { formatBytes } from '../../utils/format';
+import { ActionHint } from './ActionHint';
+import { TaskCard, WorkspaceActivity } from './TaskProgress';
 import classes from './ProjectsPage.module.css';
 
 interface Props {
   userID: string;
   projects: Project[];
-  initialProject: string;
+  initialFilter: { project?: string; asset?: string };
   onError: (e: unknown) => void;
 }
 
 type Selected = { action: Operation; loc: Location; asset: Asset };
-const names = { ...actions, scan: '盘点' };
+const explanations = {
+  copy: '将所选位置的完整文件复制到另一块盘或服务器，校验新副本并保留来源。',
+  move: '先复制并读回校验，成功后清理选中的原副本。保留只读原件和项目的默认选盘。',
+  clean: '永久清理这一个托管副本。保留原件、其他副本和项目关联。',
+};
 
 function originCode(l: Location) {
   return l.kind === 'code' && !l.copy_id;
 }
 
-export function StoragePanel({ userID, projects, initialProject, onError }: Props) {
-  const [project, setProject] = useState(initialProject);
+export function StoragePanel({ userID, projects, initialFilter, onError }: Props) {
+  const [project, setProject] = useState(initialFilter.project ?? '');
+  const [assetKey, setAssetKey] = useState(initialFilter.asset ?? '');
   const [kind, setKind] = useState('');
   const [selectedNode, setNode] = useState('');
   const [selected, setSelected] = useState<Selected | null>(null);
@@ -85,7 +92,9 @@ export function StoragePanel({ userID, projects, initialProject, onError }: Prop
   const node = nodes.includes(selectedNode) ? selectedNode : '';
   if (selectedNode !== node) setNode(node);
   const term = filter.trim().toLowerCase();
+  const pinned = data.assets.find((a) => a.kind + ':' + a.asset_id === assetKey);
   const groups = data.assets.flatMap((asset) => {
+    if (assetKey && asset !== pinned) return [];
     if ((kind && asset.kind !== kind) || (project && !asset.projects.some((p) => p.id === project)))
       return [];
     const items = data.locations.filter(
@@ -139,36 +148,54 @@ export function StoragePanel({ userID, projects, initialProject, onError }: Prop
               : '还未盘点'}
           </Text>
         </Stack>
-        <Button
-          size="sm"
-          loading={pending || data.busy}
-          disabled={!canStart}
-          onClick={() => void submit({ action: 'scan' })}
-        >
-          盘点已授权位置
-        </Button>
+        <ActionHint text="读取 Runner 已授权的目录，更新原件与托管副本的位置、大小和文件数，不复制文件。">
+          <Button
+            size="sm"
+            loading={
+              data.busy &&
+              job?.request.action === 'scan' &&
+              (job.state === 'running' || job.state === 'queued')
+            }
+            disabled={!canStart}
+            onClick={() => void submit({ action: 'scan' })}
+          >
+            盘点已授权位置
+          </Button>
+        </ActionHint>
       </Group>
       <Text size="sm" c="dimmed">
-        原件只读。源码通过「准备代码」增量同步。复制环境只保存文件，运行前仍需验证 Conda 路径和 CUDA
-        扩展。
+        原件只读。源码通过项目卡片的「同步代码」增量同步。复制环境只保存文件，运行前仍需验证 Conda
+        路径和 CUDA 扩展。
       </Text>
       {error && <Alert color="red">{error}</Alert>}
-      {job && (
-        <Alert color={job.state === 'failed' ? 'red' : job.state === 'done' ? 'teal' : 'blue'}>
-          {names[job.request.action]} ·{' '}
-          {job.result?.message ?? (job.state === 'queued' ? '等待 Runner 领取' : '正在执行')}
-        </Alert>
+      {data.busy && job?.state !== 'running' && job?.state !== 'queued' ? (
+        <WorkspaceActivity userID={userID} onError={onError} />
+      ) : (
+        job && <TaskCard job={job} />
       )}
       {Object.entries(data.errors ?? {}).map(([id, msg]) => (
         <Alert key={id} color="orange" title={id + ' · 部分位置未核实'} className={classes.wrap}>
           {msg}
         </Alert>
       ))}
+      {assetKey && (
+        <Group gap="xs">
+          <Text size="sm" fw={600} className={classes.wrap}>
+            {pinned ? kinds[pinned.kind] + ' · ' + pinned.name : '该资源已不在清单中'}
+          </Text>
+          <Button variant="subtle" size="xs" onClick={() => setAssetKey('')}>
+            显示全部资源
+          </Button>
+        </Group>
+      )}
       <Group gap="sm" align="end">
         <NativeSelect
           label="关联项目"
           value={project}
-          onChange={(e) => setProject(e.currentTarget.value)}
+          onChange={(e) => {
+            setAssetKey('');
+            setProject(e.currentTarget.value);
+          }}
           data={[
             { label: '全部项目', value: '' },
             ...projects.map((p) => ({
@@ -180,7 +207,10 @@ export function StoragePanel({ userID, projects, initialProject, onError }: Prop
         <NativeSelect
           label="资源类型"
           value={kind}
-          onChange={(e) => setKind(e.currentTarget.value)}
+          onChange={(e) => {
+            setAssetKey('');
+            setKind(e.currentTarget.value);
+          }}
           data={[
             { label: '全部类型', value: '' },
             ...Object.entries(kinds).map(([value, label]) => ({ value, label })),
@@ -208,91 +238,117 @@ export function StoragePanel({ userID, projects, initialProject, onError }: Prop
           暂无匹配资源
         </Text>
       )}
-      {groups.map(({ asset, rows }) => (
-        <Paper key={asset.kind + asset.asset_id} withBorder p="md" className={classes.wrap}>
-          <Stack gap="xs">
-            <Group gap="xs">
-              <Badge variant="light" color={asset.detached ? 'gray' : 'blue'}>
-                {kinds[asset.kind]}
-              </Badge>
-              <Title order={4} size="md">
-                {asset.name}
-              </Title>
-              {asset.detached && (
-                <Badge color="orange" variant="light">
-                  已解除登记
+      <div className={classes.storageCards}>
+        {groups.map(({ asset, rows }) => (
+          <Paper
+            key={asset.kind + asset.asset_id}
+            withBorder
+            radius="md"
+            p="md"
+            className={classes.card}
+          >
+            <Stack gap="xs">
+              <Group gap="xs">
+                <Badge variant="light" color={asset.detached ? 'gray' : 'blue'}>
+                  {kinds[asset.kind]}
                 </Badge>
-              )}
-            </Group>
-            <Text size="sm" c="dimmed">
-              {projectNames(asset.projects)}
-            </Text>
-            {!rows.length && (
-              <Text size="sm">
-                未发现已核实的位置 · {asset.source} · 请检查 Runner 的原件授权并盘点
-              </Text>
-            )}
-            {rows.map((loc) => (
-              <Group
-                key={loc.id}
-                justify="space-between"
-                gap="sm"
-                pt="sm"
-                style={{ borderTop: '1px solid var(--mantine-color-default-border)' }}
-              >
-                <Stack gap={3} style={{ flex: '1 1 320px', minWidth: 0 }}>
-                  <Group gap="xs">
-                    <Text size="sm" fw={600}>
-                      {loc.node_id}
-                    </Text>
-                    <Text ff="monospace" size="sm">
-                      {loc.mount}
-                    </Text>
-                    <Badge variant="light" color={loc.copy_id ? 'teal' : 'gray'}>
-                      {loc.current ? '当前快照' : loc.copy_id ? '托管副本' : '只读原件'}
-                    </Badge>
-                    {loc.unverified && <Badge color="orange">未核实</Badge>}
-                    {!originCode(loc) && (
-                      <Text size="xs" c="dimmed">
-                        {formatBytes(loc.bytes)} · {loc.files} 个文件
-                      </Text>
-                    )}
-                  </Group>
-                  <Text size="xs" ff="monospace" c="dimmed">
-                    {loc.path}
-                  </Text>
-                  {loc.source !== undefined && loc.source !== asset.source && (
-                    <Text size="xs" c="orange">
-                      复制时来源为 {loc.source}
-                    </Text>
-                  )}
-                </Stack>
-                {!loc.unverified && !originCode(loc) && (
-                  <Group gap={4}>
-                    {(Object.keys(actions) as Operation[])
-                      .filter((op) => op === 'copy' || loc.copy_id)
-                      .map((action) => (
-                        <Button
-                          key={action}
-                          variant={action === 'clean' ? 'subtle' : 'default'}
-                          color={action === 'clean' ? 'red' : undefined}
-                          size="xs"
-                          disabled={!canStart}
-                          onClick={() => {
-                            setSelected({ action, loc, asset });
-                            setError('');
-                          }}
-                        >
-                          {actions[action]}
-                        </Button>
-                      ))}
-                  </Group>
+                <Title order={4} size="md">
+                  {asset.name}
+                </Title>
+                {asset.detached && (
+                  <Badge color="orange" variant="light">
+                    已解除登记
+                  </Badge>
                 )}
               </Group>
-            ))}
-          </Stack>
-        </Paper>
-      ))}
+              {asset.projects.length > 1 ? (
+                <details className={classes.references}>
+                  <summary>关联 {asset.projects.length} 个项目</summary>
+                  <ul className={classes.names}>
+                    {asset.projects.map((p) => (
+                      <li key={p.id}>{projectNames([p])}</li>
+                    ))}
+                  </ul>
+                </details>
+              ) : (
+                <Text size="sm" c="dimmed">
+                  {projectNames(asset.projects)}
+                </Text>
+              )}
+              {!rows.length && (
+                <Text size="sm">
+                  未发现已核实的位置 · {asset.source} · 请检查 Runner 的原件授权并盘点
+                </Text>
+              )}
+              {!!rows.length && (
+                <details className={classes.locations} open>
+                  <summary>
+                    {rows.length} 个位置 · {rows.filter((l) => !!l.copy_id).length} 个托管副本
+                  </summary>
+                  {rows.map((loc) => (
+                    <Group
+                      key={loc.id}
+                      justify="space-between"
+                      gap={6}
+                      className={classes.location}
+                    >
+                      <Stack gap={3} style={{ flex: '1 1 260px', minWidth: 0 }}>
+                        <Group gap="xs">
+                          <Text size="sm" fw={600}>
+                            {loc.node_id}
+                          </Text>
+                          <Text ff="monospace" size="sm">
+                            {loc.mount}
+                          </Text>
+                          <Badge variant="light" color={loc.copy_id ? 'teal' : 'gray'}>
+                            {loc.current ? '当前快照' : loc.copy_id ? '托管副本' : '只读原件'}
+                          </Badge>
+                          {loc.unverified && <Badge color="orange">未核实</Badge>}
+                          {!originCode(loc) && (
+                            <Text size="xs" c="dimmed">
+                              {formatBytes(loc.bytes)} · {loc.files} 个文件
+                            </Text>
+                          )}
+                        </Group>
+                        <Text size="xs" ff="monospace" c="dimmed">
+                          {loc.path}
+                        </Text>
+                        {loc.source !== undefined && loc.source !== asset.source && (
+                          <Text size="xs" c="orange">
+                            复制时来源为 {loc.source}
+                          </Text>
+                        )}
+                      </Stack>
+                      {!loc.unverified && !originCode(loc) && (
+                        <Group gap={4}>
+                          {(Object.keys(actions) as Operation[])
+                            .filter((op) => op === 'copy' || loc.copy_id)
+                            .map((action) => (
+                              <ActionHint key={action} text={explanations[action]}>
+                                <Button
+                                  variant={action === 'clean' ? 'subtle' : 'default'}
+                                  color={action === 'clean' ? 'red' : undefined}
+                                  size="xs"
+                                  disabled={!canStart}
+                                  onClick={() => {
+                                    setSelected({ action, loc, asset });
+                                    setError('');
+                                  }}
+                                >
+                                  {actions[action]}
+                                </Button>
+                              </ActionHint>
+                            ))}
+                        </Group>
+                      )}
+                    </Group>
+                  ))}
+                </details>
+              )}
+            </Stack>
+          </Paper>
+        ))}
+      </div>
       {selected && (
         <StorageDialog
           selected={selected}
@@ -378,8 +434,17 @@ function StorageDialog({
     >
       <Stack className={classes.wrap}>
         <Text size="sm">
-          {source.node_id} · {source.path} · {formatBytes(source.bytes)}
+          来源 · {source.node_id} · {source.path} · {formatBytes(source.bytes)} · {source.files}{' '}
+          个文件
         </Text>
+        {!plan && (
+          <Text size="sm" c="dimmed">
+            {explanations[action]}
+            {asset.kind === 'environment' &&
+              action !== 'clean' &&
+              '只复制环境文件，运行前仍需验证 Conda 路径和 CUDA 扩展。'}
+          </Text>
+        )}
         {action !== 'clean' && (
           <NativeSelect
             label="目标服务器、挂载点和目录"
@@ -394,6 +459,11 @@ function StorageDialog({
         )}
         {plan && (
           <>
+            {action !== 'clean' && (
+              <Text size="sm" fw={600}>
+                目标 · {plan.node_id} · {plan.root}
+              </Text>
+            )}
             <Text size="sm">关联项目 · {projectNames(plan.projects)}</Text>
             <Alert color={action === 'clean' ? 'red' : 'blue'}>
               {action === 'clean'

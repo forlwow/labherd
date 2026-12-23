@@ -100,8 +100,13 @@ def directory(path, mount, create, previous=None, *, keep=False):
                 if not create:
                     partial = True
                     break
-                os.mkdir(part, 0o700, dir_fd=parent)
-                created = True
+                try:
+                    os.mkdir(part, 0o700, dir_fd=parent)
+                    created = True
+                except FileExistsError:
+                    # Another confirmed run may have initialized this parent.
+                    # Reopen with the same no-link and mount checks below.
+                    pass
                 fd = os.open(part, flags, dir_fd=parent)
             stack.callback(os.close, fd)
             if created and not keep:

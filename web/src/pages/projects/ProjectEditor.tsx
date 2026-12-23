@@ -205,7 +205,7 @@ export function ProjectEditor({
           </Text>
           {copy && (
             <Alert color="blue">
-              已清空输出目录，仅保留可用的资源关联。请核对新名称和启动命令中的路径。
+              只复制配置，不复制文件。已清空输出目录，仅保留可用的资源关联。请核对新名称和启动命令中的路径。
             </Alert>
           )}
           {refreshFailed && <Alert color="orange">列表刷新失败，已保存的资源仍可使用。</Alert>}

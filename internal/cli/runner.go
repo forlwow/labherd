@@ -56,10 +56,15 @@ func startRunner(ctx context.Context, c *workspaceClient, cfg config, o privateO
 		}
 		allowed[path] = info
 	}
+	if o.execute && len(allowed) == 0 {
+		return errors.New("--execute 需要至少一个明确授权的 --source")
+	}
+	inv.Execution = o.execute
 	var key [32]byte
 	rand.Read(key[:])
 	c.secret = base64.RawURLEncoding.EncodeToString(key[:])
-	if err = c.request(ctx, "POST", "runner/register", inv, nil); err != nil {
+	var capabilities struct{ Progress, Execution bool }
+	if err = c.request(ctx, "POST", "runner/register", inv, &capabilities); err != nil {
 		return err
 	}
 	defer func() {
@@ -67,8 +72,15 @@ func startRunner(ctx context.Context, c *workspaceClient, cfg config, o privateO
 		defer cancel()
 		_ = c.request(stop, "POST", "runner/poll", runner.Poll{Stop: true}, nil)
 	}()
-	_, _ = fmt.Fprintf(stderr, "Runner 已上线，%d 个目标，%d 个授权源码目录。仅处理当前工作区的检查、代码同步和存储操作。\n", len(inv.Nodes), len(allowed))
-	return runner.Serve(ctx, c.exchange, func(ctx context.Context, j runner.Job) (runner.Result, error) {
+	_, _ = fmt.Fprintf(stderr, "Runner 已上线，%d 个目标，%d 个授权源码目录。正在等待任务，可在网页或另一终端用 labherd jobs 查看进度。\n", len(inv.Nodes), len(allowed))
+	poll := func(ctx context.Context, p runner.Poll) (*runner.Job, error) {
+		// Earlier Controllers reject unknown request fields.
+		if !capabilities.Progress {
+			p.Progress = nil
+		}
+		return c.exchange(ctx, p)
+	}
+	execute := func(ctx context.Context, j runner.Job) (runner.Result, error) {
 		if o.jobTimeout > 0 {
 			var cancel context.CancelFunc
 			ctx, cancel = context.WithTimeout(ctx, o.jobTimeout)
@@ -78,11 +90,28 @@ func startRunner(ctx context.Context, c *workspaceClient, cfg config, o privateO
 			return runner.Result{}, errors.New("存储任务不属于当前工作区")
 		}
 		result, err := executeJob(ctx, cfg, allowed, j)
+		result.SourceDigest, result.SnapshotID = "", "" // Local fields, unknown to older Controllers.
 		if err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			return result, fmt.Errorf("准备任务超过 --job-timeout %s，请检查目标后重试", o.jobTimeout)
 		}
 		return result, err
-	})
+	}
+	if !o.execute {
+		return runner.Serve(ctx, poll, execute)
+	}
+	if !capabilities.Execution {
+		return errors.New("当前 Controller 不支持实验执行，请升级后重试")
+	}
+	_, _ = fmt.Fprintln(stderr, "已授权执行本人确认的单卡实验，可用 labherd runs 查看。")
+	work, cancel := context.WithCancel(ctx)
+	defer cancel()
+	done := make(chan error, 2)
+	go func() { done <- runner.Serve(work, poll, execute) }()
+	go func() { done <- serveRuns(work, c, cfg, allowed) }()
+	err = <-done
+	cancel()
+	<-done
+	return err
 }
 
 func (c *workspaceClient) exchange(ctx context.Context, p runner.Poll) (*runner.Job, error) {

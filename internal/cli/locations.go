@@ -34,6 +34,7 @@ type endpoint struct {
 
 type authorizedRoot struct {
 	root
+	MountID  string   `json:"mount_id,omitempty"`
 	Purposes []string `json:"uses"`
 }
 
@@ -64,7 +65,7 @@ func storageEndpoints(cfg config, work runner.Work, policy authorizer) ([]endpoi
 					return nil, err
 				}
 			}
-			ep.Roots = append(ep.Roots, authorizedRoot{d, d.Uses})
+			ep.Roots = append(ep.Roots, authorizedRoot{root: d, Purposes: d.Uses})
 		}
 		endpoints = append(endpoints, ep)
 	}
@@ -110,6 +111,7 @@ func runStorage(ctx context.Context, cfg config, allowed map[string]os.FileInfo,
 	code := probeSource + "\n" + receiverSource + "\n" + replicaSource
 	input := code + "\n" + senderSource + "\n" + locationSource + "\nmanage(json.loads(base64.b64decode('" + base64.StdEncoding.EncodeToString(data) + "')), '" + base64.StdEncoding.EncodeToString([]byte(code)) + "')\n"
 	cmd := exec.CommandContext(ctx, "python3", "-I", "-B", "-")
+	cmd.Stderr = &progressWriter{report: j.Report}
 	cmd.Stdin = strings.NewReader(input)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM) }

@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"testing/synctest"
+	"time"
 )
 
 func TestServe_ReportsEachClaimOnce(t *testing.T) {
@@ -50,4 +52,27 @@ func TestServe_CancellationWaitsForCleanup(t *testing.T) {
 	if !errors.Is(err, context.Canceled) || !cleaned {
 		t.Fatalf("cleanup %v err %v", cleaned, err)
 	}
+}
+
+func TestProcess_ProgressOnHeartbeat(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var beats []Poll
+		ack, err := process(t.Context(), Job{ID: "job"}, func(_ context.Context, p Poll) (*Job, error) {
+			beats = append(beats, p)
+			return nil, nil
+		}, func(_ context.Context, j Job) (Result, error) {
+			j.Report(Progress{Stage: "inspect"})
+			j.Report(Progress{Stage: "transfer", Bytes: 8, Total: 10})
+			j.Report(Progress{Stage: "transfer", Bytes: 11, Total: 10})
+			j.Report(Progress{Stage: "unknown"})
+			time.Sleep(11 * time.Second)
+			return Result{Message: "ok"}, nil
+		})
+		if err != nil || len(beats) != 2 || beats[0].ID != "job" || beats[0].Progress == nil || beats[0].Progress.Bytes != 8 || beats[1].Progress != nil {
+			t.Fatalf("unexpected heartbeats %+v, err %v", beats, err)
+		}
+		if ack.Progress != nil || ack.Result == nil || ack.Result.Message != "ok" {
+			t.Fatalf("unexpected ack %+v", ack)
+		}
+	})
 }

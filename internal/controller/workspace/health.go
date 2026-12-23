@@ -35,6 +35,7 @@ func (s *Store) Check(ctx context.Context) string {
 		"SELECT user_id,report,updated_at FROM storage_reports",
 		"SELECT id,user_id,session_id,secret_hash,inventory,updated_at FROM runners",
 		"SELECT sequence_no,id,user_id,runner_id,project_id,request,state,result,created_at,updated_at FROM preparations",
+		"SELECT " + runFields + ",user_id,project_id FROM runs",
 		"SELECT " + environmentFields + " FROM environments",
 		"SELECT " + datasetFields + " FROM datasets",
 	} {
@@ -62,6 +63,9 @@ func (s *Store) Check(ctx context.Context) string {
 	), project AS (
 	    INSERT INTO projects(user_id,name,source_path,environment,dataset_path,output_path,command,environment_id,dataset_id)
 	    SELECT account.id,'check','/src','','','/out','',env.id,data.id FROM account,env,data RETURNING user_id,id
+	), experiment AS (
+	    INSERT INTO runs(user_id,runner_id,project_id,project_binding,spec)
+	    SELECT project.user_id,worker.id,project.id,'check','{}' FROM project,worker
 	)
 	INSERT INTO preparations(user_id,runner_id,project_id,request)
 	SELECT project.user_id,worker.id,project.id,'{}' FROM project,worker`)

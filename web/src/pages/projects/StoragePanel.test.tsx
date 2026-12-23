@@ -74,6 +74,8 @@ function setup(loseRefresh = false) {
         datasets: removed ? [] : [dataset],
         environments: [],
       });
+    if (url.endsWith('/preparations?latest=1'))
+      return Response.json({ jobs: [], runner: view.runner });
     if (url.endsWith('/storage') && options.method !== 'POST')
       return Response.json(cleaned ? { ...view, locations: [original] } : view);
     const body = JSON.parse(String(options.body));
@@ -156,4 +158,20 @@ it('keeps a confirmed removal visible when the next refresh fails', async () => 
   await user.click(screen.getByRole('tab', { name: '项目' }));
   expect(screen.queryByText('数据集 · 图片')).toBeNull();
   expect(screen.queryByText('/data/img')).toBeNull();
+});
+
+it('opens only the selected dataset and explains a file copy before any write', async () => {
+  const { user, submitted } = setup();
+  await user.click(await screen.findByRole('tab', { name: '数据集' }));
+  await user.click(screen.getByRole('button', { name: '查看分布' }));
+  expect(await screen.findByText('数据集 · 图片')).toBeVisible();
+  await user.click(screen.getByText('3 个位置 · 2 个托管副本'));
+  expect(screen.getByText('只读原件')).not.toBeVisible();
+  await user.click(screen.getByText('3 个位置 · 2 个托管副本'));
+  await user.click(screen.getAllByRole('button', { name: '复制' })[0]!);
+  const form = within(await screen.findByRole('dialog'));
+  expect(form.getByText(/校验新副本并保留来源/)).toBeVisible();
+  expect(form.getByText(/来源 · dev · \/data\/img/)).toBeVisible();
+  expect(submitted).toEqual([]);
+  expect(form.queryByText('确认复制')).toBeNull();
 });

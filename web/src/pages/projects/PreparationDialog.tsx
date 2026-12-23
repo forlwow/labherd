@@ -5,9 +5,7 @@ import {
   Divider,
   Group,
   Modal,
-  NativeSelect,
   Paper,
-  SimpleGrid,
   Skeleton,
   Stack,
   Text,
@@ -18,21 +16,29 @@ import {
   fetchPreparations,
   saveTarget,
   submitPreparation,
-  EXTRA_USES,
   type Target,
-  type ExtraUse,
   type Job,
   type Action,
 } from '../../api/preparations';
 import { useNodeList } from '../../api/useNodeList';
 import { workspaceError, type Project } from '../../api/workspace';
-import { formatBytes, shortGpuModel } from '../../utils/format';
-import { GPU_LOAD_LABEL, gpuLoad } from '../../utils/usage';
+import { formatBytes } from '../../utils/format';
+import { TargetFields } from './TargetFields';
+import { EXTRAS, targetChoices } from './targetChoices';
+import { ActionHint } from './ActionHint';
+import { TaskCard } from './TaskProgress';
 import classes from './PreparationDialog.module.css';
 
-const LABELS = { check: '环境检查', preview: '同步预览', sync: '代码同步' };
+const LABELS = {
+  check: '节点检查',
+  preview: '同步预览',
+  sync: '代码同步',
+  scan: '盘点',
+  copy: '复制',
+  move: '移动',
+  clean: '清理',
+};
 const STATES = { queued: '排队中', running: '执行中', done: '已完成', failed: '失败' };
-const EXTRAS = Object.keys(EXTRA_USES) as ExtraUse[];
 
 function sameTarget(a: Target, b: Target) {
   return (
@@ -81,36 +87,7 @@ export function PreparationDialog({ project: p, userID, locked, onSave, onError,
   if (locked) return null;
   const view = overview.data;
   const runner = view?.runner;
-  const choices = runner?.nodes ?? [];
-  const candidate = choices.find((c) => c.node_id === target.node_id);
-  const node = nodes.data?.find((n) => n.node_id === candidate?.node_id);
-  const live = !nodes.isError && node?.status === 'online' && node.sample_status === 'fresh';
-  const disks = (use: string) =>
-    (candidate?.storage ?? [])
-      .filter((d) => !d.uses?.length || d.uses.includes(use))
-      .map((d) => {
-        const disk = live ? node.host.disks.find((x) => x.mount_point === d.mount) : undefined;
-        return {
-          value: d.path,
-          label: d.path + (disk ? ' · 盘剩余 ' + formatBytes(disk.available_bytes) : ''),
-        };
-      });
-  const code = disks('code');
-  const gpus = (node?.gpus ?? [])
-    .filter((g) => g.uuid)
-    .map((g) => ({
-      value: g.uuid,
-      label:
-        '#' +
-        g.index +
-        ' · ' +
-        shortGpuModel(g.model) +
-        ' · ' +
-        (live && node.processes_status === 'fresh' ? GPU_LOAD_LABEL[gpuLoad(g)] : '未知') +
-        (live && g.memory_used_bytes !== null
-          ? ' · 剩余 ' + formatBytes(g.memory_total_bytes - g.memory_used_bytes)
-          : ''),
-    }));
+  const options = targetChoices(target, runner?.nodes ?? [], nodes.data, nodes.isError);
   const jobs = (view?.jobs ?? []).filter((j) => j.request.project_id === p.id);
   const latest = jobs[0];
   const preview = jobs.find((j) => j.request.action === 'preview');
@@ -122,17 +99,8 @@ export function PreparationDialog({ project: p, userID, locked, onSave, onError,
     preview.request.revision === p.revision &&
     preview.request.dataset_path === p.dataset_path &&
     sameTarget(preview.request.target, target);
-  const pending = view?.jobs.some((j) => j.state === 'queued' || j.state === 'running');
-  const invalid =
-    !candidate ||
-    !live ||
-    !code.length ||
-    (!!target.storage && !code.some((d) => d.value === target.storage)) ||
-    (!!target.gpu_uuid && !gpus.some((g) => g.value === target.gpu_uuid)) ||
-    EXTRAS.some(
-      (key) => target.paths?.[key] && !disks(key).some((d) => d.value === target.paths?.[key]),
-    );
-  const disabled = invalid || overview.isError || busy || !!pending;
+  const pending = view?.jobs.find((j) => j.state === 'queued' || j.state === 'running');
+  const disabled = options.invalid || overview.isError || busy || !!pending;
   function change(next: Target) {
     setSelection({ revision: p.revision, target: next });
     setConfirm(null);
@@ -168,7 +136,7 @@ export function PreparationDialog({ project: p, userID, locked, onSave, onError,
     }
   }
   return (
-    <Modal opened onClose={onClose} size="lg" title={<Text fw={650}>准备代码 · {p.name}</Text>}>
+    <Modal opened onClose={onClose} size="lg" title={<Text fw={650}>同步代码 · {p.name}</Text>}>
       <Stack gap="md" className={classes.wrap}>
         <div>
           <Group justify="space-between">
@@ -187,6 +155,9 @@ export function PreparationDialog({ project: p, userID, locked, onSave, onError,
             {p.source_path}
           </Text>
         </div>
+        <Text size="sm">
+          先对比文件，确认后仅同步代码、配置和未排除的项目文件。已登记的数据集、附加输入和输出目录会跳过。环境和数据集可在「存储」中单独复制。不会启动训练。
+        </Text>
         {overview.isError ? (
           <Alert color="orange">{workspaceError(overview.error)}</Alert>
         ) : (
@@ -202,96 +173,15 @@ export function PreparationDialog({ project: p, userID, locked, onSave, onError,
           <>
             {!runner.storage_ops && (
               <Alert color="orange">
-                请升级个人 Runner 后再同步。旧版无法应用完整的代码排除规则，仍可检查环境。
+                请升级个人 Runner 后再同步。旧版无法应用完整的代码排除规则，仍可检查节点。
               </Alert>
             )}
-            <NativeSelect
-              label="目标节点"
-              value={target.node_id}
-              data={[
-                { value: '', label: '选择已授权节点' },
-                ...choices.map((n) => ({ value: n.node_id, label: n.alias + ' · ' + n.node_id })),
-                ...missing(
-                  target.node_id,
-                  choices.map((n) => n.node_id),
-                ),
-              ]}
-              onChange={(e) =>
-                change({ node_id: e.currentTarget.value, storage: '', gpu_uuid: '' })
-              }
+            <TargetFields
+              options={options}
+              target={target}
+              loading={nodes.isPending}
+              onChange={change}
             />
-            {candidate && (
-              <>
-                <NativeSelect
-                  label="GPU"
-                  description="按 UUID 核对。准备代码不占卡，忙卡也可选。"
-                  value={target.gpu_uuid}
-                  data={[
-                    { value: '', label: '自动推荐空闲卡' },
-                    ...gpus,
-                    ...missing(
-                      target.gpu_uuid,
-                      gpus.map((g) => g.value),
-                    ),
-                  ]}
-                  onChange={(e) => change({ ...target, gpu_uuid: e.currentTarget.value })}
-                />
-                <NativeSelect
-                  label="代码存储目录"
-                  description="只列出已授权的目录。手动选择后不会自动换盘。"
-                  value={target.storage}
-                  data={[
-                    { value: '', label: '自动推荐 · 按扣除预留后的空间' },
-                    ...code,
-                    ...missing(
-                      target.storage,
-                      code.map((d) => d.value),
-                    ),
-                  ]}
-                  onChange={(e) => change({ ...target, storage: e.currentTarget.value })}
-                />
-                <details className={classes.details}>
-                  <summary>分开选择其他存储位置</summary>
-                  <Text size="xs" c="dimmed" my="xs">
-                    仅保存偏好。本次只同步代码，环境、数据集和输出不会移动。
-                  </Text>
-                  <SimpleGrid cols={{ base: 1, sm: 2 }} spacing="xs">
-                    {EXTRAS.map((key) => {
-                      const options = disks(key);
-                      const current = target.paths?.[key] ?? '';
-                      return (
-                        <NativeSelect
-                          key={key}
-                          label={EXTRA_USES[key]}
-                          value={current}
-                          data={[
-                            { value: '', label: '默认' },
-                            ...options,
-                            ...missing(
-                              current,
-                              options.map((d) => d.value),
-                            ),
-                          ]}
-                          onChange={(e) => {
-                            const paths = { ...target.paths };
-                            if (e.currentTarget.value) paths[key] = e.currentTarget.value;
-                            else delete paths[key];
-                            change({ ...target, paths });
-                          }}
-                        />
-                      );
-                    })}
-                  </SimpleGrid>
-                </details>
-                {invalid && !nodes.isPending && (
-                  <Alert color="orange">
-                    {!live
-                      ? '节点离线或监控已过期，等待新采样。'
-                      : '所选 GPU 或目录不可用，请核对本机授权或重新选择。'}
-                  </Alert>
-                )}
-              </>
-            )}
             <Group gap="xs" justify="space-between">
               <Button
                 size="xs"
@@ -302,21 +192,25 @@ export function PreparationDialog({ project: p, userID, locked, onSave, onError,
                 保存为默认目标
               </Button>
               <Group gap="xs">
-                <Button
-                  size="sm"
-                  variant="default"
-                  disabled={disabled}
-                  onClick={() => void handleAction('check')}
-                >
-                  检查环境
-                </Button>
-                <Button
-                  size="sm"
-                  disabled={disabled || !runner.storage_ops}
-                  onClick={() => void handleAction('preview')}
-                >
-                  预览同步
-                </Button>
+                <ActionHint text="检查节点、磁盘和 GPU 条件，不传输文件，也不验证 Conda 能否运行训练。">
+                  <Button
+                    size="sm"
+                    variant="default"
+                    disabled={disabled}
+                    onClick={() => void handleAction('check')}
+                  >
+                    检查节点
+                  </Button>
+                </ActionHint>
+                <ActionHint text="读取源码和目标快照，对比新增、修改与移除的文件，估算传输量。预览不会写入目标。">
+                  <Button
+                    size="sm"
+                    disabled={disabled || !runner.storage_ops}
+                    onClick={() => void handleAction('preview')}
+                  >
+                    预览同步
+                  </Button>
+                </ActionHint>
               </Group>
             </Group>
           </>
@@ -327,11 +221,7 @@ export function PreparationDialog({ project: p, userID, locked, onSave, onError,
           </Text>
         )}
         {error && <Alert color="red">{error}</Alert>}
-        {pending && (
-          <Text size="sm" c="dimmed">
-            Runner 正在处理任务，关闭窗口后可回来查看结果。
-          </Text>
-        )}
+        {pending && !overview.isError && <TaskCard job={pending} />}
         {ready && runner && (
           <Paper withBorder p="sm">
             <Stack gap="xs">
@@ -344,7 +234,8 @@ export function PreparationDialog({ project: p, userID, locked, onSave, onError,
               {confirm === preview.id ? (
                 <>
                   <Text size="sm">
-                    将写入独立快照，保留之前的版本。若文件发生变化，需重新预览。
+                    从 {p.source_path} 同步到 {target.node_id} 的 {preview.result!.storage}
+                    。仅传输新增和修改的文件，保留旧快照。没有变化时复用原快照，预览后有变化需重新预览。
                   </Text>
                   <Group justify="flex-end">
                     <Button size="xs" variant="default" onClick={() => setConfirm(null)}>
@@ -356,16 +247,18 @@ export function PreparationDialog({ project: p, userID, locked, onSave, onError,
                   </Group>
                 </>
               ) : (
-                <Button size="sm" disabled={disabled} onClick={() => setConfirm(preview.id)}>
-                  开始同步
-                </Button>
+                <ActionHint text="下一步核对来源与目标，点击确认同步后才会写入。">
+                  <Button size="sm" disabled={disabled} onClick={() => setConfirm(preview.id)}>
+                    开始同步
+                  </Button>
+                </ActionHint>
               )}
             </Stack>
           </Paper>
         )}
-        {latest && (
+        {latest && latest.id !== pending?.id && (
           <>
-            <Divider label="最近准备记录" labelPosition="left" />
+            <Divider label="最近检查与同步记录" labelPosition="left" />
             <JobReport job={latest} />
             {jobs.slice(1).map((j) => (
               <details className={classes.details} key={j.id}>
@@ -381,10 +274,6 @@ export function PreparationDialog({ project: p, userID, locked, onSave, onError,
       </Stack>
     </Modal>
   );
-}
-
-function missing(value: string, values: string[]) {
-  return value && !values.includes(value) ? [{ value, label: '不可用 · ' + value }] : [];
 }
 
 function JobReport({ job: j }: { job: Job }) {
@@ -447,7 +336,7 @@ function JobReport({ job: j }: { job: Job }) {
           )}
           {r.report && (
             <details className={classes.details} open={j.request.action === 'check'}>
-              <summary>环境检查明细</summary>
+              <summary>节点检查明细</summary>
               <pre className={classes.list}>{r.report}</pre>
             </details>
           )}

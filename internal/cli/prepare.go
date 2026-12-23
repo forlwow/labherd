@@ -105,40 +105,9 @@ func (c *workspaceClient) prepareProject(ctx context.Context, cfg config, cat ca
 		}
 		p.Target = view.Jobs[i].Request.Target
 	}
-	t := p.Target
-	if o.node == "" {
-		o.node = t.Node
-	}
-	n, err := resolveNode(view.Runner, o.node)
+	t, err := resolveTarget(ctx, cfg, view.Runner, p.Target, o)
 	if err != nil {
 		return nil, err
-	}
-	if n.ID != t.Node {
-		t = runner.Target{Node: n.ID}
-	}
-	if o.disk != "" {
-		if t.Storage, err = resolveDisk(n, o.disk, "code"); err != nil {
-			return nil, err
-		}
-	}
-	for use, v := range o.paths {
-		path, err := resolveDisk(n, v, use)
-		if err != nil {
-			return nil, err
-		}
-		if t.Paths == nil {
-			t.Paths = map[string]string{}
-		}
-		if path == "" {
-			delete(t.Paths, use)
-		} else {
-			t.Paths[use] = path
-		}
-	}
-	if o.gpu != "" {
-		if t.GPU, err = resolveGPU(ctx, cfg, n.ID, o.gpu); err != nil {
-			return nil, err
-		}
 	}
 	var reply record
 	if cmd == "target" {
@@ -154,4 +123,43 @@ func (c *workspaceClient) prepareProject(ctx context.Context, cfg config, cat ca
 		err = c.request(ctx, "POST", "preparations", req, &reply)
 	}
 	return reply, err
+}
+
+func resolveTarget(ctx context.Context, cfg config, inv *runner.Registration, original runner.Target, o privateOptions) (runner.Target, error) {
+	t := original
+	if o.node == "" {
+		o.node = t.Node
+	}
+	n, err := resolveNode(inv, o.node)
+	if err != nil {
+		return runner.Target{}, err
+	}
+	if n.ID != t.Node {
+		t = runner.Target{Node: n.ID}
+	}
+	if o.disk != "" {
+		if t.Storage, err = resolveDisk(n, o.disk, "code"); err != nil {
+			return runner.Target{}, err
+		}
+	}
+	for use, v := range o.paths {
+		path, err := resolveDisk(n, v, use)
+		if err != nil {
+			return runner.Target{}, err
+		}
+		if t.Paths == nil {
+			t.Paths = map[string]string{}
+		}
+		if path == "" {
+			delete(t.Paths, use)
+		} else {
+			t.Paths[use] = path
+		}
+	}
+	if o.gpu != "" {
+		if t.GPU, err = resolveGPU(ctx, cfg, n.ID, o.gpu); err != nil {
+			return runner.Target{}, err
+		}
+	}
+	return t, nil
 }

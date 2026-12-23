@@ -18,12 +18,14 @@ import {
   type Resource,
   type ResourceKind,
 } from '../../api/workspace';
+import { ActionHint } from './ActionHint';
 import { ResourceDialog, type SaveResource } from './ResourceDialog';
 import classes from './ProjectsPage.module.css';
 
 interface Props {
   userID: string;
   onError: (e: unknown) => void;
+  onStorage: (id: string) => void;
   onDeleted: (result: Deletion) => void;
   kind: ResourceKind;
   locked: boolean;
@@ -46,6 +48,7 @@ export function ResourceList({
   userID,
   onError,
   onDeleted,
+  onStorage,
 }: Props) {
   const [deletion, setDeletion] = useState<Deletion | null>(null);
   const [busy, setBusy] = useState(false);
@@ -154,13 +157,20 @@ export function ResourceList({
               </Text>
             </Paper>
           ) : (
-            filtered.map((item) => {
-              const names = usage.get(item.id) ?? [];
-              return (
-                <Paper component="article" key={item.id} withBorder p="md" className={classes.wrap}>
-                  <Group align="flex-start" justify="space-between" gap="sm">
-                    <Stack gap={5} style={{ minWidth: 0 }}>
-                      <Group gap="xs">
+            <div className={classes.cards}>
+              {filtered.map((item) => {
+                const names = usage.get(item.id) ?? [];
+                return (
+                  <Paper
+                    component="article"
+                    key={item.id}
+                    withBorder
+                    radius="md"
+                    p="md"
+                    className={classes.card}
+                  >
+                    <Stack gap="xs">
+                      <Group gap="xs" justify="space-between">
                         <Title order={3} size="md">
                           {item.name}
                         </Title>
@@ -181,48 +191,60 @@ export function ResourceList({
                       {names.length ? (
                         <details className={classes.references}>
                           <summary>关联 {names.length} 个项目</summary>
-                          <Text size="sm" mt={4}>
-                            {names.join('、')}
-                          </Text>
+                          <ul className={classes.names}>
+                            {names.map((name) => (
+                              <li key={name}>{name}</li>
+                            ))}
+                          </ul>
                         </details>
                       ) : (
                         <Text size="xs" c="dimmed">
                           尚未关联项目
                         </Text>
                       )}
+                      <Group gap={4} className={classes.footer}>
+                        <ActionHint text="查看此资源的只读原件和托管副本。可以选择服务器和磁盘，预览后再复制。">
+                          <Button size="xs" variant="light" onClick={() => onStorage(item.id)}>
+                            查看分布
+                          </Button>
+                        </ActionHint>
+                        {!item.archived && (
+                          <Button
+                            variant="subtle"
+                            size="xs"
+                            onClick={() => setDialog({ resource: item })}
+                          >
+                            编辑
+                          </Button>
+                        )}
+                        <ActionHint text="归档后已有项目仍可使用，其他项目须恢复后才能选用。不会移动或删除文件。">
+                          <Button
+                            variant="subtle"
+                            size="xs"
+                            color={item.archived ? 'blue' : 'gray'}
+                            onClick={() => setDialog({ resource: item, isArchiving: true })}
+                          >
+                            {item.archived ? '恢复' : '归档'}
+                          </Button>
+                        </ActionHint>
+                        <ActionHint text="先列出关联项目，确认后解除所有关联并删除登记。磁盘上的原件和副本都会保留。">
+                          <Button
+                            ml="auto"
+                            variant="subtle"
+                            size="xs"
+                            color="red"
+                            disabled={busy}
+                            onClick={() => void remove(item.id)}
+                          >
+                            删除登记
+                          </Button>
+                        </ActionHint>
+                      </Group>
                     </Stack>
-                    <Group gap="xs">
-                      {!item.archived && (
-                        <Button
-                          variant="default"
-                          size="xs"
-                          onClick={() => setDialog({ resource: item })}
-                        >
-                          编辑
-                        </Button>
-                      )}
-                      <Button
-                        variant="subtle"
-                        size="xs"
-                        color={item.archived ? 'blue' : 'gray'}
-                        onClick={() => setDialog({ resource: item, isArchiving: true })}
-                      >
-                        {item.archived ? '恢复' : '归档'}
-                      </Button>
-                      <Button
-                        variant="subtle"
-                        size="xs"
-                        color="red"
-                        disabled={busy}
-                        onClick={() => void remove(item.id)}
-                      >
-                        删除登记
-                      </Button>
-                    </Group>
-                  </Group>
-                </Paper>
-              );
-            })
+                  </Paper>
+                );
+              })}
+            </div>
           )}
         </>
       )}

@@ -66,7 +66,7 @@ func (h *handler) registerRunner(w http.ResponseWriter, r *http.Request, uid str
 		h.runnerError(w, errBusy)
 		return
 	}
-	respond(w, 201, struct{}{})
+	respond(w, 201, map[string]bool{"progress": true, "execution": true})
 }
 
 const jobFields = "id,state,request,result,created_at"
@@ -81,6 +81,9 @@ const availablePreview = `state='done' AND request->>'action'='preview'
 func scanJob(row pgx.Row, extra ...any) (runner.Job, error) {
 	var j runner.Job
 	err := row.Scan(append([]any{&j.ID, &j.State, &j.Request, &j.Result, &j.Created}, extra...)...)
+	if j.State == "running" && j.Result != nil {
+		j.Progress, j.Result = j.Result.Progress, nil
+	}
 	return j, err
 }
 
@@ -106,6 +109,11 @@ func refresh(ctx context.Context, tx pgx.Tx, uid string) (string, *runner.Regist
 
 func (h *handler) preparations(w http.ResponseWriter, r *http.Request, uid string) {
 	view := runner.Overview{Jobs: []runner.Job{}}
+	limit := 30
+	// Only one personal job can be active. The workspace header needs no history.
+	if r.URL.Query().Get("latest") == "1" {
+		limit = 1
+	}
 	ctx := r.Context()
 	err := pgx.BeginFunc(ctx, h.store.db, func(tx pgx.Tx) error {
 		rid, inv, err := refresh(ctx, tx, uid)
@@ -114,7 +122,7 @@ func (h *handler) preparations(w http.ResponseWriter, r *http.Request, uid strin
 		}
 		view.Runner = inv
 		rows, err := tx.Query(ctx, `SELECT `+jobFields+`,runner_id::text=$3 AND `+availablePreview+`
-            FROM preparations WHERE user_id=$2 ORDER BY sequence_no DESC LIMIT 30`, int64(h.store.previewTTL/time.Second), uid, rid)
+            FROM preparations WHERE user_id=$2 ORDER BY sequence_no DESC LIMIT $4`, int64(h.store.previewTTL/time.Second), uid, rid, limit)
 		if err != nil {
 			return err
 		}
@@ -143,7 +151,8 @@ func (h *handler) preparations(w http.ResponseWriter, r *http.Request, uid strin
 func (h *handler) poll(w http.ResponseWriter, r *http.Request, uid string) {
 	var p runner.Poll
 	secret := r.Header.Get("X-LabHerd-Runner")
-	if !decode(r, &p) || len(secret) != 43 || (p.ID != "" && !idPattern.MatchString(p.ID)) || (p.Result != nil && p.ID == "") {
+	if !decode(r, &p) || len(secret) != 43 || (p.ID != "" && !idPattern.MatchString(p.ID)) || (p.Result != nil && p.ID == "") ||
+		(p.Progress != nil && (p.ID == "" || !p.Progress.Valid() || p.Result != nil || p.Failed || p.Stop)) {
 		fail(w, 400, "无效的 Runner 请求")
 		return
 	}
@@ -165,6 +174,12 @@ func (h *handler) poll(w http.ResponseWriter, r *http.Request, uid string) {
 			return err
 		}
 		if p.ID != "" {
+			if p.Progress != nil {
+				// Reuse the running row. Final acknowledgement or lease loss replaces this entire value.
+				return tx.QueryRow(ctx, `UPDATE preparations SET result=jsonb_build_object('progress',$4::jsonb),updated_at=now()
+					WHERE id=$1 AND user_id=$2 AND runner_id=$3 AND state='running' RETURNING id`,
+					p.ID, uid, rid, p.Progress).Scan(&p.ID)
+			}
 			if p.Result == nil {
 				return tx.QueryRow(ctx, "SELECT id FROM preparations WHERE id=$1 AND user_id=$2 AND runner_id=$3 AND state='running'", p.ID, uid, rid).Scan(&p.ID)
 			}
@@ -174,6 +189,7 @@ func (h *handler) poll(w http.ResponseWriter, r *http.Request, uid string) {
 			}
 			rep := p.Result.Inventory
 			p.Result.Inventory = nil
+			p.Result.Progress = nil
 			var work runner.Work
 			err = tx.QueryRow(ctx, `UPDATE preparations SET state=$4,result=$5,updated_at=now(),request=request #- '{storage_work,assets}'
                 WHERE id=$1 AND user_id=$2 AND runner_id=$3 AND state='running' RETURNING request`, p.ID, uid, rid, state, p.Result).Scan(&work)
@@ -211,9 +227,14 @@ func (h *handler) poll(w http.ResponseWriter, r *http.Request, uid string) {
 		}
 		if j.Request.StorageWork != nil {
 			j.Request, err = claimStorage(ctx, tx, uid, rid, &inv, j.Request)
-			if errors.Is(err, errPreview) || errors.Is(err, errTarget) {
+			var pinned pinnedError
+			if errors.Is(err, errPreview) || errors.Is(err, errTarget) || errors.As(err, &pinned) {
+				message := "位置或关联项目已变化，请重新盘点并确认"
+				if pinned != nil {
+					message = pinned.Error()
+				}
 				_, err = tx.Exec(ctx, `UPDATE preparations SET state='failed',updated_at=now(),request=request #- '{storage_work,assets}',
-					result='{"message":"位置或关联项目已变化，请重新盘点并确认"}' WHERE id=$1`, j.ID)
+					result=jsonb_build_object('message', $2::text) WHERE id=$1`, j.ID, message)
 				return err
 			}
 			if err != nil {

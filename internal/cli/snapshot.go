@@ -27,6 +27,12 @@ func transfer(ctx context.Context, t target, d root, j runner.Job, res runner.Re
 		return res, errors.New("无法验证授权目录身份")
 	}
 	req := map[string]any{"project": j.Request.ProjectID, "job": j.ID, "device": disk.Device, "mount_id": disk.MountID, "root": d, "account": account}
+	if pin := j.Pin; pin != nil {
+		if pin.Account != account || disk.Device == nil || *disk.Device != pin.Device || disk.MountID != pin.MountID {
+			return res, errors.New("代码盘或登录账号已改变，请重新预览")
+		}
+		req["run_digest"] = pin.Digest
+	}
 	args := map[string]any{"identity": []uint64{st.Dev, st.Ino}, "ssh": t.SSH, "work": j.Request, "request": req, "usable": res.Usable}
 	data, err := json.Marshal(args)
 	if err != nil {
@@ -35,6 +41,7 @@ func transfer(ctx context.Context, t target, d root, j runner.Job, res runner.Re
 	receiver := probeSource + "\n" + receiverSource + "\n" + replicaSource
 	input := receiver + "\n" + senderSource + "\nreceiver_source='" + base64.StdEncoding.EncodeToString([]byte(receiver)) + "'\nmain(json.loads(base64.b64decode('" + base64.StdEncoding.EncodeToString(data) + "')))\n"
 	cmd := exec.CommandContext(ctx, "python3", "-I", "-B", "-")
+	cmd.Stderr = &progressWriter{report: j.Report}
 	cmd.Stdin = strings.NewReader(input)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM) }
@@ -59,6 +66,9 @@ func transfer(ctx context.Context, t target, d root, j runner.Job, res runner.Re
 			return res, errors.New("没有收到快照确认")
 		}
 		res.Message = "代码快照已校验"
+		if res.Added+res.Changed+res.Deleted == 0 {
+			res.Message = "代码没有变化，已复用原快照"
+		}
 	}
 	return res, nil
 }

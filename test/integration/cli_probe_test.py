@@ -27,6 +27,21 @@ class StorageTest(unittest.TestCase):
         self.root = dict(path=str(self.base / "personal" / "project"),
                          mount=self.mount, reserve_bytes=0)
 
+    def test_other_worker_created_parent(self):
+        other = self.base / "personal"
+        mkdir = os.mkdir
+
+        def racing_mkdir(name, *args, **kw):
+            if name == "personal":
+                mkdir(other, 0o700)
+            return mkdir(name, *args, **kw)
+
+        with mock.patch.object(os, "mkdir", side_effect=racing_mkdir):
+            with probe.directory(self.root["path"], self.mount, True) as (_, partial):
+                self.assertFalse(partial)
+        self.assertTrue(other.is_dir())
+        self.assertFalse((other / "project").exists())
+
     def test_no_write_without_flag(self):
         with mock.patch.object(os, "mkdir", side_effect=AssertionError):
             result = probe.inspect_storage(self.root, 1, False)

@@ -548,7 +548,7 @@ it('copies a project into a new draft and never overwrites the source or its out
     },
     write,
   );
-  await user.click(await screen.findByText('复制'));
+  await user.click(await screen.findByText('复制配置'));
   expect(screen.getByLabelText(/项目名称/)).toHaveValue(project.name + '（副本）');
   expect(screen.getByLabelText('输出目录')).toHaveValue('');
   expect(screen.getByLabelText('启动命令')).toHaveValue('python train.py');
@@ -571,7 +571,7 @@ it('does not copy archived references and allows separate data and output folder
     { projects: [linked], environments: [{ ...env, archived: true }], datasets: [dataset] },
     write,
   );
-  await user.click(await screen.findByText('复制'));
+  await user.click(await screen.findByText('复制配置'));
   expect(screen.getByLabelText('Conda 环境')).toHaveValue('');
   await user.type(screen.getByLabelText('输出目录'), '/data/coco/out');
   expect(screen.getByRole('button', { name: '保存项目' })).toBeDisabled();
@@ -605,5 +605,34 @@ it('checks a shared dataset path against the output of archived projects too', a
   await user.type(path, '/out/foo');
   expect(screen.getByRole('button', { name: '保存数据集' })).toBeDisabled();
   expect(screen.getByText(/新目录与项目「图像分割」/)).toBeVisible();
+  expect(write).not.toHaveBeenCalled();
+});
+
+it('folds only projects with an identical source and opens the selected child independently', async () => {
+  const user = userEvent.setup();
+  const write = vi.fn();
+  mockCatalog(
+    {
+      projects: [
+        project,
+        { ...project, id: 'two', name: '消融 A' },
+        { ...project, id: 'three', source_path: '/data/src/other', name: '独立实验' },
+      ],
+      datasets: [],
+      environments: [],
+    },
+    write,
+  );
+  const group = await screen.findByText('同目录子项目（1）');
+  expect(screen.getByText('独立实验')).toBeVisible();
+  expect(screen.getByText('消融 A')).not.toBeVisible();
+  await user.click(group);
+  const child = screen.getByText('消融 A').closest('article')!;
+  expect(child).toBeVisible();
+  const duplicate = within(child).getByRole('button', { name: '复制配置' });
+  await user.hover(duplicate);
+  expect(await screen.findByRole('tooltip')).toHaveTextContent('不会复制文件');
+  await user.click(duplicate);
+  expect(screen.getByLabelText(/项目名称/)).toHaveValue('消融 A（副本）');
   expect(write).not.toHaveBeenCalled();
 });

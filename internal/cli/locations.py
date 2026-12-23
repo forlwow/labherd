@@ -25,10 +25,10 @@ def endpoint_cmd(ep, req, program):
     return [*SSH, "--", ep["ssh"], shlex.join(cmd)] if ep["ssh"] else cmd
 
 
-def invoke(ep, req, program, source=None):
+def invoke(ep, req, program):
     cmd = endpoint_cmd(ep, req, program)
     data = canonical(req) if req["op"] == "scan" else None
-    proc = subprocess.run(cmd, input=data, stdin=source, capture_output=True, check=False)
+    proc = subprocess.run(cmd, input=data, capture_output=True, check=False)
     if proc.returncode:
         detail = proc.stderr.decode("utf8", "replace").strip().splitlines()
         raise ValueError(ep["id"] + " " + (detail[-1][:300] if detail else "SSH 连接中断"))
@@ -44,22 +44,41 @@ def select_root(ep, root, kind):
     raise ValueError("未授权该目录或用途")
 
 
-def relay(src, cmd, dest, request, program):
-    # Drain stderr independently so SSH diagnostics cannot stall the data pipe.
-    tail = bytearray()
-
-    def collect(pipe):
-        while chunk := pipe.read(4096):
+def drain(pipe, tail, forward=False):
+    # Drain SSH diagnostics independently of the payload. Retain only the error tail.
+    while chunk := pipe.readline(4096):
+        if forward and chunk.startswith(b"LH-PROGRESS "):
+            sys.stderr.buffer.write(chunk)
+            sys.stderr.buffer.flush()
+        else:
             tail.extend(chunk)
             del tail[:-4096]
 
+
+def receive_stream(dest, request, program, source):
+    tail = bytearray()
+    with subprocess.Popen(endpoint_cmd(dest, request, program), stdin=source,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as receiver:
+        reader = threading.Thread(target=drain, args=(receiver.stderr, tail, True))
+        reader.start()
+        reply = receiver.stdout.read()
+        reader.join()
+        if receiver.wait():
+            detail = tail.decode("utf8", "replace").strip().splitlines()
+            raise ValueError(dest["id"] + " " + (detail[-1][:300] if detail else "SSH 连接中断"))
+        return json.loads(reply)
+
+
+def relay(src, cmd, dest, request, program):
+    tail = bytearray()
+
     with subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE) as sender:
-        reader = threading.Thread(target=collect, args=(sender.stderr,))
+        reader = threading.Thread(target=drain, args=(sender.stderr, tail))
         reader.start()
         try:
             try:
-                reply = invoke(dest, request, program, sender.stdout)
+                reply = receive_stream(dest, request, program, sender.stdout)
             finally:
                 sender.stdout.close()
                 sender.wait()
@@ -102,6 +121,7 @@ def transfer_copy(args, nodes, program):
         cmd = endpoint_cmd(src, dict(req, op="send"), program)
         relay(src, cmd, dest, request, program)
     if op != "copy":
+        progress("clean")
         try:
             reply = invoke(src, dict(req, op="clean"), program)
             if reply.get("removed") != loc["copy_id"]:
@@ -141,9 +161,11 @@ def manage(args, program):
     try:
         checked_id(plan["owner"])
         if op != "scan":
+            progress("inspect")
             transfer_copy(args, nodes, program)
     except Exception as exc:
         error = str(exc)[:500] or "存储操作未确认，请重新盘点"
+    progress("scan")
     assets = plan.get("assets", [])
     code = [a for a in assets if a["kind"] == "code"]
     local = next((ep["id"] for ep in nodes.values() if not ep["ssh"]), os.uname().nodename)

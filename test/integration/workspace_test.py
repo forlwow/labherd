@@ -3,12 +3,15 @@
 import json
 import os
 import secrets
+import shlex
 import shutil
 import subprocess
 import tempfile
 import time
 import unittest
+import uuid
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 from urllib.error import HTTPError
@@ -104,7 +107,7 @@ class WorkspaceTest(unittest.TestCase):
         self.stack = monitoring.DiskFullTest()
         self.addCleanup(self.stack.doCleanups)
         self.smi = "/bin/false"
-        if self._testMethodName == "test_runner":
+        if self._testMethodName in ("test_runner", "test_runs", "test_execution"):
             tmp = tempfile.TemporaryDirectory()
             self.addCleanup(tmp.cleanup)
             self.smi = Path(tmp.name) / "nvidia-smi"
@@ -113,6 +116,16 @@ case "$1" in
   --query-gpu=uuid,index,*) echo 'GPU-abc, 0, Test GPU, 24000, 570.0' ;;
   --query-gpu=uuid,utilization.gpu,*) echo 'GPU-abc, 15, 100, 45, 85' ;;
   --query-gpu=index,uuid,*) echo '0, GPU-abc, 570.0, 8.6' ;;
+  -q) echo '<nvidia_smi_log><gpu><uuid>GPU-abc</uuid><processes/></gpu></nvidia_smi_log>' ;;
+  *) exit 1 ;;
+esac
+""", encoding="utf8")
+            if self._testMethodName == "test_execution":
+                self.smi.write_text("""#!/bin/sh
+case "$1" in
+  --query-gpu=uuid,index,*) printf 'GPU-123, 0, Test GPU, 24000, 570.0\nGPU-456, 1, Test GPU, 24000, 570.0\n' ;;
+  --query-gpu=uuid,utilization.gpu,*) printf 'GPU-123, 0, 10, 45, 85\nGPU-456, 0, 10, 45, 85\n' ;;
+  -q) echo '<nvidia_smi_log><gpu><uuid>GPU-123</uuid><processes/></gpu><gpu><uuid>GPU-456</uuid><processes/></gpu></nvidia_smi_log>' ;;
   *) exit 1 ;;
 esac
 """, encoding="utf8")
@@ -162,7 +175,8 @@ esac
         key = secrets.token_urlsafe(32)
         nodes = [dict(node_id="a", alias="a", storage=[dict(mount="/", path="/disk")]),
                  dict(node_id="b", alias="b", storage=[])]
-        self.api("runner/register", 201, dict(name="storage", nodes=nodes, storage_ops=True), user, runner_key=key)
+        capabilities = self.api("runner/register", 201, dict(name="storage", nodes=nodes, storage_ops=True), user, runner_key=key)
+        self.assertTrue(capabilities["progress"])
         dataset = self.api("datasets", 201, dict(name="images", path="/data"), user)
         asset = dict(kind="dataset", asset_id=dataset["id"], name="images", source="/data", mount="/",
                      version="v1", bytes=10, files=1)
@@ -190,7 +204,20 @@ esac
         self.assertEqual(self.api("storage", user=user)["last_job"]["state"], "failed")
         job = queue_clean()
         self.assertEqual(poll()["id"], job["id"])
+        progress = dict(stage="clean", bytes=0, total_bytes=0, files=0, total_files=0)
+        for bad in [dict(progress=progress), dict(id=job["id"], progress=dict(progress, files=2)),
+                    dict(id=job["id"], progress=progress, result={})]:
+            self.api("runner/poll", 400, bad, user, runner_key=key)
+        self.assertIsNone(poll(id=job["id"], progress=progress))
+        self.assertIsNone(poll(id=job["id"]))
+        latest = self.api("preparations?latest=1", user=user)["jobs"]
+        self.assertEqual(len(latest), 1)
+        for active in [latest[0], self.api("preparations", user=user)["jobs"][0], self.api("storage", user=user)["last_job"]]:
+            self.assertEqual(active["progress"], progress)
+            self.assertNotIn("result", active)
         poll(id=job["id"], result=dict(inventory=dict(locations=[origin], errors={"a": "one disk offline"})))
+        self.api("runner/poll", 404, dict(id=job["id"], progress=progress), user, runner_key=key)
+        self.assertNotIn("progress", self.api("storage", user=user)["last_job"])
         kept = [loc for loc in self.api("storage", user=user)["locations"] if loc.get("copy_id")]
         self.assertEqual([loc["copy_id"] for loc in kept], ["two"])
         self.assertTrue(kept[0]["unverified"])
@@ -200,6 +227,242 @@ esac
         self.api(route, data=dict(confirm=preview["confirm"]), user=user)
         for locations in (self.api("storage", user=user)["locations"], scan([origin, copy])):
             self.assertEqual([loc.get("copy_id") for loc in locations], ["one"])
+
+    def test_runs(self):
+        self.admin("migrate")
+        self.health("ready")
+        self.assertEqual(self.sql("SELECT count(*) FROM runs"), "0")
+        password = secrets.token_hex(20)
+
+        def account(name):
+            self.admin("create-user", name, password=password)
+            return self.api("login", data=dict(username=name, password=password))
+
+        owner, other = account("owner"), account("other")
+        key = secrets.token_urlsafe(32)
+        node = dict(node_id="check", alias="gpu", storage=[dict(mount="/", path="/work")])
+        config = dict(name="runner", nodes=[node], storage_ops=True)
+        self.stack.wait_for("/api/v1/nodes/check")
+        self.api("runner/register", 201, config, owner, runner_key=key)
+        env = self.api("environments", 201, dict(name="env"), owner)
+        project = self.api("projects", 201, dict(name="trial", source_path="/project", command="python train.py",
+                                                environment_id=env["id"]), owner)
+        target = dict(node_id="check", gpu_uuid="GPU-abc", storage="/work")
+        request = dict(project_id=project["id"], revision=1, target=target)
+        self.api("runs", 401)
+        self.api("runner/runs", 409, {}, owner, runner_key=key)
+        self.api("runs/preview", 409, request, owner)
+        self.api("runner/poll", data={"stop": True}, user=owner, runner_key=key)
+        config["execution"] = True
+        self.api("runner/register", 201, config, owner, runner_key=key)
+        self.api("runner/runs", 403, {}, owner, runner_key=secrets.token_urlsafe(32))
+        self.api("runs/preview", 400, dict(request, argv=["python"], command="train"), owner)
+        self.api("runs/preview", 400, dict(request, target=dict(target, gpu_uuid="")), owner)
+        self.api("runs/preview", 400, dict(request, owner=other[1]), owner)
+
+        def report(*updates, status=200):
+            return self.api("runner/runs", status, dict(updates=updates), owner, runner_key=key)
+
+        def action(run, op="", status=200, user=None, **body):
+            return self.api("runs/" + run + ("/" + op if op else ""), status, body if op else None, user or owner)
+
+        def preview(**params):
+            return self.api("runs/preview", 201, dict(request, **params), owner)["id"]
+
+        def ready(run, argv=None):
+            spec = next(r for r in report()["runs"] if r["id"] == run)
+            self.assertEqual(spec["owner"], owner[1])
+            self.assertEqual(spec["work"]["target"], target)
+            self.assertEqual(spec["assets"][0]["asset_id"], env["id"])
+            location = dict(spec["assets"][0], node_id="check", copy_id=copy_id, root="/work", mount="/",
+                            version="v1", path="/work/.labherd/copies/" + owner[1] + "/" + copy_id + "/data")
+            item = {"from": location, "copy_id": copy_id, "root": "/work", "dest": "/env",
+                    "copy": False, "content": "content"}
+            plan = dict(argv=argv or ["python", "train.py"], digest="digest", binding="bound", inputs=[item],
+                        image="image", image_id="digest", snapshot_id=run, sync_digest="base",
+                        output_path="/work/.labherd/runs/" + run + "/output")
+            update = dict(id=run, state="ready", plan=plan)
+            report(update)
+            report(update)  # the first acknowledgement may have been lost
+            self.assertEqual(action(run)["state"], "ready")
+            return location
+
+        copy_id = str(uuid.uuid4())
+        stale = preview()
+        self.assertEqual(action(stale)["command"], "python train.py")
+        self.assertEqual(self.api("runs", user=other)["runs"], [])
+        action(stale, status=404, user=other)
+        action(stale, "confirm", 404, user=other)
+        action(stale, "cancel", 404, user=other)
+        report(dict(id=stale, state="running"), status=400)
+        report(dict(id=stale, state="inspecting", progress=dict(stage="inspect")))
+        ready(stale)
+        self.api("environments/" + env["id"], 200, dict(name="env", description="changed", revision=1),
+                 owner, "PUT")
+        action(stale, "confirm", 409)
+        self.assertEqual(action(stale, "cancel", preview_only=True)["state"], "canceled")
+        report(dict(id=stale, state="ready"))
+        argv = ["python", "train.py", "--label", "two words", "", "--lr", "0.0001"]
+        run = preview(argv=argv, hold=True)
+        location = ready(run, argv)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            for result in pool.map(lambda _: action(run, "confirm"), range(2)):
+                self.assertEqual(result["state"], "preparing")
+                self.assertEqual(result["plan"]["argv"], argv)
+        action(run, "cancel", 409, preview_only=True)
+        rival = preview()
+        ready(rival)
+        action(rival, "confirm", 409)
+        self.assertEqual(self.sql("SELECT count(*) FROM runs WHERE confirmed_at IS NOT NULL"), "1")
+        rollback = (monitoring.BIN.parent / "migrations/0005_runs.down.sql").read_text(encoding="utf8")
+        guarded = subprocess.run(["docker", "exec", self.cid, "psql", "-U", "postgres", "-v", "ON_ERROR_STOP=1",
+                                  "-Atc", rollback], capture_output=True, text=True, timeout=10)
+        self.assertNotEqual(guarded.returncode, 0)
+        self.assertIn("verify and stop active experiments", guarded.stderr)
+        # An experiment has independent identity, history and file protection.
+        snapshot = dict(node_id="check", copy_id=run, asset_id=project["id"], kind="code", name="trial",
+                        path="/work/.labherd/snapshots/" + project["id"] + "/" + run,
+                        root="/work", mount="/", current=True, version="snap")
+        running = dict(id=run, state="running", container="abc")
+        report(dict(running, inventory=dict(locations=[dict(location, copy_id=str(uuid.uuid4()))])), status=400)
+        self.sql("""CREATE FUNCTION runs_full() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN RAISE EXCEPTION 'disk full' USING ERRCODE = '53100'; END; $$;
+                    CREATE TRIGGER disk BEFORE UPDATE ON runs FOR EACH ROW EXECUTE FUNCTION runs_full();""")
+        report(dict(running, inventory=dict(locations=[location, snapshot])), status=503)
+        self.assertEqual(self.api("storage", user=owner)["locations"], [])
+        self.assertEqual(action(run)["state"], "preparing")
+        self.stack.wait_for("/api/v1/nodes/check")
+        self.sql("DROP TRIGGER disk ON runs")
+        report(dict(running, inventory=dict(locations=[location, snapshot])))
+        report(dict(id=run, state="succeeded"), status=400)
+        report(dict(id=run, state="failed", container="wrong"), status=400)
+        observed = action(run)
+        self.assertIn("started_at", observed)
+        self.assertEqual(observed["container"], "abc")
+        locations = self.api("storage", user=owner)["locations"]
+        self.assertEqual(len(locations), 2)
+        for loc in locations:
+            error = self.api("storage", 409, dict(action="clean", id=loc["id"]), owner)
+            self.assertIn(run, error["error"])
+        # A held claim survives login revocation and a new Runner instance.
+        self.api("logout", data={}, user=owner)
+        owner = self.api("login", data=dict(username="owner", password=password))
+        offline = action(run)
+        self.assertEqual(offline["state"], "unknown")
+        self.assertEqual(offline["updated_at"], observed["updated_at"])
+        self.assertTrue(action(run, "cancel")["cancel_requested"])
+        key = secrets.token_urlsafe(32)
+        self.api("runner/register", 201, config, owner, runner_key=key)
+        self.assertEqual([r["state"] for r in report()["runs"]], ["unknown"])
+        report(dict(id=run, state="preparing"), status=400)
+        self.api("storage", 409, dict(action="clean", id=locations[0]["id"]), owner)
+        report(dict(id=run, state="canceled", container="abc", exit_code=143))
+        ended = action(run, "confirm")
+        self.assertEqual(ended["state"], "canceled")
+        self.assertNotIn("cancel_requested", ended)
+        self.assertEqual(ended["exit_code"], 143)
+        self.assertIn("finished_at", ended)
+        # A pre-existing cleanup must block confirmation even before the worker claims it.
+        cleanup = dict(action="clean", id=locations[0]["id"])
+        token = self.api("storage", data=cleanup, user=owner)["confirm"]
+        next_run = preview()
+        ready(next_run)
+        job = self.api("storage", 201, dict(cleanup, confirm=token), owner)
+        action(next_run, "confirm", 409)
+        self.api("runner/poll", data={}, user=owner, runner_key=key)
+        self.api("runner/poll", data=dict(id=job["id"], failed=True, result={}), user=owner, runner_key=key)
+        action(next_run, "confirm")
+        report(dict(id=next_run, state="succeeded", exit_code=0, container="def"))
+        self.assertEqual(action(next_run)["state"], "succeeded")
+        self.sql(rollback)
+        self.health("migration_required")
+        self.admin("migrate")
+        self.assertEqual(self.api("projects", user=owner)["projects"][0], project)
+        self.health("ready")
+
+    def test_execution(self):
+        """Use both clients, the real worker, rsync and storage, with a simulated Docker daemon."""
+        self.admin("migrate")
+        password = secrets.token_hex(16)
+        self.admin("create-user", "researcher", password=password)
+        web = self.api("login", data=dict(username="researcher", password=password))
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        home = Path(tmp.name)
+        tools, source, disk = home / "tools", home / "code", home / "disk"
+        tools.mkdir()
+        source.mkdir()
+        (source / "train.py").write_text("pass")
+        (source / "weights.pt").write_bytes(b"sample")
+        mount = subprocess.check_output(["findmnt", "-no", "TARGET", "-T", home], text=True).strip()
+        fixture = (monitoring.BIN.parent / "internal/cli/testdata/run_tools.py").read_text()
+        # Exercise a stop which takes longer than a poll interval. A second
+        # cancellation must not interrupt the first and drop the final ack.
+        for name in ["docker", "nvidia-smi"]:
+            tool = tools / name
+            tool.write_text(fixture.replace('elif args[0] == "stop":', 'elif args[0] == "stop":\n    import time; time.sleep(2)'))
+            tool.chmod(0o700)
+        cfg = home / "config.yaml"
+        cfg.write_text(json.dumps({"controller": self.stack.url, "nodes": {
+            "gpu": {"id": "check", "local": True, "storage": [{"mount": mount, "path": str(disk)}]}
+        }}))
+        env = dict(os.environ, XDG_CONFIG_HOME=str(home), LABHERD_CONFIG=str(cfg), LABHERD_CONTROLLER_URL="",
+                   LABHERD_FAKE_DIR=str(tools), PATH=str(tools) + os.pathsep + os.environ["PATH"])
+        binary = monitoring.BIN / "labherd"
+
+        def cli(*args, stdin=None):
+            p = subprocess.run([binary, *args], env=env, input=stdin, text=True, capture_output=True, timeout=25)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            return json.loads(p.stdout)
+
+        cli("login", "--user", "researcher", "--json", stdin=password)
+        project = self.api("projects", 201, dict(name="trial", source_path=str(source), command="python train.py"), web)
+        self.stack.wait_for("/api/v1/nodes/check")
+        def runner():
+            p = subprocess.Popen([binary, "runner", "--execute", "--source", str(source)], env=env,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self.addCleanup(monitoring.stop, p)
+            for _ in range(60):
+                self.assertIsNone(p.poll())
+                if self.api("runs", user=web)["runner"]:
+                    return p
+                time.sleep(.2)
+            self.fail("runner registration")
+
+        def wait(run_id, expected):
+            for _ in range(110):
+                r = self.api("runs/" + run_id, user=web)
+                if r["state"] == expected:
+                    return r
+                self.assertNotIn(r["state"], ("failed", "succeeded", "canceled"), r)
+                time.sleep(.2)
+            self.fail(r)
+
+        first = runner()
+        argv = ["python", "train.py", "--name", "two words", "", "--json", "$HOME"]
+        preview = cli("run", "trial", "--node", "gpu", "--disk", str(disk), "--gpu", "0", "--json", "--", *argv)
+        self.assertEqual(preview["state"], "ready")
+        self.assertEqual(preview["plan"]["argv"], argv)
+        self.assertFalse(disk.exists())
+        rid = preview["id"]
+        self.assertEqual(self.api("runs/" + rid + "/confirm", data={}, user=web)["state"], "preparing")
+        started = wait(rid, "running")
+        self.assertEqual(started["container"], cli("status", rid, "--json")["container"])
+        self.assertEqual(cli("projects", "show", "trial", "--json")["command"], project["command"])
+        monitoring.stop(first)
+        self.assertEqual(cli("status", rid, "--json")["state"], "unknown")
+        runner()
+        resumed = wait(rid, "running")
+        self.assertEqual(started["container"], resumed["container"])
+        self.assertTrue(cli("cancel", rid, "--json")["cancel_requested"])
+        ended = wait(rid, "canceled")
+        self.assertEqual(ended["exit_code"], 143)
+        for key, minute in (("started_at", 12), ("finished_at", 13)):
+            self.assertEqual(datetime.fromisoformat(ended[key].replace("Z", "+00:00")),
+                             datetime(2020, 1, 1, 12, minute, tzinfo=timezone.utc))
+        calls = [json.loads(line) for line in (tools / "calls.jsonl").read_text().splitlines()]
+        self.assertEqual([c for c in calls if c[0] == "start" and "--attach" not in c], [["start", started["container"]]])
+        self.assertEqual(len([c for c in calls if c[0] == "stop"]), 1)
 
     def test_runner(self):
         self.admin("migrate")
@@ -270,20 +533,48 @@ esac
         self.assertEqual(p["dataset_path"], str(src / "imgs"))
         self.assertEqual(self.api("projects", user=other)["projects"], [])
         cli("prepare", "trial", "--node", "gpu", success=False)
+        # Transfer the small file with real rsync, then hold the second file
+        # until both clients observe the same heartbeat. No wall-clock rate assumptions.
+        real_rsync = shutil.which("rsync")
+        self.assertIsNotNone(real_rsync)
+        resume = home / "resume"
+        staged_rsync = self.smi.parent / "rsync"
+        staged_rsync.write_text(f"""#!/bin/sh
+set -eu
+case " $* " in
+  *" --info=progress2 "*)
+    {shlex.quote(real_rsync)} --max-size=512 "$@"
+    remaining=200
+    while [ ! -f {shlex.quote(str(resume))} ]; do
+      [ "$remaining" -gt 0 ] || exit 1
+      sleep 0.1
+      remaining=$((remaining - 1))
+    done
+    ;;
+esac
+exec {shlex.quote(real_rsync)} "$@"
+""", encoding="utf8")
+        staged_rsync.chmod(0o700)
         proc = subprocess.Popen([binary, "runner", "--source", src], env=env, stderr=subprocess.DEVNULL)
         self.addCleanup(monitoring.stop, proc)
 
-        def wait_for(job=None):
-            for _ in range(90):
+        def wait_for(job=None, on_progress=None):
+            last = None
+            for _ in range(150 if on_progress else 90):
                 self.assertIsNone(proc.poll())
                 data = self.api("preparations", user=web)
                 if not job and data["runner"]:
                     return data
                 for item in data["jobs"]:
-                    if item["id"] == job and item["state"] in ("done", "failed"):
+                    if item["id"] != job:
+                        continue
+                    last = (item["state"], item.get("progress"))
+                    if on_progress and "progress" in item:
+                        on_progress(item)
+                    if item["state"] in ("done", "failed"):
                         return item
                 time.sleep(0.15)
-            self.fail("runner timeout")
+            self.fail(f"runner timeout, last state and progress: {last}")
 
         self.assertEqual(wait_for()["runner"]["nodes"][0]["alias"], "gpu")
         self.assertIsNone(self.api("preparations", user=other)["runner"])
@@ -313,15 +604,32 @@ esac
         stale = cli("prepare", "trial", "--sync", preview["id"])
         self.assertEqual(wait_for(stale["id"])["state"], "failed")
         self.assertFalse(dst.exists())
+        (src / "weights.bin").write_bytes(bytes(1024))
         preview = cli("prepare", "trial")
         self.assertEqual(wait_for(preview["id"])["state"], "done")
         # Ordering must not depend on wall-clock corrections between preview and sync.
         self.sql("UPDATE preparations SET created_at=now()+interval '5 minutes'")
         job = self.api("preparations", 201, dict(req, action="sync", preview_id=preview["id"]), web)
-        result = wait_for(job["id"])
+        seen = []
+
+        def progress(item):
+            if not seen and item["progress"]["stage"] == "transfer" and item["progress"]["bytes"]:
+                self.assertEqual(item["state"], "running")
+                self.assertNotIn("result", item)
+                seen.append(item["progress"])
+                self.assertEqual(cli("jobs")["jobs"][0]["progress"], seen[0])
+                self.assertEqual(self.api("preparations?latest=1", user=other)["jobs"], [])
+                resume.touch()
+
+        result = wait_for(job["id"], progress)
         self.assertEqual(result["state"], "done", result)
+        self.assertTrue(seen)
+        self.assertEqual(seen[0]["bytes"], len("updated"))
+        self.assertEqual(seen[0]["total_bytes"], 1024 + len("updated"))
+        self.assertNotIn("progress", result)
         snapshot = Path(result["result"]["snapshot"])
         self.assertEqual((snapshot / "model.py").read_text(encoding="utf8"), "updated")
+        self.assertEqual((snapshot / "weights.bin").read_bytes(), bytes(1024))
         self.assertEqual(cli("jobs")["jobs"][0]["id"], job["id"])
         inventory = cli("storage", "list")
         self.assertEqual(len(inventory["locations"]), 1)
@@ -347,7 +655,10 @@ esac
         self.sql("UPDATE preparations SET created_at=now()-interval '30 days'")
         self.assertTrue(cli("jobs")["jobs"][0]["confirmable"])
         reused = cli("prepare", "trial", "--sync", fresh["id"])
-        self.assertEqual(wait_for(reused["id"])["result"]["snapshot"], str(snapshot))
+        reused_result = wait_for(reused["id"])["result"]
+        self.assertEqual(reused_result["snapshot"], str(snapshot))
+        self.assertIn("复用", reused_result["message"])
+
         def complete(job):
             result = wait_for(job["id"])
             self.assertEqual(result["state"], "done", result)
@@ -595,6 +906,9 @@ esac
         self.api("projects", 403, {}, reader)
         self.api("preparations", 403, user=reader)
         self.api("runner/register", 403, {}, reader)
+        self.api("runner/runs", 403, {}, reader)
+        self.api("runs", 403, user=reader)
+        self.api("runs/preview", 403, {}, reader)
         self.api("preparations", 403, {}, reader)
         self.api("projects", 403, {}, (bob[0], alice[1]))
         draft = {"name": "实验", "source_path": "/data/src", "environment": "vision",
