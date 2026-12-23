@@ -1,6 +1,6 @@
 # 0014. 由个人 Runner 启动和核实单卡实验
 
-状态为提议中，2026-12-23。补充 [0012](0012-personal-runner.md) 和 [0013](0013-personal-storage.md)。关联工作见[个人跨机实验计划](../product/personal-experiments.md)，待关联 GitHub Issue。
+状态为提议中，2026-12-23。补充 [0012](0012-personal-runner.md) 和 [0013](0013-personal-storage.md)。关联工作见[个人跨机实验计划](../product/personal-experiments.md)和 [Issue #111](https://github.com/forlwow/labherd/issues/111)。
 
 ## 背景
 

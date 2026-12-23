@@ -20,9 +20,11 @@ CGO_ENABLED=0 make labherd
 
 ## 命令帮助与 AI Agent
 
-运行 `labherd help` 查看常用命令。`labherd help nodes` 和 `labherd nodes --help` 等价，`doctor` 同理。帮助输出到标准输出，无需读取个人配置、访问 Controller 或连接 SSH。已发布的 rc.10 只有基础帮助，新版帮助需要更新发起端的个人 CLI。
+运行 `labherd help` 查看常用命令。`labherd help nodes` 和 `labherd nodes --help` 等价，`doctor` 同理。帮助输出到标准输出，无需读取个人配置、访问 Controller 或连接 SSH。更新发起端的个人 CLI 后，运行 `labherd help run` 查看从预览到取消的完整示例。
 
 ```bash
+labherd help runner          # 查看源码授权、执行授权和前台运行方式
+labherd help run             # 查看选卡、传参、确认和输出位置
 labherd help-agent           # 给 AI Agent 阅读的操作指南
 labherd help-agent --json    # 给程序解析的命令、选项、示例和退出码
 labherd nodes --free --json
@@ -31,7 +33,9 @@ labherd doctor --node train --purpose output --need 50G --json
 
 将 `train` 换成个人配置中已授权的节点。非交互 SSH 会话若找不到命令，可用 `~/.local/bin/labherd`。网页账号、SSH 密钥和个人配置均无需粘贴到 AI 对话。
 
-机器可读指南的 `schema_version` 为 1，`cli_version` 标明程序版本。`commands` 按命令名索引。`example_argv` 是参数数组，按示例替换名称，避免拼接 shell 字符串。`flags[].effect` 标出临时写盘（`temporary_write`）、启动容器（`run_container`）、发布快照（`publish_snapshot`）、管理副本（`manage_replica`）、删除登记（`delete_registration`）、授权执行（`authorize_execution`）和确认实验（`launch_experiment`）。涉及写入的操作需先确认授权和目标，不能自动把预览升级为同步或运行。
+机器可读指南的 `schema_version` 为 1，`cli_version` 标明程序版本。`commands` 按命令名索引。`example_argv` 是参数数组，按示例替换名称，避免拼接 shell 字符串。`flags[].effect` 标出临时写盘（`temporary_write`）、启动容器（`run_container`）、发布快照（`publish_snapshot`）、管理副本（`manage_replica`）、删除登记（`delete_registration`）、授权执行（`authorize_execution`）、确认实验（`launch_experiment`）和准备时临时占用显存（`hold_gpu_memory`）。涉及写入的操作需先确认授权和目标，不能自动把预览升级为同步或运行。
+
+自动化执行[单卡实验](#运行单卡实验)前，先用 `labherd runs --json` 核对 `runner.execution`。首次调用 `labherd run PROJECT --dry-run --json` 返回预览。只有用户确认了状态为 `ready` 的这份预览，才能用 `labherd run --confirm ID --json` 提交。请求中断或取消后，用 `labherd status ID --json` 核实原实验。查询退出码 0 只代表请求成功，训练成功需核对 `state=succeeded` 和 `exit_code=0`。
 
 查询和诊断时分开捕获标准输出、标准错误和退出码。即使退出码为 1 或 2，仍应读取已有的 JSON 报告。默认只读检查常返回 2，表示有条件尚未验证。先报告缺失的验证项，不要自动追加试写或启动容器。退出码 0 也不能保证有空闲卡，应单独检查 `nodes[].gpus[].load` 或 `reports[].free_gpus`。
 
