@@ -15,12 +15,12 @@ import (
 	"github.com/forlwow/labherd/internal/runner"
 )
 
-var workspaceCommands = []string{"login", "logout", "projects", "envs", "datasets", "runner", "prepare", "jobs", "target", "storage"}
+var workspaceCommands = []string{"login", "logout", "projects", "envs", "datasets", "runner", "prepare", "jobs", "target", "storage", "run", "runs", "status", "cancel"}
 
 type privateOptions struct {
 	config, controller, user, name, node, disk, gpu, sync, confirm string
-	json, check                                                    bool
-	sources, inputs                                                []string
+	json, check, execute, hold, dryRun                             bool
+	sources, inputs, argv                                          []string
 	jobTimeout                                                     time.Duration
 	values                                                         map[string]string
 	paths                                                          map[string]string
@@ -38,6 +38,7 @@ func privateFlags(cmd string, o *privateOptions) *flag.FlagSet {
 	case "login":
 		fs.StringVar(&o.user, "user", "", "网页用户名 `NAME`，密码从终端或标准输入读取")
 	case "runner":
+		fs.BoolVar(&o.execute, "execute", false, "允许在已授权的目录与目标上运行本人确认的实验")
 		fs.StringVar(&o.name, "name", "personal", "实例名称 `NAME`")
 		fs.DurationVar(&o.jobTimeout, "job-timeout", 0, "单次准备任务最长时间 `DURATION`，例如 2h，默认 0 不限时")
 		fs.Func("source", "授权一个项目源码目录 `PATH`，可重复", func(v string) error { o.sources = append(o.sources, v); return nil })
@@ -45,10 +46,19 @@ func privateFlags(cmd string, o *privateOptions) *flag.FlagSet {
 		fs.StringVar(&o.node, "node", "", "目标节点 ID 或别名 `NAME`")
 		fs.StringVar(&o.disk, "disk", "", "目标目录或唯一挂载点 `PATH`")
 		fs.StringVar(&o.confirm, "confirm", "", "核对预览后确认该操作 `TOKEN`")
-	case "prepare", "target":
+	case "run", "prepare", "target":
+		if cmd == "run" {
+			fs.BoolVar(&o.hold, "hold", false, "准备时临时占用所选卡显存，GPU 验证前释放")
+			fs.BoolVar(&o.dryRun, "dry-run", false, "仅生成只读预览，不启动或占卡")
+			fs.StringVar(&o.confirm, "confirm", "", "确认预览并启动实验，沿用预览的全部选项 `ID`")
+		}
 		fs.StringVar(&o.node, "node", "", "节点 ID 或别名 `NAME`")
-		fs.StringVar(&o.disk, "disk", "", "已登记的代码目录或唯一挂载点 `PATH`，auto 推荐")
-		fs.StringVar(&o.gpu, "gpu", "", "GPU 序号或 UUID `GPU`，auto 推荐")
+		suffix := "，auto 推荐"
+		if cmd == "run" {
+			suffix = "，须指定或已有明确默认值"
+		}
+		fs.StringVar(&o.disk, "disk", "", "已登记的代码目录或唯一挂载点 `PATH`"+suffix)
+		fs.StringVar(&o.gpu, "gpu", "", "GPU 序号或 UUID `GPU`"+suffix)
 		o.paths = map[string]string{}
 		for _, use := range []string{"dataset", "environment", "output", "cache"} {
 			fs.Func(use+"-disk", "该用途的目录 `PATH`，auto 跟随默认", func(v string) error { o.paths[use] = v; return nil })
@@ -94,6 +104,14 @@ func privateRun(ctx context.Context, cmd string, args []string, out, stderr io.W
 	var o privateOptions
 	fs := privateFlags(cmd, &o)
 	o.controller, o.config = os.Getenv("LABHERD_CONTROLLER_URL"), os.Getenv("LABHERD_CONFIG")
+	if cmd == "run" {
+		if i := slices.Index(args, "--"); i >= 0 {
+			if i+1 == len(args) {
+				return errors.New("-- 后请给出完整的启动命令")
+			}
+			args, o.argv = args[:i], args[i+1:]
+		}
+	}
 	var pos []string
 	for len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		pos = append(pos, args[0])
@@ -108,7 +126,7 @@ func privateRun(ctx context.Context, cmd string, args []string, out, stderr io.W
 	pos = append(pos, fs.Args()...)
 	var empty string
 	fs.Visit(func(f *flag.Flag) {
-		if (f.Name == "node" || f.Name == "gpu" || f.Name == "disk" || f.Name == "sync") && f.Value.String() == "" {
+		if (f.Name == "node" || f.Name == "gpu" || f.Name == "disk" || f.Name == "sync" || f.Name == "confirm") && f.Value.String() == "" {
 			empty = f.Name
 		}
 	})
@@ -118,7 +136,7 @@ func privateRun(ctx context.Context, cmd string, args []string, out, stderr io.W
 	if o.jobTimeout < 0 {
 		return errors.New("--job-timeout 不能为负数")
 	}
-	if len(pos) > 0 && !slices.Contains([]string{"projects", "envs", "datasets", "target", "prepare", "storage"}, cmd) {
+	if len(pos) > 0 && !slices.Contains([]string{"projects", "envs", "datasets", "target", "prepare", "storage", "run", "status", "cancel"}, cmd) {
 		return fmt.Errorf("unexpected argument %q", pos[0])
 	}
 	cfg, err := readConfig(o.config)
@@ -145,6 +163,10 @@ func privateRun(ctx context.Context, cmd string, args []string, out, stderr io.W
 		value = map[string]string{"message": "已退出"}
 	case "runner":
 		return startRunner(ctx, c, cfg, o, stderr)
+	case "runs", "status", "cancel":
+		value, err = c.queryRuns(ctx, cmd, pos)
+	case "run":
+		value, err = c.submitRun(ctx, cfg, pos, o, stderr)
 	case "storage":
 		value, err = c.storageRequest(ctx, pos, o)
 	case "jobs":
@@ -164,6 +186,33 @@ func privateRun(ctx context.Context, cmd string, args []string, out, stderr io.W
 	}
 	if err != nil {
 		return err
+	}
+	if v, ok := value.(runner.Run); ok && cmd == "run" && (v.State == "failed" || v.State == "canceled") {
+		if o.json {
+			if err = json.NewEncoder(out).Encode(v); err != nil {
+				return err
+			}
+		} else if err = displayRun(out, v); err != nil {
+			return err
+		}
+		return fmt.Errorf("实验 %s 状态为 %s", safe(v.ID), safe(v.State))
+	}
+	if !o.json {
+		switch v := value.(type) {
+		case runner.Run:
+			return displayRun(out, v)
+		case runner.Runs:
+			if len(v.Runs) == 0 {
+				_, err = fmt.Fprintln(out, "暂无实验")
+				return err
+			}
+			for _, r := range v.Runs {
+				if _, err = fmt.Fprintf(out, "%s  %-12s  %s  %s  %s\n", r.ID, safe(r.State), safe(r.Work.ProjectName), safe(r.Work.Target.Node), safe(r.Message)); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
 	}
 	enc := json.NewEncoder(out)
 	if !o.json {

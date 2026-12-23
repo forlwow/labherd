@@ -34,6 +34,7 @@ type endpoint struct {
 
 type authorizedRoot struct {
 	root
+	MountID  string   `json:"mount_id,omitempty"`
 	Purposes []string `json:"uses"`
 }
 
@@ -64,7 +65,7 @@ func storageEndpoints(cfg config, work runner.Work, policy authorizer) ([]endpoi
 					return nil, err
 				}
 			}
-			ep.Roots = append(ep.Roots, authorizedRoot{d, d.Uses})
+			ep.Roots = append(ep.Roots, authorizedRoot{root: d, Purposes: d.Uses})
 		}
 		endpoints = append(endpoints, ep)
 	}

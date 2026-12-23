@@ -13,10 +13,18 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
+// Local policy for optional, project-specific build and smoke-test programs.
+// Both run inside a constrained container on the selected target.
+type runCommands struct {
+	Build []string `yaml:"build" json:"build"`
+	Test  []string `yaml:"test" json:"test"`
+}
+
 type config struct {
-	Controller string            `yaml:"controller"`
-	User       *principal        `yaml:"user"`
-	Nodes      map[string]target `yaml:"nodes"`
+	Experiments map[string]runCommands `yaml:"experiments"`
+	Controller  string                 `yaml:"controller"`
+	User        *principal             `yaml:"user"`
+	Nodes       map[string]target      `yaml:"nodes"`
 }
 
 type origin struct {
@@ -27,12 +35,14 @@ type origin struct {
 }
 
 type target struct {
-	Origins []origin `yaml:"origins"`
-	ID      string   `yaml:"id"`
-	SSH     string   `yaml:"ssh"`
-	Local   bool     `yaml:"local"`
-	Account string   `yaml:"account"`
-	Storage []root   `yaml:"storage"`
+	Image     string   `yaml:"image"`
+	Libraries []string `yaml:"libraries"`
+	Origins   []origin `yaml:"origins"`
+	ID        string   `yaml:"id"`
+	SSH       string   `yaml:"ssh"`
+	Local     bool     `yaml:"local"`
+	Account   string   `yaml:"account"`
+	Storage   []root   `yaml:"storage"`
 }
 
 type root struct {
@@ -99,6 +109,21 @@ func (c config) validate() error {
 	if c.User != nil && (!namePattern.MatchString(c.User.ID) || (c.User.Role != roleUser && c.User.Role != roleViewer)) {
 		return errors.New("user requires an id and a personal role (user or viewer)")
 	}
+	for dir, cmds := range c.Experiments {
+		if !filepath.IsAbs(dir) || filepath.Clean(dir) != dir || dir == "/" {
+			return errors.New("experiment keys must be absolute project paths")
+		}
+		for _, argv := range [][]string{cmds.Build, cmds.Test} {
+			if len(argv) > 0 && argv[0] == "" || len(argv) > 256 {
+				return errors.New("expected a build/test argument vector")
+			}
+			for _, arg := range argv {
+				if strings.ContainsRune(arg, 0) {
+					return errors.New("invalid build/test argument")
+				}
+			}
+		}
+	}
 	ids := map[string]bool{}
 	for alias, t := range c.Nodes {
 		if !namePattern.MatchString(alias) || t.ID == "" || ids[t.ID] {
@@ -106,6 +131,14 @@ func (c config) validate() error {
 		}
 		if _, exists := c.Nodes[t.ID]; exists && alias != t.ID {
 			return fmt.Errorf("ambiguous node id %q", t.ID)
+		}
+		if strings.HasPrefix(t.Image, "-") || strings.ContainsAny(t.Image, " \t\r\n\x00") {
+			return fmt.Errorf("%s: invalid run image", alias)
+		}
+		for _, lib := range t.Libraries {
+			if !filepath.IsAbs(lib) || filepath.Clean(lib) != lib || lib == "/" || strings.ContainsAny(lib, ",\r\n\x00") {
+				return fmt.Errorf("%s: invalid authorized library path", alias)
+			}
 		}
 		ids[t.ID] = true
 		if t.Local == (t.SSH != "") || (!t.Local && !namePattern.MatchString(t.SSH)) {

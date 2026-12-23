@@ -25,6 +25,8 @@ func TestRun_HelpOffline(t *testing.T) {
 		{[]string{"help", "nodes"}, "--min-vram SIZE"},
 		{[]string{"nodes", "-h"}, "--min-vram SIZE"},
 		{[]string{"help", "doctor"}, "--storage PATH"},
+		{[]string{"help", "run"}, "--confirm ID"},
+		{[]string{"runner", "--help"}, "--execute"},
 		{[]string{"runner", "--help"}, "--job-timeout DURATION"},
 		{[]string{"doctor", "--all", "--write-test", "--help"}, "--gpu-test IMAGE"},
 		{[]string{"help-agent"}, "result.status"},
@@ -94,7 +96,7 @@ func TestRun_AgentGuide(t *testing.T) {
 func TestRun_HelpErrors(t *testing.T) {
 	t.Setenv("LABHERD_CONFIG", "/private/config")
 	for _, args := range [][]string{
-		{"help", "run"},
+		{"help", "unrecognized"},
 		{"help", "doctor", "--all"},
 		{"help-agent", "--all"},
 		{"help-agent", "--json", "--write-test"},

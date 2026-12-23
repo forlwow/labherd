@@ -5,6 +5,7 @@ import io
 import hashlib
 import json
 import os
+import signal
 import types
 from pathlib import Path
 import subprocess
@@ -60,6 +61,25 @@ class ReplicaConsistencyTest(unittest.TestCase):
                 self.assertRaisesRegex(ValueError, "来源已变化"):
             self.receiver["send_or_clean"](dict(self.req, op="send"))
         self.assertEqual(output.getvalue(), b"")
+
+    def test_cancel_partial_copy(self):
+        self.req["job"] = self.key
+        self.req["root"]["reserve_bytes"] = 0
+        self.req["from"] = {"bytes": 4}
+        parent = Path(self.receiver["storage_path"](self.req))
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            def interrupt(stage, *args):
+                with os.fdopen(os.open("data", os.O_CREAT | os.O_WRONLY, 0o600, dir_fd=stage), "wb") as out:
+                    out.write(b"part")
+                signal.raise_signal(sig)
+
+            before = signal.getsignal(sig)
+            stream = io.BytesIO(b'["file","data",4,false]\n')
+            with mock.patch.object(sys, "stdin", types.SimpleNamespace(buffer=stream)), \
+                    mock.patch.dict(self.receiver, unpack=interrupt), self.assertRaises(InterruptedError):
+                self.receiver["receive_copy"](self.req)
+            self.assertEqual(signal.getsignal(sig), before)
+            self.assertEqual(list(parent.iterdir()), [])
 
     def test_quarantine_rechecks_before_removal(self):
         with self.receiver["folder"](self.req, create=True) as fd:

@@ -1,0 +1,110 @@
+package cli
+
+import (
+	"context"
+	_ "embed"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"maps"
+	"os/exec"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/forlwow/labherd/internal/runner"
+)
+
+//go:embed run_assets.py
+var runAssetsSource string
+
+//go:embed run_bridge.py
+var runBridgeSource string
+
+//go:embed run_host.py
+var runHostSource string
+
+type runReply struct {
+	runner.RunUpdate
+	LibrariesDigest string            `json:"libraries_digest"`
+	ImageID         string            `json:"image_id"`
+	Error           string            `json:"error"`
+	Argv            []string          `json:"argv"`
+	Inputs          []runner.RunInput `json:"inputs"`
+	Mounts          []json.RawMessage `json:"mounts"`
+	Locations       []runner.Location `json:"locations"`
+}
+
+// No user command, path, or environment variable is expanded by an SSH shell.
+// Transfer the program over stdin, including the potentially large input list.
+func runHelper(ctx context.Context, ssh, program, fn string, req map[string]any, report func(runner.Progress)) (runReply, error) {
+	var result runReply
+	payload, err := json.Marshal(req)
+	if err != nil {
+		return result, err
+	}
+	code := program + "\nimport base64\ntry:\n    reply=" + fn + "(json.loads(base64.b64decode('" + base64.StdEncoding.EncodeToString(payload) + "')))\nexcept Exception as exc:\n    reply={'error': str(exc)[:500] or type(exc).__name__}\nprint(json.dumps(reply))\n"
+	var cmd *exec.Cmd
+	if ssh != "" {
+		// #nosec G204 -- SSH target is from the validated personal config and follows --.
+		cmd = exec.CommandContext(ctx, "ssh", "-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", "-oForwardAgent=no", "-oClearAllForwardings=yes", "-oConnectTimeout=6", "-oServerAliveInterval=10", "-oServerAliveCountMax=3", "--", ssh, "python3 -I -B -")
+	} else {
+		cmd = exec.CommandContext(ctx, "python3", "-I", "-B", "-")
+	}
+	cmd.Stdin = strings.NewReader(code)
+	cmd.Stderr = &progressWriter{report: report}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM) }
+	cmd.WaitDelay = 3 * time.Second
+	out, err := cmd.Output()
+	if ctx.Err() != nil {
+		return result, ctx.Err()
+	}
+	if err != nil || len(out) > 3<<20 || json.Unmarshal(out, &result) != nil {
+		return result, errors.New("执行助手未返回有效结果，请检查 SSH、Python 和磁盘")
+	}
+	if result.Error != "" {
+		return result, errors.New(result.Error)
+	}
+	return result, nil
+}
+
+func (s *runSession) host(ctx context.Context, op string, extra map[string]any) (runReply, error) {
+	r := s.run
+	req := map[string]any{
+		"id": r.ID, "owner": r.Owner, "op": op, "account": s.target.Account,
+		"gpu": r.Work.Target.GPU, "root": s.dirs["code"], "container": r.Container,
+	}
+	maps.Copy(req, extra)
+	var report func(runner.Progress)
+	if op == "launch" {
+		report = s.progress
+	} else {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 60*time.Second)
+		defer cancel()
+	}
+	return runHelper(ctx, s.target.SSH, probeSource+"\n"+receiverSource+"\n"+replicaSource+"\n"+runHostSource, "run_host", req, report)
+}
+
+func (s *runSession) bridge(ctx context.Context, op string, copyInputs bool) (runReply, error) {
+	r := s.run
+	paths := map[string]string{}
+	for role, d := range s.dirs {
+		paths[role] = d.Path
+	}
+	paths["input"] = paths["dataset"]
+	args := map[string]any{
+		"endpoints": s.endpoints, "target": s.target.ID, "owner": r.Owner, "roots": paths, "op": op,
+		"assets": r.Assets, "command": r.Command, "argv": r.Argv, "copy": copyInputs,
+	}
+	if r.Plan != nil {
+		args["inputs"] = r.Plan.Inputs
+	}
+	receiver := probeSource + "\n" + receiverSource + "\n" + replicaSource
+	verify := receiver + "\n" + runAssetsSource + "\nendpoint=checked_asset\n"
+	code := receiver + "\n" + senderSource + "\n" + locationSource + "\n" + runBridgeSource +
+		"\nreceiver_source='" + base64.StdEncoding.EncodeToString([]byte(receiver)) +
+		"'\nverify_program='" + base64.StdEncoding.EncodeToString([]byte(verify)) + "'\n"
+	return runHelper(ctx, "", code, "run_bridge", args, s.progress)
+}

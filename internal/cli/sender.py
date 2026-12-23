@@ -148,15 +148,22 @@ def prepare(args):
         size = sum(v[0] for v in entries.values())
         expected = fingerprint(entries)
         digest = fingerprint([req["project"], req["root"]["path"], req["device"], req["mount_id"], expected, base])
-        out.update(added=len(new), changed=len(changed), deleted=len(removed), snapshot_bytes=size,
+        out.update(source_digest=expected, snapshot_id=(last if last and not (new or changed or removed) else req["job"]),
+                   added=len(new), changed=len(changed), deleted=len(removed), snapshot_bytes=size,
                    transfer_bytes=sum(entries[k][0] for k in new | changed), changes=changes, digest=digest)
         if (new or changed or removed) and size > args["usable"]:
             return dict(out, shortfall_bytes=size-args["usable"], error="目标盘空间或写入预算不足")
         if not sync:
             return out
-        if digest != work["digest"]:
+        # Two GPUs can confirm the same change before either transfer
+        # finishes. Keep the promised snapshot ID and use --copy-dest from
+        # the identical version. Never accept a different source or disk.
+        identical = req.get("run_digest") == expected and old == entries
+        if digest != work["digest"] and not identical:
             raise ValueError("源码、目标盘或基准快照已改变，请重新预览")
-        if not new and not changed and not removed and last:
+        if identical:
+            out["snapshot_id"] = req["job"]
+        elif not new and not changed and not removed and last:
             out["snapshot"] = os.path.join(req["root"]["path"], ".labherd", "snapshots", req["project"], last)
             return out
         req["nonce"] = secrets.token_hex(16)

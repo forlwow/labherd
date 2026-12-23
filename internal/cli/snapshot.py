@@ -1,5 +1,6 @@
 """Snapshot receiver. Runs alongside probe.py on the target. Never interpret project commands."""
 
+import fcntl
 import hashlib
 import stat
 import sys
@@ -126,7 +127,7 @@ def receive(req, server_args=None):
         if action == "inspect":
             return baseline()
         if action == "location":
-            if current(fd) != req["copy"]:
+            if current(fd) != req["copy"] and not req.get("run_digest"):
                 raise ValueError("同步后快照已变化，请重新盘点")
             loc, _ = observe_copy(req, fd, req["copy"], req["asset"])
             return loc
@@ -148,26 +149,42 @@ def receive(req, server_args=None):
             return {}
         if action != "publish":
             raise ValueError("不支持的快照操作")
-        previous, entries = baseline()
-        if fingerprint([previous, entries]) != req["base"]:
-            raise ValueError("目标快照已变化，请重新预览")
-        incoming = open_folder(fd, pending)
-        try:
-            if fingerprint(manifest(incoming, flush=True)) != req["expected"]:
-                raise ValueError("目标快照校验失败")
-        finally:
-            os.close(incoming)
-        if os.path.lexists(job):
-            raise ValueError("快照已存在")
-        tmp = ".current-" + req["nonce"]
-        try:
-            with open(tmp, "x", encoding="ascii") as f:
-                f.write(job)
-                f.flush()
-                os.fsync(f.fileno())
-            os.rename(pending, job)
-            os.replace(tmp, "current")
-        finally:
-            if os.path.exists(tmp):
-                os.unlink(tmp)
+        # Two runs can publish on different GPUs at the same time.
+        lockfd = open_folder(fd, ".")
+        with contextlib.ExitStack() as lock:
+            lock.callback(os.close, lockfd)
+            fcntl.flock(lockfd, fcntl.LOCK_EX)
+            return publish(req, lockfd, path, pending, job)
+
+
+def publish(req, fd, path, pending, job):
+    previous, entries = baseline()
+    identical = req.get("run_digest") == req["expected"] and fingerprint(entries) == req["expected"]
+    if not identical and fingerprint([previous, entries]) != req["base"]:
+        raise ValueError("目标快照已变化，请重新预览")
+    incoming = open_folder(fd, pending)
+    try:
+        if fingerprint(manifest(incoming, flush=True)) != req["expected"]:
+            raise ValueError("目标快照校验失败")
+    finally:
+        os.close(incoming)
+    if os.path.lexists(job):
+        raise ValueError("快照已存在")
+    if identical:
+        # Preserve the existing baseline and publish only the pinned copy.
+        os.rename(pending, job)
+        os.fsync(fd)
         return {"snapshot": os.path.join(path, job)}
+    tmp = ".current-" + req["nonce"]
+    try:
+        with open(tmp, "x", encoding="ascii") as f:
+            f.write(job)
+            f.flush()
+            os.fsync(f.fileno())
+        os.rename(pending, job)
+        os.replace(tmp, "current")
+        os.fsync(fd)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+    return {"snapshot": os.path.join(path, job)}

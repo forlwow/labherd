@@ -1,5 +1,6 @@
 """Single endpoint for a storage operation. Opens everything relative to pinned directories."""
 
+import signal
 import time
 import uuid
 
@@ -183,7 +184,7 @@ def storage_path(req, code=None):
 @contextlib.contextmanager
 def folder(req, code=None, create=False):
     path = storage_path(req, code)
-    with directory(path, req["root"]["mount"], create, keep=True) as (handle, partial):
+    with directory(path, req["root"]["mount"], create, req["root"].get("mount_id"), keep=True) as (handle, partial):
         if partial:
             yield None
             return
@@ -204,7 +205,7 @@ def current(fd):
 
 
 def location(req, asset, fd, name, path, copy="", active=False, stream=None):
-    tree = Tree(stream).walk(fd, name)
+    tree = Tree(stream, verify=req.get("verify_content", False)).walk(fd, name)
     version = fingerprint([tree.version.hexdigest(), mount_id(fd), asset])
     return dict(asset, node_id=req["node"], root=req["root"]["path"] if copy else "",
                 path=path, mount=req["root"]["mount"], copy_id=copy, version=version,
@@ -354,10 +355,29 @@ def send_or_clean(req):
         return {"removed": key}
 
 
+@contextlib.contextmanager
+def receive_signals():
+    # The CLI cancels the entire helper process group. Let the recipient
+    # unwind any partial writes, then finish publication or cleanup atomically.
+    signals = (signal.SIGTERM, signal.SIGHUP)
+    def protect():
+        for sig in signals:
+            signal.signal(sig, signal.SIG_IGN)
+    def interrupt(signum, frame):
+        protect()
+        raise InterruptedError("副本接收已取消")
+    previous = {sig: signal.signal(sig, interrupt) for sig in signals}
+    try:
+        yield protect
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
 def receive_copy(req):
     asset, key = req["asset"], checked_id(req["job"])
     code = asset["asset_id"] if asset["kind"] == "code" else None
-    with folder(req, code, True) as fd:
+    with folder(req, code, True) as fd, receive_signals() as protect:
         need = req["from"]["bytes"]
         space_check(fd, dict(req["root"]), need, False)
         pending = ".incoming-" + secrets.token_hex(16)
@@ -378,6 +398,7 @@ def receive_copy(req):
                 raise ValueError("写入后读回校验失败")
             if key in os.listdir(fd):
                 raise ValueError("目标副本已存在")
+            protect()
             if code:
                 os.rename("data", key, src_dir_fd=stage, dst_dir_fd=fd)
                 if not current(fd):
@@ -396,9 +417,12 @@ def receive_copy(req):
                 pending = None
             os.fsync(fd)
         finally:
-            os.close(stage)
-            if pending:
-                remove_tree(fd, pending)
+            protect()
+            try:
+                if pending:
+                    remove_tree(fd, pending, stage)
+            finally:
+                os.close(stage)
     return {"verified": key}
 
 
