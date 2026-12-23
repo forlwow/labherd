@@ -40,6 +40,11 @@ export const RUN_STATES = {
 };
 
 export interface Run {
+  name?: string;
+  note?: string;
+  confirmed?: boolean;
+  last_output_at?: string;
+  diagnosis?: { kind: string; summary: string; evidence?: string };
   id: string;
   work: {
     project_id: string;
@@ -70,15 +75,19 @@ export interface Run {
 }
 
 export interface RunList {
-  runner: { name: string; execution?: boolean; nodes: Candidate[] } | null;
+  more?: boolean;
+  results?: boolean;
+  runner: { name: string; results?: boolean; execution?: boolean; nodes: Candidate[] } | null;
   runs: Run[];
 }
 
 export interface RunRequest {
+  name?: string;
+  argv?: string[];
   project_id: string;
   revision: number;
   target: Target;
-  command: string;
+  command?: string;
   hold: boolean;
 }
 
@@ -120,5 +129,20 @@ export function updateRun(
     'POST',
     previewOnly ? { preview_only: true } : {},
     userID,
+  );
+}
+
+// Same quoting rules as the Runner's single-command shlex parser. An unchanged
+// rerun still sends argv directly, including empty and punctuation arguments.
+export function displayCommand(run: Run) {
+  const args = run.plan?.argv ?? run.argv;
+  return (
+    args
+      ?.map((value) =>
+        /^[a-zA-Z0-9_./=@:+,-]+$/.test(value) ? value : "'" + value.replaceAll("'", "'\\''") + "'",
+      )
+      .join(' ') ??
+    run.command ??
+    ''
   );
 }

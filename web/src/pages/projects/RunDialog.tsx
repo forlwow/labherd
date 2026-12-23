@@ -1,7 +1,24 @@
-import { Alert, Button, Checkbox, Group, Modal, Stack, Text, Textarea } from '@mantine/core';
+import {
+  Alert,
+  Button,
+  Checkbox,
+  Group,
+  Modal,
+  Stack,
+  Text,
+  Textarea,
+  TextInput,
+} from '@mantine/core';
 import { useState } from 'react';
 import type { Target } from '../../api/preparations';
-import { isFinished, isPreview, previewRun, updateRun } from '../../api/runs';
+import {
+  displayCommand,
+  isFinished,
+  isPreview,
+  previewRun,
+  updateRun,
+  type Run,
+} from '../../api/runs';
 import type { RunsQuery } from '../../api/useRuns';
 import { useNodeList } from '../../api/useNodeList';
 import { workspaceError, type Project } from '../../api/workspace';
@@ -12,7 +29,8 @@ import { targetChoices } from './targetChoices';
 import classes from './ProjectsPage.module.css';
 
 export type RunDialogSelection =
-  { project: Project } | { id: string; cancel: boolean; previewOnly?: boolean };
+  | { project: Project; previous?: Run }
+  | { id: string; detail?: boolean; tasks?: boolean; cancel: boolean; previewOnly?: boolean };
 
 interface Props {
   selection: RunDialogSelection;
@@ -37,10 +55,13 @@ export function RunDialog({
 }: Props) {
   // Keep the draft and its initial revision together across brief disconnects.
   const project = 'project' in selection ? selection.project : undefined;
+  const prior = 'previous' in selection ? selection.previous : undefined;
+  const original = prior ? displayCommand(prior) : (project?.command ?? '');
+  const [runName, setRunName] = useState(prior?.name ?? '');
   const [target, setTarget] = useState<Target>(
-    project?.target ?? { node_id: '', storage: '', gpu_uuid: '' },
+    prior?.work.target ?? project?.target ?? { node_id: '', storage: '', gpu_uuid: '' },
   );
-  const [command, setCommand] = useState(project?.command ?? '');
+  const [command, setCommand] = useState(original);
   const [hold, setHold] = useState(false);
   const [id, setID] = useState('id' in selection ? selection.id : '');
   const [busy, setBusy] = useState(false);
@@ -69,7 +90,8 @@ export function RunDialog({
   );
   const alreadyConfirmed = previewOnly && run && !isPreview(run) && !isFinished(run);
   const disabled = busy || query.isError || !query.data || alreadyConfirmed;
-  const invalidCommand = /[\r\n]/.test(command);
+  const originalArgs = command === original ? (prior?.plan?.argv ?? prior?.argv) : undefined;
+  const invalidCommand = /[\r\n]/.test(command) || (!originalArgs && command.length > 2048);
   const unavailable = options.invalid || !options.selected || options.selected.load === 'unknown';
   const cannotStart = disabled || !runner?.execution || stale || unavailable || !chosen.storage;
   const hasPlan = run?.state === 'ready' && run.plan && !run.plan.shortfall_bytes;
@@ -84,7 +106,8 @@ export function RunDialog({
         project_id: project.id,
         revision: project.revision,
         target,
-        command,
+        ...(originalArgs ? { argv: originalArgs } : { command }),
+        ...(runName.trim() && { name: runName.trim() }),
         hold,
       });
       query.remember(preview);
@@ -158,6 +181,12 @@ export function RunDialog({
               预览会核对 {project.source_path}{' '}
               和目标机上的文件。确认后才复制缺少的内容并启动训练，保留原件和旧输出。
             </Text>
+            {prior && (
+              <Alert>
+                复用 #{prior.id.slice(0, 8)}{' '}
+                的命令与目标，按当前项目重新核对源码和输入。确认后使用新编号和独立输出。
+              </Alert>
+            )}
             <fieldset className={classes.runTarget} disabled={busy}>
               <Stack gap="sm">
                 {runner && (
@@ -169,12 +198,23 @@ export function RunDialog({
                     onChange={setTarget}
                   />
                 )}
+                {query.data?.results && (
+                  <TextInput
+                    label="实验名称"
+                    maxLength={80}
+                    placeholder="可选，如 baseline"
+                    value={runName}
+                    onChange={(e) => setRunName(e.currentTarget.value)}
+                  />
+                )}
                 <Textarea
                   label="本次启动命令"
                   rows={3}
                   maxLength={2048}
                   description="整条替换，仅本次生效。用引号保留空格，不展开变量或重定向。请勿填写密码或令牌。"
-                  error={invalidCommand ? '请把完整启动命令写在一行。' : undefined}
+                  error={
+                    invalidCommand ? '请用一行填写完整命令，修改后不超过 2048 字。' : undefined
+                  }
                   value={command}
                   onChange={(e) => setCommand(e.currentTarget.value)}
                   placeholder="python train.py --lr 0.0001"
@@ -234,6 +274,19 @@ export function RunDialog({
               </Stack>
             ) : (
               <>
+                {run.name && (
+                  <Text size="sm" fw={600}>
+                    {run.name}
+                  </Text>
+                )}
+                {prior?.plan &&
+                  run.plan &&
+                  (prior.plan.digest !== run.plan.digest ||
+                    prior.plan.image_id !== run.plan.image_id ||
+                    JSON.stringify(prior.plan.inputs?.map((x) => x.content)) !==
+                      JSON.stringify(run.plan.inputs?.map((x) => x.content))) && (
+                    <Alert color="orange">本次代码、镜像或输入版本与原实验不同，请重新核对。</Alert>
+                  )}
                 <RunDetails run={run} />
                 {run.state === 'inspecting' && (
                   <Text role="status" size="sm">

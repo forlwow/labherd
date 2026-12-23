@@ -30,6 +30,8 @@ import {
 import { useRuns } from '../../api/useRuns';
 import { StoragePanel } from './StoragePanel';
 import { RunDialog, type RunDialogSelection } from './RunDialog';
+import { RunInspector } from './RunInspector';
+import { RunNotices } from './RunNotices';
 import { RunsPanel } from './RunsPanel';
 import { PreparationDialog } from './PreparationDialog';
 import { ProjectCards } from './ProjectCards';
@@ -93,6 +95,8 @@ function Projects({
   revoke: (userID: string) => void;
 }) {
   const [tab, setTab] = useState<string | null>('projects');
+  // Undefined opens recent activity. An empty project filter opens all history.
+  const [historyProject, setHistoryProject] = useState<string>();
   const [storageFilter, setStorageFilter] = useState<{ project?: string; asset?: string }>({});
   const [runDialog, setRunDialog] = useState<RunDialogSelection | null>(null);
   const [preparing, setPreparing] = useState<string | null>(null);
@@ -233,6 +237,14 @@ function Projects({
               onPrepare={setPreparing}
               runs={runs.data?.runs}
               onRun={setRunDialog}
+              onHistory={
+                runs.data?.results
+                  ? (id) => {
+                      setHistoryProject(id);
+                      setTab('runs');
+                    }
+                  : undefined
+              }
             />
           )}
         </>
@@ -303,6 +315,9 @@ function Projects({
         <Title order={2} size="h3">
           我的项目
         </Title>
+        {!locked && runs.data?.results && !accessDenied(query.error) && (
+          <RunNotices userID={userID} onOpen={setRunDialog} onError={handleRequestError} />
+        )}
         <Anchor component={Link} to="/" size="sm">
           ‹ 返回监控
         </Anchor>
@@ -337,6 +352,7 @@ function Projects({
           onChange={(value) => {
             setTab(value);
             setStorageFilter({});
+            setHistoryProject(undefined);
           }}
           keepMounted={false}
         >
@@ -353,22 +369,48 @@ function Projects({
             <WorkspaceActivity userID={userID} onError={handleRequestError} />
           )}
           <Tabs.Panel value="runs">
-            {!locked && <RunsPanel query={runs} onOpen={setRunDialog} />}
+            {!locked && (
+              <RunsPanel
+                query={runs}
+                onOpen={setRunDialog}
+                userID={userID}
+                projects={projects}
+                initialProject={historyProject}
+                onHistory={setHistoryProject}
+                onError={handleRequestError}
+              />
+            )}
           </Tabs.Panel>
-          {runDialog && (
-            <RunDialog
-              selection={runDialog}
+          {runDialog && 'id' in runDialog && runDialog.detail ? (
+            <RunInspector
+              key={runDialog.id}
+              id={runDialog.id}
+              initialTasks={runDialog.tasks}
               userID={userID}
               projects={projects}
               locked={locked}
               query={runs}
-              onClose={() => setRunDialog(null)}
               onError={handleRequestError}
-              onSubmitted={() => {
-                setRunDialog(null);
-                setTab('runs');
-              }}
+              onOpen={setRunDialog}
+              onClose={() => setRunDialog(null)}
             />
+          ) : (
+            runDialog && (
+              <RunDialog
+                selection={runDialog}
+                userID={userID}
+                projects={projects}
+                locked={locked}
+                query={runs}
+                onClose={() => setRunDialog(null)}
+                onError={handleRequestError}
+                onSubmitted={() => {
+                  setRunDialog(null);
+                  setHistoryProject(undefined);
+                  setTab('runs');
+                }}
+              />
+            )
           )}
           <Tabs.Panel value="storage">
             {!locked && (

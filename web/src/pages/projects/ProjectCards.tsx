@@ -10,6 +10,7 @@ import classes from './ProjectsPage.module.css';
 interface Props {
   catalog?: Catalog;
   runs?: Run[];
+  onHistory?: (projectID: string) => void;
   onRun: (dialog: RunDialogSelection) => void;
   onOpen: (dialog: { kind: 'copy' | 'archive' | 'edit'; project: Project }) => void;
   onStorage: (projectID: string) => void;
@@ -50,6 +51,7 @@ function ProjectCard({
   onRun,
   onPrepare,
   onStorage,
+  onHistory,
 }: Props & { project: Project }) {
   const environment = catalog?.environments.find((item) => item.id === p.environment_id);
   const dataset = catalog?.datasets.find((item) => item.id === p.dataset_id);
@@ -121,7 +123,7 @@ function ProjectCard({
               <Button
                 size="compact-xs"
                 variant="subtle"
-                onClick={() => onRun({ id: run.id, cancel: false })}
+                onClick={() => onRun({ id: run.id, cancel: false, detail: !!onHistory })}
               >
                 查看 #{run.id.slice(0, 8)}
               </Button>
@@ -159,6 +161,11 @@ function ProjectCard({
         </dl>
       </details>
       <Group gap={4} className={classes.footer}>
+        {onHistory && (
+          <Button variant="light" size="xs" onClick={() => onHistory(p.id)}>
+            实验历史
+          </Button>
+        )}
         {catalog && (
           <ActionHint text="按项目查看代码、环境、数据集和输出所在的服务器与磁盘，不传输文件。">
             <Button variant="light" size="xs" onClick={() => onStorage(p.id)}>

@@ -61,10 +61,17 @@ export interface Workspace {
 
 const BASE = '/api/v1/workspace/';
 
-export function send<T>(route: string, method: 'POST' | 'PUT', data: unknown, userID?: string) {
+export function send<T>(
+  route: string,
+  method: 'POST' | 'PUT',
+  data: unknown,
+  userID?: string,
+  signal?: AbortSignal,
+) {
   return requestJSON<T>(BASE + route, {
     method,
     mode: 'same-origin',
+    signal,
     headers: {
       'Content-Type': 'application/json',
       'X-LabHerd-Request': 'workspace',
