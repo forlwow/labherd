@@ -49,6 +49,12 @@ func Handler(store *Store, log *slog.Logger, nodes *registry.Registry) http.Hand
 	mux.HandleFunc("POST "+Prefix+"storage", h.personal(h.storage))
 	mux.HandleFunc("POST "+Prefix+"runner/register", h.personal(h.registerRunner))
 	mux.HandleFunc("POST "+Prefix+"runner/poll", h.personal(h.poll))
+	mux.HandleFunc("POST "+Prefix+"runner/runs", h.personal(h.runPoll))
+	mux.HandleFunc("GET "+Prefix+"runs", h.personal(h.runs))
+	mux.HandleFunc("GET "+Prefix+"runs/{id}", h.personal(h.run))
+	mux.HandleFunc("POST "+Prefix+"runs/preview", h.personal(h.previewRun))
+	mux.HandleFunc("POST "+Prefix+"runs/{id}/confirm", h.personal(h.confirmRun))
+	mux.HandleFunc("POST "+Prefix+"runs/{id}/cancel", h.personal(h.cancelRun))
 	mux.HandleFunc("GET "+Prefix+"preparations", h.personal(h.preparations))
 	mux.HandleFunc("POST "+Prefix+"preparations", h.personal(h.submit))
 	mux.HandleFunc("PUT "+Prefix+"targets/{id}", h.personal(h.target))
@@ -79,11 +85,11 @@ func Handler(store *Store, log *slog.Logger, nodes *registry.Registry) http.Hand
 				return
 			}
 			limit := int64(16 << 10)
-			if r.URL.Path == Prefix+"projects" || strings.HasPrefix(r.URL.Path, Prefix+"projects/") {
-				// Up to 16 extra paths, each up to 1024 Unicode characters.
+			if r.URL.Path == Prefix+"projects" || strings.HasPrefix(r.URL.Path, Prefix+"projects/") || r.URL.Path == Prefix+"runs/preview" {
+				// Project inputs and experimental targets may contain long Unicode paths.
 				limit = 256 << 10
 			}
-			if r.URL.Path == Prefix+"runner/poll" || r.URL.Path == Prefix+"runner/register" {
+			if r.URL.Path == Prefix+"runner/poll" || r.URL.Path == Prefix+"runner/register" || r.URL.Path == Prefix+"runner/runs" {
 				limit = 4 << 20
 			}
 			r.Body = http.MaxBytesReader(w, r.Body, limit)

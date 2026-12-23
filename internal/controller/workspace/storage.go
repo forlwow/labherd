@@ -298,6 +298,9 @@ func claimStorage(ctx context.Context, tx pgx.Tx, uid, rid string, inv *runner.R
 	if err != nil {
 		return runner.Work{}, err
 	}
+	if err = checkStoragePins(ctx, tx, uid, resolved); err != nil {
+		return runner.Work{}, err
+	}
 	resolved.StorageWork.Confirmation = ""
 	return resolved, nil
 }
@@ -335,6 +338,9 @@ func (h *handler) storage(w http.ResponseWriter, r *http.Request, uid string) {
 		if err != nil {
 			return err
 		}
+		if err = checkStoragePins(ctx, tx, uid, work); err != nil {
+			return err
+		}
 		if preview != nil {
 			output = preview
 			return nil
@@ -351,7 +357,10 @@ func (h *handler) storage(w http.ResponseWriter, r *http.Request, uid string) {
 		output, status = job, 201
 		return err
 	})
+	var pinned pinnedError
 	switch {
+	case errors.As(err, &pinned):
+		fail(w, 409, pinned.Error())
 	case errors.Is(err, errLegacy):
 		fail(w, 409, "请升级个人 Runner 后重新连接")
 	case errors.Is(err, errPreview):

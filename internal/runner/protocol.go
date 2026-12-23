@@ -27,6 +27,7 @@ type Node struct {
 
 // Registration contains the public capabilities of this instance.
 type Registration struct {
+	Execution  bool   `json:"execution,omitempty"`
 	StorageOps bool   `json:"storage_ops,omitempty"`
 	Name       string `json:"name"`
 	Nodes      []Node `json:"nodes"`
@@ -66,7 +67,7 @@ type Progress struct {
 // Valid rejects unbounded labels and inconsistent counters from worker processes.
 func (p Progress) Valid() bool {
 	switch p.Stage {
-	case "inspect", "transfer", "verify", "clean", "scan":
+	case "inspect", "transfer", "verify", "clean", "scan", "building", "starting", "freeze":
 		return p.Bytes <= p.Total && p.Files <= p.Count
 	}
 	return false
@@ -74,29 +75,39 @@ func (p Progress) Valid() bool {
 
 // Result is a bounded summary. Large manifests stay on the two hosts.
 type Result struct {
-	Progress  *Progress `json:"progress,omitempty"`
-	Inventory *Report   `json:"inventory,omitempty"`
-	Message   string    `json:"message"`
-	Storage   string    `json:"storage,omitempty"`
-	GPU       string    `json:"gpu_uuid,omitempty"`
-	Free      bool      `json:"gpu_free"`
-	Usable    uint64    `json:"usable_bytes"`
-	Bytes     uint64    `json:"snapshot_bytes"`
-	Transfer  uint64    `json:"transfer_bytes"`
-	Shortfall uint64    `json:"shortfall_bytes,omitempty"`
-	Added     int       `json:"added"`
-	Changed   int       `json:"changed"`
-	Deleted   int       `json:"deleted"`
-	Changes   []string  `json:"changes,omitempty"`
-	Digest    string    `json:"digest,omitempty"`
-	Snapshot  string    `json:"snapshot,omitempty"`
-	Report    string    `json:"report,omitempty"`
-	Status    string    `json:"status,omitempty"`
+	SourceDigest string    `json:"source_digest,omitempty"`
+	SnapshotID   string    `json:"snapshot_id,omitempty"`
+	Progress     *Progress `json:"progress,omitempty"`
+	Inventory    *Report   `json:"inventory,omitempty"`
+	Message      string    `json:"message"`
+	Storage      string    `json:"storage,omitempty"`
+	GPU          string    `json:"gpu_uuid,omitempty"`
+	Free         bool      `json:"gpu_free"`
+	Usable       uint64    `json:"usable_bytes"`
+	Bytes        uint64    `json:"snapshot_bytes"`
+	Transfer     uint64    `json:"transfer_bytes"`
+	Shortfall    uint64    `json:"shortfall_bytes,omitempty"`
+	Added        int       `json:"added"`
+	Changed      int       `json:"changed"`
+	Deleted      int       `json:"deleted"`
+	Changes      []string  `json:"changes,omitempty"`
+	Digest       string    `json:"digest,omitempty"`
+	Snapshot     string    `json:"snapshot,omitempty"`
+	Report       string    `json:"report,omitempty"`
+	Status       string    `json:"status,omitempty"`
+}
+
+// SnapshotPin binds a confirmed experiment to a new snapshot on a specific
+// filesystem, even when another run publishes identical files first.
+type SnapshotPin struct {
+	Digest, Account, MountID string
+	Device                   uint64
 }
 
 // Job is a preparation and its lifecycle.
 type Job struct {
-	// Report is local to a claim and never accepted from the network.
+	// Pin and Report are local to a claim and never accepted from the network.
+	Pin      *SnapshotPin   `json:"-"`
 	Report   func(Progress) `json:"-"`
 	Progress *Progress      `json:"progress,omitempty"`
 	ID       string         `json:"id"`

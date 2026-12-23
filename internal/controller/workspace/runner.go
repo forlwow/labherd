@@ -66,7 +66,7 @@ func (h *handler) registerRunner(w http.ResponseWriter, r *http.Request, uid str
 		h.runnerError(w, errBusy)
 		return
 	}
-	respond(w, 201, map[string]bool{"progress": true})
+	respond(w, 201, map[string]bool{"progress": true, "execution": true})
 }
 
 const jobFields = "id,state,request,result,created_at"
@@ -227,9 +227,14 @@ func (h *handler) poll(w http.ResponseWriter, r *http.Request, uid string) {
 		}
 		if j.Request.StorageWork != nil {
 			j.Request, err = claimStorage(ctx, tx, uid, rid, &inv, j.Request)
-			if errors.Is(err, errPreview) || errors.Is(err, errTarget) {
+			var pinned pinnedError
+			if errors.Is(err, errPreview) || errors.Is(err, errTarget) || errors.As(err, &pinned) {
+				message := "位置或关联项目已变化，请重新盘点并确认"
+				if pinned != nil {
+					message = pinned.Error()
+				}
 				_, err = tx.Exec(ctx, `UPDATE preparations SET state='failed',updated_at=now(),request=request #- '{storage_work,assets}',
-					result='{"message":"位置或关联项目已变化，请重新盘点并确认"}' WHERE id=$1`, j.ID)
+					result=jsonb_build_object('message', $2::text) WHERE id=$1`, j.ID, message)
 				return err
 			}
 			if err != nil {
