@@ -5,9 +5,7 @@ import {
   Divider,
   Group,
   Modal,
-  NativeSelect,
   Paper,
-  SimpleGrid,
   Skeleton,
   Stack,
   Text,
@@ -18,16 +16,15 @@ import {
   fetchPreparations,
   saveTarget,
   submitPreparation,
-  EXTRA_USES,
   type Target,
-  type ExtraUse,
   type Job,
   type Action,
 } from '../../api/preparations';
 import { useNodeList } from '../../api/useNodeList';
 import { workspaceError, type Project } from '../../api/workspace';
-import { formatBytes, shortGpuModel } from '../../utils/format';
-import { GPU_LOAD_LABEL, gpuLoad } from '../../utils/usage';
+import { formatBytes } from '../../utils/format';
+import { TargetFields } from './TargetFields';
+import { EXTRAS, targetChoices } from './targetChoices';
 import { ActionHint } from './ActionHint';
 import { TaskCard } from './TaskProgress';
 import classes from './PreparationDialog.module.css';
@@ -42,7 +39,6 @@ const LABELS = {
   clean: '清理',
 };
 const STATES = { queued: '排队中', running: '执行中', done: '已完成', failed: '失败' };
-const EXTRAS = Object.keys(EXTRA_USES) as ExtraUse[];
 
 function sameTarget(a: Target, b: Target) {
   return (
@@ -91,36 +87,7 @@ export function PreparationDialog({ project: p, userID, locked, onSave, onError,
   if (locked) return null;
   const view = overview.data;
   const runner = view?.runner;
-  const choices = runner?.nodes ?? [];
-  const candidate = choices.find((c) => c.node_id === target.node_id);
-  const node = nodes.data?.find((n) => n.node_id === candidate?.node_id);
-  const live = !nodes.isError && node?.status === 'online' && node.sample_status === 'fresh';
-  const disks = (use: string) =>
-    (candidate?.storage ?? [])
-      .filter((d) => !d.uses?.length || d.uses.includes(use))
-      .map((d) => {
-        const disk = live ? node.host.disks.find((x) => x.mount_point === d.mount) : undefined;
-        return {
-          value: d.path,
-          label: d.path + (disk ? ' · 盘剩余 ' + formatBytes(disk.available_bytes) : ''),
-        };
-      });
-  const code = disks('code');
-  const gpus = (node?.gpus ?? [])
-    .filter((g) => g.uuid)
-    .map((g) => ({
-      value: g.uuid,
-      label:
-        '#' +
-        g.index +
-        ' · ' +
-        shortGpuModel(g.model) +
-        ' · ' +
-        (live && node.processes_status === 'fresh' ? GPU_LOAD_LABEL[gpuLoad(g)] : '未知') +
-        (live && g.memory_used_bytes !== null
-          ? ' · 剩余 ' + formatBytes(g.memory_total_bytes - g.memory_used_bytes)
-          : ''),
-    }));
+  const options = targetChoices(target, runner?.nodes ?? [], nodes.data, nodes.isError);
   const jobs = (view?.jobs ?? []).filter((j) => j.request.project_id === p.id);
   const latest = jobs[0];
   const preview = jobs.find((j) => j.request.action === 'preview');
@@ -133,16 +100,7 @@ export function PreparationDialog({ project: p, userID, locked, onSave, onError,
     preview.request.dataset_path === p.dataset_path &&
     sameTarget(preview.request.target, target);
   const pending = view?.jobs.find((j) => j.state === 'queued' || j.state === 'running');
-  const invalid =
-    !candidate ||
-    !live ||
-    !code.length ||
-    (!!target.storage && !code.some((d) => d.value === target.storage)) ||
-    (!!target.gpu_uuid && !gpus.some((g) => g.value === target.gpu_uuid)) ||
-    EXTRAS.some(
-      (key) => target.paths?.[key] && !disks(key).some((d) => d.value === target.paths?.[key]),
-    );
-  const disabled = invalid || overview.isError || busy || !!pending;
+  const disabled = options.invalid || overview.isError || busy || !!pending;
   function change(next: Target) {
     setSelection({ revision: p.revision, target: next });
     setConfirm(null);
@@ -218,93 +176,12 @@ export function PreparationDialog({ project: p, userID, locked, onSave, onError,
                 请升级个人 Runner 后再同步。旧版无法应用完整的代码排除规则，仍可检查节点。
               </Alert>
             )}
-            <NativeSelect
-              label="目标节点"
-              value={target.node_id}
-              data={[
-                { value: '', label: '选择已授权节点' },
-                ...choices.map((n) => ({ value: n.node_id, label: n.alias + ' · ' + n.node_id })),
-                ...missing(
-                  target.node_id,
-                  choices.map((n) => n.node_id),
-                ),
-              ]}
-              onChange={(e) =>
-                change({ node_id: e.currentTarget.value, storage: '', gpu_uuid: '' })
-              }
+            <TargetFields
+              options={options}
+              target={target}
+              loading={nodes.isPending}
+              onChange={change}
             />
-            {candidate && (
-              <>
-                <NativeSelect
-                  label="GPU"
-                  description="按 UUID 核对。同步不占卡，忙卡也可选。"
-                  value={target.gpu_uuid}
-                  data={[
-                    { value: '', label: '自动推荐空闲卡' },
-                    ...gpus,
-                    ...missing(
-                      target.gpu_uuid,
-                      gpus.map((g) => g.value),
-                    ),
-                  ]}
-                  onChange={(e) => change({ ...target, gpu_uuid: e.currentTarget.value })}
-                />
-                <NativeSelect
-                  label="代码存储目录"
-                  description="只列出已授权的目录。手动选择后不会自动换盘。"
-                  value={target.storage}
-                  data={[
-                    { value: '', label: '自动推荐 · 按扣除预留后的空间' },
-                    ...code,
-                    ...missing(
-                      target.storage,
-                      code.map((d) => d.value),
-                    ),
-                  ]}
-                  onChange={(e) => change({ ...target, storage: e.currentTarget.value })}
-                />
-                <details className={classes.details}>
-                  <summary>分开选择其他存储位置</summary>
-                  <Text size="xs" c="dimmed" my="xs">
-                    仅保存偏好。本次只同步代码，环境、数据集和输出不会移动。
-                  </Text>
-                  <SimpleGrid cols={{ base: 1, sm: 2 }} spacing="xs">
-                    {EXTRAS.map((key) => {
-                      const options = disks(key);
-                      const current = target.paths?.[key] ?? '';
-                      return (
-                        <NativeSelect
-                          key={key}
-                          label={EXTRA_USES[key]}
-                          value={current}
-                          data={[
-                            { value: '', label: '默认' },
-                            ...options,
-                            ...missing(
-                              current,
-                              options.map((d) => d.value),
-                            ),
-                          ]}
-                          onChange={(e) => {
-                            const paths = { ...target.paths };
-                            if (e.currentTarget.value) paths[key] = e.currentTarget.value;
-                            else delete paths[key];
-                            change({ ...target, paths });
-                          }}
-                        />
-                      );
-                    })}
-                  </SimpleGrid>
-                </details>
-                {invalid && !nodes.isPending && (
-                  <Alert color="orange">
-                    {!live
-                      ? '节点离线或监控已过期，等待新采样。'
-                      : '所选 GPU 或目录不可用，请核对本机授权或重新选择。'}
-                  </Alert>
-                )}
-              </>
-            )}
             <Group gap="xs" justify="space-between">
               <Button
                 size="xs"
@@ -397,10 +274,6 @@ export function PreparationDialog({ project: p, userID, locked, onSave, onError,
       </Stack>
     </Modal>
   );
-}
-
-function missing(value: string, values: string[]) {
-  return value && !values.includes(value) ? [{ value, label: '不可用 · ' + value }] : [];
 }
 
 function JobReport({ job: j }: { job: Job }) {

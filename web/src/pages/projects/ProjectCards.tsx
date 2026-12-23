@@ -1,11 +1,16 @@
 import { Badge, Button, Group, Paper, Stack, Text, Title } from '@mantine/core';
 import type { Catalog, Project } from '../../api/workspace';
+import { isFinished, isPreview, type Run } from '../../api/runs';
+import { RunStatus } from './RunDetails';
+import type { RunDialogSelection } from './RunDialog';
 import { pathConflict } from './projectConfig';
 import { ActionHint } from './ActionHint';
 import classes from './ProjectsPage.module.css';
 
 interface Props {
   catalog?: Catalog;
+  runs?: Run[];
+  onRun: (dialog: RunDialogSelection) => void;
   onOpen: (dialog: { kind: 'copy' | 'archive' | 'edit'; project: Project }) => void;
   onStorage: (projectID: string) => void;
   onPrepare: (projectID: string) => void;
@@ -41,6 +46,8 @@ function ProjectCard({
   project: p,
   catalog,
   onOpen,
+  runs,
+  onRun,
   onPrepare,
   onStorage,
 }: Props & { project: Project }) {
@@ -48,6 +55,9 @@ function ProjectCard({
   const dataset = catalog?.datasets.find((item) => item.id === p.dataset_id);
   const repair = p.archived && !!pathConflict(p.source_path, p.dataset_path, p.output_path);
   const target = p.target;
+  const active = (runs ?? []).filter(
+    (r) => r.work.project_id === p.id && !isFinished(r) && !isPreview(r),
+  );
   return (
     <Stack component="article" p="md" gap="xs" className={classes.project}>
       <Group gap="xs" justify="space-between">
@@ -55,11 +65,20 @@ function ProjectCard({
           {p.name}
         </Title>
         {!p.archived && target && (
-          <ActionHint text="预览源码差异，确认后把变更同步到目标机。不会启动训练、占卡或复制环境和数据集。">
-            <Button size="xs" variant="light" onClick={() => onPrepare(p.id)}>
-              同步代码
-            </Button>
-          </ActionHint>
+          <Group gap={4} className={classes.runActions}>
+            <ActionHint text="预览源码差异，确认后把变更同步到目标机。不会启动训练、占卡或复制环境和数据集。">
+              <Button size="xs" variant="light" onClick={() => onPrepare(p.id)}>
+                同步代码
+              </Button>
+            </ActionHint>
+            {runs && (
+              <ActionHint text="选择显卡、磁盘与本次命令。预览后再确认复制哪些文件并启动训练，原件与旧结果保留。">
+                <Button size="xs" onClick={() => onRun({ project: p })}>
+                  运行实验
+                </Button>
+              </ActionHint>
+            )}
+          </Group>
         )}
       </Group>
       <Text ff="monospace" size="sm" c="dimmed" truncate title={p.source_path}>
@@ -91,6 +110,24 @@ function ProjectCard({
         <Text size="xs" c="dimmed" truncate title={target.node_id}>
           默认目标 · {target.node_id}
         </Text>
+      )}
+      {active.length > 0 && (
+        <details className={classes.details}>
+          <summary>进行中的实验（{active.length}）</summary>
+          {active.map((run) => (
+            <Group key={run.id} gap={6} mt="xs">
+              <RunStatus run={run} />
+              <Text size="xs">{run.work.target.node_id}</Text>
+              <Button
+                size="compact-xs"
+                variant="subtle"
+                onClick={() => onRun({ id: run.id, cancel: false })}
+              >
+                查看 #{run.id.slice(0, 8)}
+              </Button>
+            </Group>
+          ))}
+        </details>
       )}
       <details className={classes.details}>
         <summary>项目配置</summary>

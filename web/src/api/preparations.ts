@@ -22,7 +22,7 @@ export interface Candidate {
 }
 export type Action = 'check' | 'preview' | 'sync';
 export interface TransferProgress {
-  stage: 'inspect' | 'transfer' | 'verify' | 'clean' | 'scan';
+  stage: 'inspect' | 'transfer' | 'verify' | 'clean' | 'scan' | 'freeze' | 'building' | 'starting';
   bytes: number;
   total_bytes: number;
   files: number;

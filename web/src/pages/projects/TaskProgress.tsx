@@ -1,7 +1,7 @@
 import { Box, Badge, Group, Loader, Paper, Progress, Stack, Text } from '@mantine/core';
 import { useQuery } from '@tanstack/react-query';
 import { ApiError } from '../../api/client';
-import { fetchPreparations, type Job } from '../../api/preparations';
+import { fetchPreparations, type Job, type TransferProgress } from '../../api/preparations';
 import { actions, kinds } from '../../api/storage';
 import { formatBytes } from '../../utils/format';
 import classes from './ProjectsPage.module.css';
@@ -19,18 +19,25 @@ const stages = {
   verify: '校验目标文件',
   clean: '清理托管副本',
   scan: '盘点已授权位置',
+  freeze: '固定源码版本',
+  building: '构建与验证算子',
+  starting: '启动训练容器',
 };
 const states = { queued: '排队中', running: '执行中', done: '已完成', failed: '失败' };
 
-function TaskProgress({ job }: { job: Job }) {
-  const p = job.progress;
+export function TaskProgress({
+  progress: p,
+  queued,
+}: {
+  progress?: TransferProgress;
+  queued?: boolean;
+}) {
   const transferring = p?.stage === 'transfer';
   const ratio =
     transferring && (p.total_bytes || p.total_files)
       ? Math.floor(100 * (p.total_bytes ? p.bytes / p.total_bytes : p.files / p.total_files))
       : null;
-  const phase =
-    job.state === 'queued' ? '等待 Runner 领取' : p ? stages[p.stage] : 'Runner 正在执行';
+  const phase = queued ? '等待 Runner 领取' : p ? stages[p.stage] : 'Runner 正在执行';
   return (
     <Stack gap={6} role="status">
       <Group gap="xs" justify="space-between">
@@ -81,7 +88,7 @@ export function TaskCard({ job }: { job: Job }) {
           </Text>
         </Group>
         {state === 'queued' || state === 'running' ? (
-          <TaskProgress job={job} />
+          <TaskProgress progress={job.progress} queued={state === 'queued'} />
         ) : (
           <Text size="sm" c={failed ? 'red' : 'dimmed'}>
             {result?.message}

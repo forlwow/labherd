@@ -27,7 +27,10 @@ import {
   type ProjectDraft,
   type Workspace,
 } from '../../api/workspace';
+import { useRuns } from '../../api/useRuns';
 import { StoragePanel } from './StoragePanel';
+import { RunDialog, type RunDialogSelection } from './RunDialog';
+import { RunsPanel } from './RunsPanel';
 import { PreparationDialog } from './PreparationDialog';
 import { ProjectCards } from './ProjectCards';
 import { WorkspaceActivity } from './TaskProgress';
@@ -91,6 +94,7 @@ function Projects({
 }) {
   const [tab, setTab] = useState<string | null>('projects');
   const [storageFilter, setStorageFilter] = useState<{ project?: string; asset?: string }>({});
+  const [runDialog, setRunDialog] = useState<RunDialogSelection | null>(null);
   const [preparing, setPreparing] = useState<string | null>(null);
   const [view, setView] = useState('active');
   const [dialog, setDialog] = useState<Dialog | null>(null);
@@ -121,6 +125,12 @@ function Projects({
     if (accessDenied(e)) revoke(userID);
     if (e instanceof ApiError && (e.status === 409 || e.status === 404)) void query.refetch();
   }
+  const runs = useRuns(
+    userID,
+    !!catalog && !locked && !accessDenied(query.error),
+    handleRequestError,
+  );
+  const showRuns = !!runs.data || runs.isError || tab === 'runs';
   // Only cache confirmed writes. Do not let a pending, older GET overwrite them.
   function remember(update: (value: Workspace) => Workspace) {
     if (accessDenied(client.getQueryState(queryKey)?.error)) return;
@@ -221,6 +231,8 @@ function Projects({
                 setTab('storage');
               }}
               onPrepare={setPreparing}
+              runs={runs.data?.runs}
+              onRun={setRunDialog}
             />
           )}
         </>
@@ -329,15 +341,34 @@ function Projects({
           keepMounted={false}
         >
           {!locked && (
-            <Tabs.List mb="md">
+            <Tabs.List mb="md" className={classes.tabs}>
               <Tabs.Tab value="projects">项目</Tabs.Tab>
+              {showRuns && <Tabs.Tab value="runs">实验</Tabs.Tab>}
               <Tabs.Tab value="environments">环境</Tabs.Tab>
               <Tabs.Tab value="datasets">数据集</Tabs.Tab>
               <Tabs.Tab value="storage">存储</Tabs.Tab>
             </Tabs.List>
           )}
-          {!locked && !selected && tab !== 'storage' && (
+          {!locked && !selected && tab !== 'storage' && tab !== 'runs' && (
             <WorkspaceActivity userID={userID} onError={handleRequestError} />
+          )}
+          <Tabs.Panel value="runs">
+            {!locked && <RunsPanel query={runs} onOpen={setRunDialog} />}
+          </Tabs.Panel>
+          {runDialog && (
+            <RunDialog
+              selection={runDialog}
+              userID={userID}
+              projects={projects}
+              locked={locked}
+              query={runs}
+              onClose={() => setRunDialog(null)}
+              onError={handleRequestError}
+              onSubmitted={() => {
+                setRunDialog(null);
+                setTab('runs');
+              }}
+            />
           )}
           <Tabs.Panel value="storage">
             {!locked && (

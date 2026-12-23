@@ -2,6 +2,12 @@
   overflow-wrap: anywhere;
 }
 
+@media (max-width: 24em) {
+  .tabs [role='tab'] {
+    padding-inline: 0.5rem;
+  }
+}
+
 .env {
   max-width: 100%;
 }
@@ -121,4 +127,31 @@
 .names {
   padding-inline-start: var(--mantine-spacing-lg);
   margin-block: 6px;
+}
+
+.command {
+  margin: 0;
+  padding: var(--mantine-spacing-xs);
+  border-radius: var(--mantine-radius-sm);
+  background: var(--mantine-color-default-hover);
+  font-size: var(--mantine-font-size-sm);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 10rem;
+  overflow-y: auto;
+}
+
+.runActions button {
+  padding-inline: 9px;
+}
+
+.runTarget {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+fieldset.runTarget {
+  margin: 0;
+  padding: 0;
+  border: 0;
 }
