@@ -142,6 +142,92 @@ class ReplicaConsistencyTest(unittest.TestCase):
         self.assertEqual(list(parent.iterdir()), [])
 
 
+
+class ExperimentResultsTest(unittest.TestCase):
+    def setUp(self):
+        self.host = replica_receiver()
+        folder = Path(__file__).resolve().parents[2] / "internal/cli"
+        for name in ("run_host.py", "result_host.py", "result_host_pull.py"):
+            exec(compile((folder / name).read_text(), name, "exec"), self.host)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name)
+        self.fd = os.open(self.base, os.O_DIRECTORY | os.O_RDONLY)
+        self.addCleanup(os.close, self.fd)
+
+    def test_recheck_temporary_tree_after_docker_removal(self):
+        req = dict(id="test", root=dict(path=str(self.base)), container="cid", request=dict(action="clean"))
+        (self.base / "launch.json").write_text('{"container":"cid"}')
+        scratch = self.base / "tmp"
+        scratch.mkdir()
+
+        def removing(*args):
+            (scratch / "extra").write_text("not in the preview")
+            return True, ""
+
+        with mock.patch.dict(self.host, _inspect_container=mock.Mock(
+                side_effect=[None, {"State": {"Status": "exited"}}]*2), command=removing):
+            preview = self.host["result_clean"](req, self.fd, self.fd, "binding")
+            req["request"]["version"] = preview["version"]
+            with self.assertRaisesRegex(ValueError, "目录发生变化"):
+                self.host["result_clean"](req, self.fd, self.fd, "binding")
+        self.assertEqual((scratch / "extra").read_text(), "not in the preview")
+
+    def test_stream_must_match_approved_prefix(self):
+        import contextlib
+        log = self.base / "output" / "metrics.log"
+        log.parent.mkdir()
+        log.write_bytes(b"abc")
+        req = {"request": dict(path="metrics.log", action="pull", version="preview:3")}
+        stream = io.BytesIO()
+        read = self.host["result_hash"]
+
+        def rewrite(fd, size, *args):
+            if not args:
+                return read(fd, size)
+            log.write_bytes(b"xyz")
+            digest = read(fd, size, *args)
+            log.write_bytes(b"abc")
+            return digest
+
+        def areas(*args):
+            return contextlib.nullcontext((self.fd, self.fd, "binding"))
+
+        commands = io.BytesIO(b'["start"]\n[0,""]\n')
+        with mock.patch.dict(self.host, result_hash=rewrite, result_areas=areas), \
+                mock.patch.object(sys, "stdin", types.SimpleNamespace(buffer=commands)), \
+                mock.patch.object(sys, "stdout", types.SimpleNamespace(buffer=stream)), \
+                self.assertRaisesRegex(ValueError, "预览版本不同"):
+            self.host["send_result"](req)
+        self.assertNotIn(b'["verified"]', stream.getvalue())
+        self.assertEqual(log.read_bytes(), b"abc")
+
+    def full(self, mount):
+        # Fill the receiver between a successful preview and its first write.
+        data = b"a" * 8192
+        header = b'[0]\n'
+        trailer = json.dumps([hashlib.sha256(data).hexdigest()]).encode() + b"\n"
+        stats = self.host["CopyProgress"](dict(bytes=len(data), files=1))
+        def receive():
+            child = types.SimpleNamespace(stdin=io.BytesIO(), stdout=io.BytesIO(header + data + trailer))
+            return self.host["pull_stage"](child, fd, ".part-test", len(data), stats, 0, [0, 0])
+        fd = os.open(mount, os.O_DIRECTORY | os.O_RDONLY)
+        try:
+            filler = mount / "full"
+            with self.assertRaises(OSError):
+                fill_volume(filler)
+            with self.assertRaises(OSError) as failure:
+                receive()
+            self.assertEqual(failure.exception.errno, errno.ENOSPC)
+            self.assertFalse((mount / "model.pt").exists())
+            filler.unlink()
+            receive()
+            self.assertEqual((mount / ".part-test").read_bytes(), data)
+            (mount / ".part-test").unlink()
+        finally:
+            os.close(fd)
+
+
 class FullVolumeTest(unittest.TestCase):
     def exercise(self, mount):
         root = dict(path=str(mount / "work"), mount=str(mount), reserve_bytes=0)
@@ -273,6 +359,12 @@ if __name__ == "__main__":
                             "labherd-test", volume], check=True)
             try:
                 FullVolumeTest().exercise(volume)
+                result_test = ExperimentResultsTest()
+                try:
+                    result_test.setUp()
+                    result_test.full(volume)
+                finally:
+                    result_test.doCleanups()
                 FullVolumeTest().monitor(volume)
                 FullVolumeTest().replicas(volume)
             finally:
