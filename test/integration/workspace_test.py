@@ -542,7 +542,7 @@ esac
         staged_rsync.write_text(f"""#!/bin/sh
 set -eu
 case " $* " in
-  *" --info=progress2,name0 "*)
+  *" --info=progress2 "*)
     {shlex.quote(real_rsync)} --max-size=512 "$@"
     remaining=200
     while [ ! -f {shlex.quote(str(resume))} ]; do

@@ -42,6 +42,8 @@ class TransferProgressTest(unittest.TestCase):
         sender["receive"] = mock.Mock()
         for lines, status, expected in [
             ([], 0, [0, 4096]),
+            (["LH-FILE cf..T...... 4000 0", "LH-FILE <f+++++++++ 7 50"], 0, [0, 7, 4096]),
+            (["LH-FILE >f+++++++++ 1024 55", " 1024 25.0%"], 0, [0, 1024, 4096]),
             ([" 1,024 25%", " 4096 100%"], 0, [0, 1024, 4096]),
             ([" 1024 25%", " 4096 100%"], 23, [0, 1024]),
         ]:

@@ -81,8 +81,10 @@ def remote(ssh, req):
 
 
 def send_files(ssh, req, stage, previous, total):
-    args = ["rsync", "--checksum", "--recursive", "--perms",
-            "--info=progress2,name0", "--no-human-readable", "--outbuf=N"]
+    # %b makes rsync print this record after each file, without its path.
+    # Short transfers can finish without a parseable progress2 sample.
+    args = ["rsync", "--checksum", "--recursive", "--perms", "--info=progress2",
+            "--out-format=LH-FILE %i %l %b", "--no-human-readable", "--outbuf=N"]
     if previous:
         args.append("--copy-dest=../" + previous)
 
@@ -90,13 +92,21 @@ def send_files(ssh, req, stage, previous, total):
         # rsync's percentage includes unchanged --copy-dest files. Divide the
         # actual logical transfer count by the verified diff size instead.
         progress("transfer", 0, total)
-        last = 0
+        last = completed = 0
+        next_report = 0
         with subprocess.Popen([*args, "--", stage + "/", dest], stdin=subprocess.DEVNULL,
                               stdout=subprocess.PIPE, text=True, errors="replace") as proc:
             for line in proc.stdout:
-                match = re.match(r"\s*(\d+(?:,\d{3})*)\s+\d+%", line)
-                if match and last < (done := int(match[1].replace(",", ""))) < total:
+                # Count only sent files, never unchanged --copy-dest entries.
+                # Both sources describe the same bytes, so never add them.
+                record = re.match(r"LH-FILE [<>]f\S*\s+(\d+)\s+", line)
+                if record:
+                    completed += int(record[1])
+                sample = re.match(r"\s*(\d+(?:,\d{3})*)\s+\d+(?:\.\d+)?%", line)
+                done = max(completed, int(sample[1].replace(",", "")) if sample else 0)
+                if last < done < total and time.monotonic() >= next_report:
                     last = done
+                    next_report = time.monotonic() + 0.5
                     progress("transfer", last, total)
             if proc.wait():
                 raise subprocess.CalledProcessError(proc.returncode, "rsync")
