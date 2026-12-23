@@ -1,6 +1,6 @@
 # 0015. 由个人 Runner 按需读取和取回实验结果
 
-状态为提议中，2026-12-23。补充 [0014](0014-personal-experiments.md)。关联工作见[个人跨机实验计划](../product/personal-experiments.md)的 rc.14 P0 和 P1，尚未关联独立 Issue。
+状态为提议中，2026-12-23。补充 [0014](0014-personal-experiments.md)。关联工作见[个人跨机实验计划](../product/personal-experiments.md)的 rc.14 P0 和 P1 及 [Issue #113](https://github.com/forlwow/labherd/issues/113)。
 
 ## 背景
 
