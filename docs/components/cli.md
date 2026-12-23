@@ -1,6 +1,6 @@
 # 个人 CLI
 
-在 Linux 开发机上运行。`nodes` 和 `doctor` 可独立使用。rc.11 与 rc.12 的个人工作区命令需要配套 Controller 和已迁移的 PostgreSQL。个人 Runner 支持代码同步、原件盘点和托管副本管理，不占卡、不启动训练。个人配置、SSH 密钥和实测报告请保存在仓库之外。
+在 Linux 开发机上运行。`nodes` 和 `doctor` 可独立使用。个人工作区命令需要配套 Controller 和已迁移的 PostgreSQL。个人 Runner 默认只做准备和存储操作，显式授权后可[运行单卡实验](#运行单卡实验)。个人配置、SSH 密钥和实测报告请保存在仓库之外。
 
 ## 开始使用
 
@@ -31,7 +31,7 @@ labherd doctor --node train --purpose output --need 50G --json
 
 将 `train` 换成个人配置中已授权的节点。非交互 SSH 会话若找不到命令，可用 `~/.local/bin/labherd`。网页账号、SSH 密钥和个人配置均无需粘贴到 AI 对话。
 
-机器可读指南的 `schema_version` 为 1，`cli_version` 标明程序版本。`commands` 按命令名索引。`example_argv` 是参数数组，按示例替换名称，避免拼接 shell 字符串。`flags[].effect` 标出临时写盘（`temporary_write`）、启动容器（`run_container`）、发布快照（`publish_snapshot`）、管理副本（`manage_replica`）和删除登记（`delete_registration`）。涉及写入的操作需先确认授权和目标，不能自动把预览升级为同步。
+机器可读指南的 `schema_version` 为 1，`cli_version` 标明程序版本。`commands` 按命令名索引。`example_argv` 是参数数组，按示例替换名称，避免拼接 shell 字符串。`flags[].effect` 标出临时写盘（`temporary_write`）、启动容器（`run_container`）、发布快照（`publish_snapshot`）、管理副本（`manage_replica`）、删除登记（`delete_registration`）、授权执行（`authorize_execution`）和确认实验（`launch_experiment`）。涉及写入的操作需先确认授权和目标，不能自动把预览升级为同步或运行。
 
 查询和诊断时分开捕获标准输出、标准错误和退出码。即使退出码为 1 或 2，仍应读取已有的 JSON 报告。默认只读检查常返回 2，表示有条件尚未验证。先报告缺失的验证项，不要自动追加试写或启动容器。退出码 0 也不能保证有空闲卡，应单独检查 `nodes[].gpus[].load` 或 `reports[].free_gpus`。
 
@@ -207,6 +207,81 @@ labherd envs delete vision
 - `delete` 只删除共享登记并解除所有项目的显式关联，包含已归档项目。原件、托管副本和手填配置保留。失去登记的副本仍可在存储页查看和清理。项目引用变化后旧确认失效。若源码内有数据，建议同时配置本机 `origins` 或 `.labherdignore`，避免解绑后将数据放进快照。
 - 每次操作都需核对个人账号、监控设备和挂载点。目标须能容纳整份副本。跨机传输通过开发机上的个人 SSH 流式转发，无需在开发机暂存数据集。仅保留目录、普通文件内容、可执行标志和指向树内的相对符号链接。链接中的 `..` 只允许出现在路径开头，避免穿过其他链接后越界。绝对链接、外部链接和特殊文件会使传输失败。Conda 副本未重写前缀，不能据此判定可直接运行。
 - 文件落在 `.labherd/copies/用户ID/任务ID/data`，同级 `asset.json` 标识来源。不要手动修改托管内容。写满、断线、校验失败或文件变化时查看 `jobs` 和重新盘点的结果。清理失败可能同时保留新旧副本或留下 `.incoming-*`、`.removing-*` 目录，先核实任务和文件，再处理残留。不要在其他程序使用副本时移动或清理。
+
+## 运行单卡实验
+
+先按[工作区升级说明](workspace.md#备份和升级)应用 0005，升级 Controller、网页和发起端 CLI。执行权限默认关闭。启用后，登录同一账号的人可以让个人 Runner 在授权节点的容器里运行程序、读取已挂载的输入和写入自己的实验目录。只在可信内网和个人设备上使用，命令参数会出现在实验记录中，不要放口令或令牌。
+
+### 配置运行环境
+
+以下示例沿用上文的 `demo` 项目。将节点、挂载点、实际路径和 SSH 别名换成自己的配置，合并到同一份文件。来源和目标都要能用监控核对设备。目标需要个人账号可用的 Docker、NVIDIA GPU 透传、支持 `bind-recursive=disabled` 的绑定挂载和已导入的镜像。先用下文的 `doctor` 检查。运行时禁用联网和拉取镜像。
+
+```yaml
+nodes:
+  desk:
+    id: gpu-02
+    local: true
+    origins:
+      - {kind: environment, name: vision, path: /home/alice/miniconda3/envs/vision, mount: /}
+      - {kind: dataset, path: /data/datasets/images, mount: /data}
+  train:
+    id: gpu-01
+    ssh: research-host
+    account: alice
+    image: ubuntu:22.04
+    storage:
+      - {mount: /mnt/ssd, path: /mnt/ssd/researcher/labherd, reserve: 20G}
+```
+
+- 默认镜像为 `ubuntu:22.04`。使用 Conda 时，Runner 将环境副本只读挂回原前缀，设置 `CONDA_PREFIX`、程序路径和动态库搜索路径。需要额外激活脚本的项目请在源码里准备启动脚本。未指定环境时，镜像内要有 `python3` 和所需依赖。
+- 每个环境、数据集和附加输入都要有匹配的 `origins`。优先匹配开发机，其他节点仅在没有本机匹配且来源唯一时使用。预览会读取原件和选定盘的候选副本核对内容，大目录即使无需传输也需要时间。匹配则复用，缺少则在确认后复制。即使原件与目标同机也使用托管副本。
+- 可在目标的 `image` 同级添加 `libraries`，例如 `libraries: [/opt/cuda/lib64/libcudart.so.12]`。只列出允许容器读取的具体库或工具链目录。库文件按原文件名挂载，目录挂回原路径。目录含 `bin/nvcc` 时会设置 `CUDA_HOME`。仅挂载运行库不足以编译 CUDA 扩展。
+- 验证容器先核对可见的唯一 GPU 和 Python 前缀，安装了 PyTorch 时再执行 CUDA 小样。检测到 `pdvc/ops/setup.py` 时会测试可变形注意力的前向和反向，必要时尝试编译并复测。目标镜像或授权工具链需提供兼容的编译器、头文件及其他构建依赖。错误与检查日志保留在目标机。
+- 其他项目可以在配置的顶层按源码绝对路径指定以下可选命令。命令在容器中运行，每个参数占一项。测试通过时复用已有扩展。编译脚本要向 `LABHERD_BUILD_DIR` 写入产物，再通过测试。缓存按账号、源码、环境、镜像、工具链、算力和检查命令隔离，使用时以只读方式加入 `PYTHONPATH`。
+
+```yaml
+experiments:
+  /work/demo:
+    test: [python, tools/check_op.py]
+    build: [python, tools/build_op.py]
+```
+
+### 预览、确认与取消
+
+开发机只运行一个个人 Runner。等现有准备任务完成后，在前台启动带执行授权的实例。
+
+```bash
+labherd runner --execute --source /work/demo
+```
+
+在另一个终端或[网页](workspace.md#从网页运行实验)操作。以下命令仅创建预览，换成项目的实际参数和目标。
+
+```bash
+labherd run demo --node train --gpu 0 --disk /mnt/ssd/researcher/labherd --dry-run \
+  -- python train.py --lr 0.0001 --name 'trial 1'
+```
+
+- 省略 `--` 和后续内容时沿用项目命令。给出时完整替换本次命令，不修改项目。CLI 保留分隔符后的每个参数，包括空参数和训练脚本自己的选项。网页和项目命令支持单行引号与转义，不展开变量、通配符或重定向。复杂流程可用 `bash scripts/train.sh`，在脚本内读取环境变量。
+- 选定节点、显卡序号或 UUID、代码盘，已有明确项目偏好时可以省略。需要分盘时指定 `--environment-disk`、`--dataset-disk`、`--cache-disk`、`--output-disk`，各用途默认跟随代码盘。预计缺口包含新快照、独立工作副本及待复制输入，需要自行给编译、临时文件和训练结果留出空间。
+- 默认不占位。加 `--hold` 后，在确认并固定代码、监控和主机都判定空闲后尝试临时分配显存，保留约 1 GiB 可用。验证和正式训练前会释放并复查。准备中断或失联时占位进程自行退出。这不能保证独占，遇到外部任务会等同一张卡，不终止其他人的进程。
+
+核对命令、版本、目标、复制量和独立输出路径。将 `ID` 换成完整实验编号。交互终端也可去掉 `--dry-run`，看到预览后输入 `y`。非交互提交或加 `--json` 的首次提交只预览。明确确认只需一次，若请求中断先查状态。
+
+```bash
+labherd run --confirm ID
+labherd runs
+labherd status ID --json
+```
+
+确认后重新检查版本和挂载，固定目标机快照，再等卡。修改开发机文件不会改变已固定的版本。若固定前文件或基准发生变化，请重新预览。同项目同盘首次准备多次实验时，可先同步一份代码作为公共基准。一个节点上的同一 GPU 只能有一个已确认且未结束的实验。
+
+用 `labherd cancel ID` 撤销预览或请求停止实验，再用 `status` 查询。关闭网页或停止 Runner 不会结束已启动的独立训练容器。重连后用同一账号、目标和执行授权核实。若显示 `unknown`，先恢复连接和原挂载，不要重复提交或手工删除容器。即使请求了取消，也要等 Runner 确认。工具会保护仍在使用或待核实的快照和副本。
+
+### 查找输出
+
+训练程序在独立工作副本中运行，容器内源码路径和输入路径沿用原绝对路径。每次只看见一张卡，程序应使用容器内的 `cuda:0`。将结果写到项目设置的输出目录，或读取 `LABHERD_OUTPUT`，未配置时为 `/labherd/output`。可用 `LABHERD_RUN_ID` 标记实验。容器不能向其他任意宿主机路径写入。
+
+在目标机按 `status` 给出的路径查看文件。每个编号有独立的 `<输出盘目录>/.labherd/runs/<ID>/`，其中 `output/` 放结果和检查点，`logs/` 放检查日志及训练的 `stdout.log`、`stderr.log`，`manifest.json` 记录启动时的实际参数与挂载。代码盘同编号目录保留控制记录、工作副本和临时文件。失败或取消时可能只有部分文件。结束后容器与实验目录保留供核对，当前需自行管理占用。实时读日志和按需取回结果见[后续计划](../product/personal-experiments.md)。
 
 ## 检查目标
 
