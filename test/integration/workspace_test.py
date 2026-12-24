@@ -46,7 +46,8 @@ class WorkspaceTest(unittest.TestCase):
         self.assertEqual(result.returncode == 0, status in ("ready", "disabled"))
         self.assertNotIn("postgres://", result.stderr)
 
-    def api(self, endpoint, status=200, data=None, user=None, method=None, runner_key=None, results=False):
+    def api(self, endpoint, status=200, data=None, user=None, method=None, runner_key=None, results=False,
+            transfers=False):
         headers = {"X-LabHerd-Request": "workspace", "Content-Type": "application/json"}
         if user:
             headers.update({"Cookie": user[0], "X-LabHerd-User": user[1]})
@@ -54,6 +55,8 @@ class WorkspaceTest(unittest.TestCase):
             headers["X-LabHerd-Runner"] = runner_key
         if results:
             headers["X-LabHerd-Results"] = "1"
+        if transfers:
+            headers["X-LabHerd-Transfers"] = "1"
         request = Request(self.stack.url + "/api/v1/workspace/" + endpoint, headers=headers,
                           method=method, data=None if data is None else json.dumps(data).encode())
         try:
@@ -110,7 +113,7 @@ class WorkspaceTest(unittest.TestCase):
         self.stack = monitoring.DiskFullTest()
         self.addCleanup(self.stack.doCleanups)
         self.smi = "/bin/false"
-        if self._testMethodName in ("test_runner", "test_runs", "test_execution", "test_results"):
+        if self._testMethodName in ("test_runner", "test_runs", "test_execution", "test_results", "test_transfers"):
             tmp = tempfile.TemporaryDirectory()
             self.addCleanup(tmp.cleanup)
             self.smi = Path(tmp.name) / "nvidia-smi"
@@ -230,6 +233,227 @@ esac
         self.api(route, data=dict(confirm=preview["confirm"]), user=user)
         for locations in (self.api("storage", user=user)["locations"], scan([origin, copy])):
             self.assertEqual([loc.get("copy_id") for loc in locations], ["one"])
+
+    def test_transfers(self):
+        self.admin("migrate")
+        password = secrets.token_hex(16)
+
+        def account(name):
+            self.admin("create-user", name, password=password)
+            return self.api("login", data=dict(username=name, password=password))
+
+        user, other = account("owner"), account("second")
+        key = secrets.token_urlsafe(32)
+        nodes = [dict(node_id="check", alias="target", storage=[dict(path="/work", mount="/")]),
+                 dict(node_id="src", alias="source", storage=[dict(path="/old", mount="/")])]
+        config = dict(name="runner", nodes=nodes, transfers=True, execution=True, storage_ops=True)
+
+        def register(enabled=True):
+            caps = self.api("runner/register", 201, config, user, runner_key=key, transfers=enabled)
+            self.assertTrue(caps["transfers"])
+            self.assertEqual(self.api("jobs?transfers=1", user=user)["runner"].get("transfers", False), enabled)
+
+        def poll(**body):
+            return self.api("runner/poll", data=body, user=user, runner_key=key)["job"]
+
+        def current():
+            return self.api("preparations?transfers=1", user=user)["jobs"][0]
+
+        def storage(req, status=200):
+            return self.api("storage", status, req, user)
+
+        def control(op, status=200, **body):
+            return self.api("jobs/" + job["id"] + "/" + op, status, body, user)
+
+        register(False)  # The declaration in JSON must not bypass negotiation.
+        dataset = self.api("datasets", 201, dict(name="images", path="/data"), user)
+        origin = dict(kind="dataset", asset_id=dataset["id"], name="images", source="/data",
+                      version="v1", bytes=10, files=1, node_id="src", path="/data", root="", mount="/")
+        scan = storage(dict(action="scan"), 201)
+        poll(id=poll()["id"], result=dict(inventory=dict(locations=[origin])))
+        self.api("jobs/" + scan["id"] + "/pause", 409, {}, user)
+        self.assertEqual(self.api("jobs?transfers=1", user=user)["jobs"], [])
+        loc = self.api("storage", user=user)["locations"][0]
+        req = dict(action="copy", id=loc["id"], node_id="check", root="/work", cache="tmpfs")
+        storage(req, 409)
+        project = self.api("projects", 201, dict(name="demo", source_path="/code", command="python train.py"), user)
+        target = dict(node_id="check", storage="/work", gpu_uuid="GPU-abc", cache="memory")
+        run = dict(project_id=project["id"], revision=1, target=target)
+        self.api("runs/preview", 409, run, user)
+        poll(stop=True)
+        register()
+        self.stack.wait_for("/api/v1/nodes/check")
+        self.api("targets/" + project["id"], 400, dict(revision=1, target=target), user, method="PUT")
+        self.api("preparations", 400, dict(run, action="check"), user)
+        self.api("runs/preview", 400, dict(run, target=dict(target, cache="other")), user)
+        for cache in ["memory", "tmpfs"]:
+            preview = self.api("runs/preview", 201, dict(run, target=dict(target, cache=cache)), user)
+            self.assertEqual(preview["work"]["target"]["cache"], cache)
+        storage(dict(req, cache="memory"), 400)
+        storage(dict(action="scan", cache="tmpfs"), 400)
+        confirmation, concurrent_token = storage(req)["confirm"], storage(req)["confirm"]
+        storage(dict(req, cache="", confirm=confirmation), 409)
+        job = storage(dict(req, confirm=confirmation), 201)
+        storage(dict(req, confirm=concurrent_token), 409)
+        self.assertTrue(job["resumable"])
+        self.assertEqual(job["attempt"], 1)
+        self.assertNotIn("transfer", job["request"]["storage_work"])
+        self.assertEqual(storage(req)["existing_job_id"], job["id"])
+        self.assertEqual(storage(dict(req, confirm=confirmation))["id"], job["id"])
+        self.assertEqual(len(self.api("jobs?transfers=1", user=user)["jobs"]), 1)
+        self.api("jobs/" + job["id"] + "/pause", 404, {}, other)
+        self.assertEqual(control("pause")["state"], "paused")
+        self.assertIsNone(poll())
+        self.assertEqual(storage(req)["existing_state"], "paused")
+        storage(dict(action="scan"), 201)
+        control("resume", 409)
+        poll(id=poll()["id"], result=dict(inventory=dict(locations=[origin])))
+        self.assertEqual(control("resume")["attempt"], 2)
+        self.assertEqual(self.api("storage", user=user)["last_job"]["id"], job["id"])
+        self.assertEqual(self.api("preparations?latest=1", user=user)["jobs"][0]["id"], job["id"])
+        claim = poll()
+        self.assertEqual(claim["request"]["target"]["cache"], "tmpfs")
+        self.assertNotIn("transfer", claim["request"]["storage_work"])
+        self.assertEqual(poll()["attempt"], 2)
+        control("pause", 409, attempt=1)
+        self.api("runner/poll", 409, dict(id=job["id"]), user, runner_key=key)
+        progress = dict(stage="receive", bytes=7, total_bytes=10, files=0, total_files=1,
+                        reused_bytes=3, bytes_per_second=2)
+        beat = dict(id=job["id"], attempt=2)
+        self.api("runner/poll", 400, dict(beat, progress=dict(progress, reused_bytes=11)), user, runner_key=key)
+        poll(**beat, progress=progress)
+        self.assertEqual(current()["progress"], progress)
+        poll(**beat)
+        self.assertNotIn("bytes_per_second", current()["progress"])
+        self.sql("""CREATE FUNCTION transfer_full() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN RAISE EXCEPTION 'disk full' USING ERRCODE = '53100'; END; $$;
+                    CREATE TRIGGER disk BEFORE UPDATE ON preparations FOR EACH ROW EXECUTE FUNCTION transfer_full();""")
+        control("pause", 503)
+        self.api("runner/poll", 503, dict(beat, progress=progress), user, runner_key=key)
+        self.assertNotIn("control", current())
+        self.sql("DROP TRIGGER disk ON preparations")
+        self.assertEqual(control("pause", attempt=2)["control"], "pause")
+        self.assertEqual(poll(**beat)["control"], "pause")
+        control("cancel", 409)
+        self.api("runner/poll", 409, dict(beat, failed=True, result={}, control="cancel"), user, runner_key=key)
+        ack = dict(beat, failed=True, result=dict(message="paused"), control="pause")
+        poll(**ack)
+        poll(**ack)
+        self.assertEqual(current()["state"], "paused")
+        self.assertEqual(current()["progress"]["bytes"], 7)
+        self.assertNotIn("bytes_per_second", current()["progress"])
+        self.assertEqual(control("resume")["attempt"], 3)
+        poll(**ack)  # Lost reply may arrive after a new attempt.
+        self.assertEqual(poll()["attempt"], 3)
+        self.api("runner/poll", 409, beat, user, runner_key=key)
+        self.sql("UPDATE runners SET updated_at=now()-interval '40 seconds'")
+        self.api("runner/poll", 403, {}, user, runner_key=key)
+        self.assertEqual(current()["state"], "queued")
+        previous_key, key = key, secrets.token_urlsafe(32)
+        register()
+        self.api("runner/poll", 403, {}, user, runner_key=previous_key)
+        claim = poll()
+        self.assertEqual((claim["id"], claim["attempt"]), (job["id"], 4))
+        self.assertEqual(claim["request"]["storage_work"]["from"]["version"], "v1")
+        poll(id=job["id"], attempt=4, failed=True, result=dict(message="ENOSPC", shortfall_bytes=9))
+        self.assertEqual(current()["result"]["shortfall_bytes"], 9)
+        self.assertEqual(current()["progress"]["bytes"], 7)
+        self.assertEqual(control("resume")["attempt"], 5)
+        self.assertEqual(poll()["attempt"], 5)
+        poll(stop=True)
+        self.assertEqual(current()["state"], "queued")
+        register(False)
+        self.assertEqual(current()["state"], "failed")
+        control("resume", 409)
+        self.assertIsNone(poll())
+        poll(stop=True)
+        register()
+        self.api("projects", 201, dict(name="new", source_path="/src", dataset_id=dataset["id"]), user)
+        control("resume", 409)  # Original confirmation is no longer valid.
+        poll(stop=True)
+        self.assertEqual(control("cancel")["control"], "cancel")
+        register()
+        claim = poll()
+        self.assertEqual(claim["control"], "cancel")
+        self.assertNotIn("assets", claim["request"]["storage_work"])
+        self.api("runner/poll", 409, dict(id=job["id"], attempt=claim["attempt"], result={}), user, runner_key=key)
+        poll(id=job["id"], attempt=claim["attempt"], failed=True, control="cleanup_failed",
+             result=dict(message="cleanup denied"))
+        self.assertTrue(current()["cleanup"])
+        control("resume", 409)
+        control("cancel")
+        claim = poll()
+        poll(id=job["id"], attempt=claim["attempt"], failed=True, control="cancel", result=dict(message="ok"))
+        self.assertEqual(control("cancel")["state"], "canceled")
+        self.assertFalse(current().get("resumable"))
+        self.assertNotIn("progress", current())
+        self.assertNotIn("existing_job_id", storage(req))
+        self.assertEqual(storage(dict(req, confirm=confirmation))["state"], "canceled")
+        control("resume", 409)
+
+        # Losing a control race to publication must not erase its successful result.
+        token = storage(req)["confirm"]
+        job = storage(dict(req, confirm=token), 201)
+        self.assertEqual(poll()["id"], job["id"])
+        control("cancel")
+        self.assertIsNone(poll(id=job["id"], attempt=1, progress=dict(stage="publish")))
+        self.assertNotIn("control", current())
+        old = dict(origin, path="/old/.labherd/copies/copy/data", copy_id="copy", root="/old")
+        poll(id=job["id"], attempt=1, result=dict(inventory=dict(locations=[origin, old])))
+        self.assertEqual(current()["state"], "done")
+        self.assertEqual(storage(dict(req, confirm=token))["id"], job["id"])
+        self.assertNotIn("existing_job_id", storage(req))
+        control("cancel", 409)
+        # A lost claim response and a cancel may cross before execution.
+        job = storage(dict(req, confirm=storage(req)["confirm"]), 201)
+        self.assertEqual(poll()["id"], job["id"])
+        control("cancel")
+        self.assertTrue(poll()["cleanup"])
+        poll(id=job["id"], attempt=1, progress=dict(stage="scan"))
+        poll(id=job["id"], attempt=1, failed=True, control="cancel", result=dict(message="discarded"))
+        self.assertEqual(current()["state"], "canceled")
+        job = storage(dict(req, confirm=storage(req)["confirm"]), 201)
+        self.assertEqual(poll()["id"], job["id"])
+        control("cancel")
+        for stage in ["received", "verify", "memory", "persist"]:
+            self.assertIsNone(poll(id=job["id"], attempt=1, progress=dict(stage=stage)))
+            control("pause", 409)
+        poll(id=job["id"], attempt=1, failed=True, result=dict(message="writeback failed"))
+        self.assertFalse(current().get("cleanup"))
+        self.assertEqual(control("resume")["attempt"], 2)
+        self.assertEqual(poll()["id"], job["id"])
+        poll(id=job["id"], attempt=2, result=dict(inventory=dict(locations=[origin, old])))
+        for bad_result in [{}, dict(shortfall_bytes=1, inventory=dict(locations=[]))]:
+            job = storage(dict(req, confirm=storage(req)["confirm"]), 201)
+            claim = poll()
+            self.assertEqual(claim["id"], job["id"])
+            for _ in range(2):
+                poll(id=job["id"], attempt=claim["attempt"], result=bad_result)
+            self.assertEqual(current()["state"], "failed")
+            self.assertEqual(len(self.api("storage", user=user)["locations"]), 2)
+            control("cancel")
+            claim = poll()
+            poll(id=job["id"], attempt=claim["attempt"], failed=True, control="cancel", result=dict(message="ok"))
+        # A Runner that disappears after publishing a move cannot prove that
+        # the source still exists. Make the user rescan before retrying.
+        old_id = self.api("storage", user=user)["locations"][1]["id"]
+        move = dict(req, action="move", id=old_id)
+        job = storage(dict(move, confirm=storage(move)["confirm"]), 201)
+        self.assertEqual(poll()["id"], job["id"])
+        poll(id=job["id"], attempt=1, progress=dict(stage="clean"))
+        control("cancel", 409)
+        control("pause", 409)
+        poll(stop=True)
+        self.assertEqual(current()["state"], "failed")
+        self.assertTrue(self.api("storage", user=user)["locations"][1]["unverified"])
+        register()
+        control("resume", 409)
+        storage(dict(action="scan"), 201)
+        poll(id=poll()["id"], result=dict(inventory=dict(locations=[origin, old])))
+        self.assertEqual(control("resume")["state"], "queued")
+        self.assertEqual(poll()["id"], job["id"])
+        poll(id=job["id"], attempt=2, result=dict(inventory=dict(locations=[origin])))
+        self.assertEqual(current()["state"], "done")
 
     def test_runs(self):
         self.admin("migrate")

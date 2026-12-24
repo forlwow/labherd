@@ -108,6 +108,9 @@ func mergeRunReport(ctx context.Context, tx pgx.Tx, v runner.Run, rep *runner.Re
 	if err != nil {
 		return err
 	}
+	// A recovering Runner reports published inputs again until training ends.
+	// Keep the original inventory timestamp when no observation changed.
+	changed := false
 	for _, loc := range rep.Locations {
 		if !reportedRunCopy(v, loc) {
 			return errRunUpdate
@@ -126,6 +129,7 @@ func mergeRunReport(ctx context.Context, tx pgx.Tx, v runner.Run, rep *runner.Re
 				// experiment is mounting inputs. Only replace a known baseline.
 				if knownBaseline(v.Locations, prev) {
 					old.Locations[i].Current = false
+					changed = true
 				} else {
 					loc.Current = false
 				}
@@ -133,9 +137,14 @@ func mergeRunReport(ctx context.Context, tx pgx.Tx, v runner.Run, rep *runner.Re
 		}
 		if found < 0 {
 			old.Locations = append(old.Locations, loc)
-		} else {
+			changed = true
+		} else if old.Locations[found] != loc {
 			old.Locations[found] = loc
+			changed = true
 		}
+	}
+	if !changed {
+		return nil
 	}
 	_, err = tx.Exec(ctx, `INSERT INTO storage_reports(user_id,report) VALUES ($1,$2)
 		ON CONFLICT(user_id) DO UPDATE SET report=excluded.report,updated_at=now()`, v.Owner, old)

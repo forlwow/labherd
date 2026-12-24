@@ -65,6 +65,8 @@ func Handler(store *Store, log *slog.Logger, nodes *registry.Registry) http.Hand
 	mux.HandleFunc("GET "+Prefix+"notifications", h.personal(h.notifications))
 	mux.HandleFunc("POST "+Prefix+"notifications/read", h.personal(h.notifications))
 	mux.HandleFunc("GET "+Prefix+"preparations", h.personal(h.preparations))
+	mux.HandleFunc("GET "+Prefix+"jobs", h.personal(h.preparations))
+	mux.HandleFunc("POST "+Prefix+"jobs/{id}/{action}", h.personal(h.controlTransfer))
 	mux.HandleFunc("POST "+Prefix+"preparations", h.personal(h.submit))
 	mux.HandleFunc("PUT "+Prefix+"targets/{id}", h.personal(h.target))
 	for _, kind := range []resourceKind{environments, datasets} {

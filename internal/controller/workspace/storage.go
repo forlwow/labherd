@@ -2,6 +2,7 @@ package workspace
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"net/http"
 	"path"
@@ -177,11 +178,9 @@ func (v *storageView) load(ctx context.Context, tx pgx.Tx, uid string) error {
 	if err := v.loadInventory(ctx, tx, uid); err != nil {
 		return err
 	}
-	j, err := scanJob(tx.QueryRow(ctx, "SELECT "+jobFields+" FROM preparations WHERE user_id=$1 AND project_id IS NULL ORDER BY sequence_no DESC LIMIT 1", uid))
+	j, err := scanJob(tx.QueryRow(ctx, "SELECT "+jobFields+" FROM preparations WHERE user_id=$1 AND project_id IS NULL ORDER BY (state IN ('queued','running')) DESC,sequence_no DESC LIMIT 1", uid))
 	if err == nil {
-		if j.Request.StorageWork != nil {
-			j.Request.StorageWork.Assets = nil
-		}
+		hideStorageDetails(&j)
 		v.Last = &j
 	} else if !errors.Is(err, pgx.ErrNoRows) {
 		return err
@@ -190,6 +189,7 @@ func (v *storageView) load(ctx context.Context, tx pgx.Tx, uid string) error {
 }
 
 type storageRequest struct {
+	Cache   string `json:"cache,omitempty"`
 	Action  string `json:"action"`
 	ID      string `json:"id"`
 	Node    string `json:"node_id"`
@@ -198,13 +198,23 @@ type storageRequest struct {
 }
 type storagePreview struct {
 	storageRequest
-	From     *runner.Location `json:"from"`
-	Projects []reference      `json:"projects"`
+	ExistingJobID string           `json:"existing_job_id,omitempty"`
+	ExistingState string           `json:"existing_state,omitempty"`
+	From          *runner.Location `json:"from"`
+	Projects      []reference      `json:"projects"`
 }
 
 func (v *storageView) plan(req storageRequest, uid, rid string) (runner.Work, *storagePreview, error) {
 	data := &runner.StorageWork{Owner: uid}
-	work := runner.Work{Request: runner.Request{Action: req.Action, Target: runner.Target{Node: req.Node, Storage: req.Root}}, StorageWork: data}
+	work := runner.Work{Request: runner.Request{Action: req.Action, Target: runner.Target{Node: req.Node, Storage: req.Root, Cache: req.Cache}}, StorageWork: data}
+	if req.Cache != "" {
+		if req.Cache != "tmpfs" || (req.Action != "copy" && req.Action != "move") {
+			return work, nil, errTarget
+		}
+		if !v.Runner.Transfers {
+			return work, nil, errTransferVersion
+		}
+	}
 	for _, a := range v.Assets {
 		if !a.Detached {
 			data.Assets = append(data.Assets, a.Asset)
@@ -266,12 +276,28 @@ func (v *storageView) plan(req storageRequest, uid, rid string) (runner.Work, *s
 		plan := &storagePreview{storageRequest: req, From: loc, Projects: a.Projects}
 		plan.Confirm = ""
 		key := fingerprint(uid, rid, plan, a.Asset)
+		if v.Runner.Transfers && req.Action != "clean" {
+			// An explicit new preview may create a new transfer. A retry of the
+			// same confirmation always resolves to its first committed job.
+			nonce := ""
+			if req.Confirm == "" {
+				nonce = rand.Text()
+			} else if len(req.Confirm) > len(key) && len(req.Confirm) <= 128 {
+				nonce = req.Confirm[:len(req.Confirm)-len(key)]
+			} else {
+				return work, nil, errPreview
+			}
+			key = nonce + fingerprint(nonce, key)
+		}
 		if req.Confirm == "" {
 			plan.Confirm = key
 			return work, plan, nil
 		}
 		if key == req.Confirm {
 			data.Confirmation = key
+			if v.Runner.Transfers && req.Action != "clean" {
+				data.Transfer = &runner.Transfer{Runner: rid, Attempt: 1, Mount: targetMount(v.Runner, work)}
+			}
 			return work, nil, nil
 		}
 	}
@@ -281,11 +307,25 @@ func (v *storageView) plan(req storageRequest, uid, rid string) (runner.Work, *s
 // Rebuild the work at claim time. Changes to other projects only refresh
 // the inventory. Changes to the confirmed source or its references cancel it.
 func claimStorage(ctx context.Context, tx pgx.Tx, uid, rid string, inv *runner.Registration, work runner.Work) (runner.Work, error) {
+	if t := work.StorageWork.Transfer; t != nil {
+		if !inv.Transfers || work.StorageWork.Owner != uid || t.Mount == "" || targetMount(inv, work) != t.Mount {
+			return runner.Work{}, errPreview
+		}
+		if t.Control == "cancel" {
+			// Only the private partial copy may be removed. It must remain
+			// possible to discard it after a source or registration disappears.
+			work.StorageWork.Assets = nil
+			work.StorageWork.Confirmation = ""
+			work.StorageWork.Transfer = nil
+			return work, nil
+		}
+		rid = t.Runner
+	}
 	v := storageView{Runner: inv}
 	if err := v.loadInventory(ctx, tx, uid); err != nil {
 		return runner.Work{}, err
 	}
-	req := storageRequest{Action: work.Action, Node: work.Target.Node, Root: work.Target.Storage}
+	req := storageRequest{Action: work.Action, Node: work.Target.Node, Root: work.Target.Storage, Cache: work.Target.Cache}
 	if work.Action != "scan" {
 		from := work.StorageWork.From
 		if from == nil || work.StorageWork.Confirmation == "" {
@@ -302,6 +342,7 @@ func claimStorage(ctx context.Context, tx pgx.Tx, uid, rid string, inv *runner.R
 		return runner.Work{}, err
 	}
 	resolved.StorageWork.Confirmation = ""
+	resolved.StorageWork.Transfer = nil
 	return resolved, nil
 }
 
@@ -325,14 +366,21 @@ func (h *handler) storage(w http.ResponseWriter, r *http.Request, uid string) {
 		if err = v.load(ctx, tx, uid); err != nil || !post {
 			return err
 		}
+		if req.Confirm != "" && (req.Action == "copy" || req.Action == "move") {
+			existing, err := confirmedTransfer(ctx, tx, uid, req)
+			if err != nil {
+				return err
+			}
+			if existing != nil {
+				output = existing
+				return nil
+			}
+		}
 		if inv == nil {
 			return errOffline
 		}
 		if !inv.StorageOps {
 			return errLegacy
-		}
-		if v.Busy {
-			return errBusy
 		}
 		work, preview, err := v.plan(req, uid, rid)
 		if err != nil {
@@ -340,6 +388,27 @@ func (h *handler) storage(w http.ResponseWriter, r *http.Request, uid string) {
 		}
 		if err = checkStoragePins(ctx, tx, uid, work); err != nil {
 			return err
+		}
+		if inv.Transfers && (req.Action == "copy" || req.Action == "move") {
+			existing, err := matchingTransfer(ctx, tx, uid, &v, req, work)
+			if err != nil {
+				return err
+			}
+			if existing != nil {
+				if preview != nil {
+					preview.ExistingJobID, preview.ExistingState = existing.ID, existing.State
+					preview.Confirm = existing.Request.StorageWork.Confirmation
+					output = preview
+				} else {
+					// A distinct simultaneous preview cannot be acknowledged as
+					// committed: a delayed retry could otherwise create new work.
+					return errTransferState
+				}
+				return nil
+			}
+		}
+		if v.Busy {
+			return errBusy
 		}
 		if preview != nil {
 			output = preview
@@ -353,7 +422,7 @@ func (h *handler) storage(w http.ResponseWriter, r *http.Request, uid string) {
 		if err != nil {
 			return err
 		}
-		job.Request.StorageWork.Assets = nil
+		hideStorageDetails(&job)
 		output, status = job, 201
 		return err
 	})
