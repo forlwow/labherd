@@ -25,6 +25,13 @@ def plain_fd(parent, name):
 
 def manifest(folder, exclude=None, stage=None, flush=False):
     """Walk without following links. A local private staging tree fixes bytes during transfer."""
+    if flush:
+        with replica_sync() as sync:
+            return _manifest(folder, exclude, stage, sync)
+    return _manifest(folder, exclude, stage, None)
+
+
+def _manifest(folder, exclude, stage, sync):
     def fail(exc):
         raise exc
 
@@ -73,8 +80,8 @@ def manifest(folder, exclude=None, stage=None, flush=False):
                     size += len(block)
                     if stage:
                         outfile.write(block)
-                if flush:
-                    os.fsync(src.fileno())
+                if sync:
+                    sync(src.fileno(), size)
                 entries[rel] = [size, h.hexdigest(), mode]
     return entries
 

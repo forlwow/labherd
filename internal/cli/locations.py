@@ -90,6 +90,7 @@ def relay(src, cmd, dest, request, program):
             raise
         if sender.returncode or reply.get("verified") != request["job"]:
             raise ValueError("传输未确认，保留来源")
+        return reply
 
 
 def transfer_copy(args, nodes, program):
@@ -111,6 +112,7 @@ def transfer_copy(args, nodes, program):
             raise ValueError("原件只允许从已授权的精确位置复制")
     req = {"owner": plan["owner"], "from": loc, "asset": asset, "node": src["id"],
            "root": root, "account": src["account"], "job": args["job"]}
+    transfer = None
     if op != "clean":
         dest = nodes[work["target"]["node_id"]]
         target = select_root(dest, work["target"]["storage"], kind)
@@ -119,7 +121,7 @@ def transfer_copy(args, nodes, program):
         request = dict(req, root=target, node=dest["id"], account=dest["account"], op="receive")
         # Both endpoints may be remote. Neither host needs credentials for the other.
         cmd = endpoint_cmd(src, dict(req, op="send"), program)
-        relay(src, cmd, dest, request, program)
+        transfer = relay(src, cmd, dest, request, program)
     if op != "copy":
         progress("clean")
         try:
@@ -129,6 +131,7 @@ def transfer_copy(args, nodes, program):
         except Exception as exc:
             prefix = "新副本已校验，原副本清理未确认" if op == "move" else "清理未确认"
             raise ValueError(prefix + "，请重新盘点。" + str(exc)) from exc
+    return transfer
 
 
 def scan_sources(args, local, report):
@@ -158,14 +161,17 @@ def manage(args, program):
     plan, op = work["storage_work"], work["action"]
     report = dict(locations=[], errors={})
     error = ""
+    started = time.monotonic()
+    transfer = None
     try:
         checked_id(plan["owner"])
         if op != "scan":
             progress("inspect")
-            transfer_copy(args, nodes, program)
+            transfer = transfer_copy(args, nodes, program)
     except Exception as exc:
         error = str(exc)[:500] or "存储操作未确认，请重新盘点"
     progress("scan")
+    scanning = time.monotonic()
     assets = plan.get("assets", [])
     code = [a for a in assets if a["kind"] == "code"]
     local = next((ep["id"] for ep in nodes.values() if not ep["ssh"]), os.uname().nodename)
@@ -183,6 +189,12 @@ def manage(args, program):
             report["errors"][node] = str(exc)[:500] or "节点检查失败"
     message = {"scan": "盘点完成", "copy": "副本已校验", "move": "已校验新副本并清理原副本",
                "clean": "托管副本已清理"}.get(op, "")
+    if transfer:
+        elapsed = transfer["receive_seconds"]
+        speed = f"（{plan['from']['bytes']/elapsed/1e6:.1f} MB/s）" if elapsed >= 1 else ""
+        end = time.monotonic()
+        message += (f"，接收与落盘 {elapsed:.2f} 秒{speed}，读回校验与发布 {transfer['verify_seconds']:.2f} 秒"
+                    f"，盘点 {end-scanning:.2f} 秒，任务共 {end-started:.2f} 秒")
     if report["errors"]:
         message += "，部分位置未核实"
     print(json.dumps(dict(report=report, message=message, error=error)))

@@ -73,6 +73,11 @@ exec /bin/sh -c "$*"
 		j.Report = func(p runner.Progress) { stages[p.Stage] = p }
 		r, err := runStorage(t.Context(), cfg, nil, j)
 		if success && (op == "copy" || op == "move") {
+			for _, phase := range []string{"接收与落盘", "读回校验与发布", "盘点", "任务共"} {
+				if !strings.Contains(r.Message, phase) {
+					t.Fatalf("missing transfer timing %q: %s", phase, r.Message)
+				}
+			}
 			v := stages["verify"]
 			if stages["transfer"].Total != from.Bytes || v.Bytes != from.Bytes || v.Files != from.Files || stages["scan"].Stage == "" || (op == "move" && stages["clean"].Stage == "") {
 				t.Fatalf("unexpected %s progress %+v", op, stages)
