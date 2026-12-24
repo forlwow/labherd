@@ -15,16 +15,16 @@ import (
 	"github.com/forlwow/labherd/internal/runner"
 )
 
-var workspaceCommands = []string{"login", "logout", "projects", "envs", "datasets", "runner", "prepare", "jobs", "target", "storage", "run", "runs", "status", "cancel", "logs", "files", "stat", "head", "cat", "tail", "pull", "clean", "results", "notifications", "annotate", "rerun"}
+var workspaceCommands = []string{"login", "logout", "projects", "envs", "datasets", "runner", "prepare", "jobs", "transfers", "target", "storage", "run", "runs", "status", "cancel", "logs", "files", "stat", "head", "cat", "tail", "pull", "clean", "results", "notifications", "annotate", "rerun"}
 
 type privateOptions struct {
 	resultOptions
-	config, controller, user, name, node, disk, gpu, sync, confirm string
-	json, check, execute, hold, dryRun                             bool
-	sources, inputs, argv                                          []string
-	jobTimeout                                                     time.Duration
-	values                                                         map[string]string
-	paths                                                          map[string]string
+	config, controller, user, name, node, disk, gpu, sync, confirm, cache string
+	json, check, execute, hold, dryRun                                    bool
+	sources, inputs, argv                                                 []string
+	jobTimeout                                                            time.Duration
+	values                                                                map[string]string
+	paths                                                                 map[string]string
 }
 
 func privateFlags(cmd string, o *privateOptions) *flag.FlagSet {
@@ -44,12 +44,16 @@ func privateFlags(cmd string, o *privateOptions) *flag.FlagSet {
 		fs.StringVar(&o.name, "name", "personal", "实例名称 `NAME`")
 		fs.DurationVar(&o.jobTimeout, "job-timeout", 0, "单次准备任务最长时间 `DURATION`，例如 2h，默认 0 不限时")
 		fs.Func("source", "授权一个项目源码目录 `PATH`，可重复", func(v string) error { o.sources = append(o.sources, v); return nil })
+	case "transfers":
+		fs.BoolVar(&o.watch, "watch", false, "每 5 秒刷新列表，Ctrl+C 只停止查看")
 	case "storage":
+		fs.StringVar(&o.cache, "cache", "", "复制或移动时暂存到 disk（默认）或 tmpfs，均需落盘 `MODE`")
 		fs.StringVar(&o.node, "node", "", "目标节点 ID 或别名 `NAME`")
 		fs.StringVar(&o.disk, "disk", "", "目标目录或唯一挂载点 `PATH`")
 		fs.StringVar(&o.confirm, "confirm", "", "核对预览后确认该操作 `TOKEN`")
 	case "run", "rerun", "prepare", "target":
 		if cmd == "run" || cmd == "rerun" {
+			fs.StringVar(&o.cache, "cache", "", "输入使用 disk（默认）、tmpfs 暂存或 memory 校验后从内存启动，空间不足回退指定盘 `MODE`")
 			fs.BoolVar(&o.hold, "hold", false, "准备时临时占用所选卡显存，GPU 验证前释放")
 			fs.BoolVar(&o.dryRun, "dry-run", false, "仅生成只读预览，不启动或占卡")
 			if cmd == "run" {
@@ -130,12 +134,15 @@ func privateRun(ctx context.Context, cmd string, args []string, out, stderr io.W
 	pos = append(pos, fs.Args()...)
 	var empty string
 	fs.Visit(func(f *flag.Flag) {
-		if (f.Name == "node" || f.Name == "gpu" || f.Name == "disk" || f.Name == "sync" || f.Name == "confirm") && f.Value.String() == "" {
+		if (f.Name == "node" || f.Name == "gpu" || f.Name == "disk" || f.Name == "sync" || f.Name == "confirm" || f.Name == "cache") && f.Value.String() == "" {
 			empty = f.Name
 		}
 	})
 	if empty != "" {
 		return fmt.Errorf("--%s 不能为空", empty)
+	}
+	if o.cache != "" && o.cache != "disk" && o.cache != "tmpfs" && (cmd == "storage" || o.cache != "memory") {
+		return errors.New("无效的 --cache，请查看该命令的帮助")
 	}
 	if cmd == "runner" && (o.readSlots < 1 || o.readSlots > 16 || o.writeSlots < 1 || o.writeSlots > 2) {
 		return errors.New("读取并发应为 1 到 16，取回并发应为 1 到 2")
@@ -187,6 +194,8 @@ func privateRun(ctx context.Context, cmd string, args []string, out, stderr io.W
 		value, err = c.submitRun(ctx, cfg, pos, o, stderr)
 	case "storage":
 		value, err = c.storageRequest(ctx, pos, o)
+	case "transfers":
+		return c.transfers(ctx, pos, o, out)
 	case "jobs":
 		var view runner.Overview
 		err = c.request(ctx, "GET", "preparations", nil, &view)
@@ -373,6 +382,9 @@ func (c *workspaceClient) editCatalog(ctx context.Context, cat catalog, cmd stri
 
 func (c *workspaceClient) storageRequest(ctx context.Context, pos []string, o privateOptions) (any, error) {
 	var value record
+	if o.cache != "" && (len(pos) != 2 || pos[0] != "copy" && pos[0] != "move") {
+		return nil, errors.New("--cache 仅适用于复制或移动")
+	}
 	if len(pos) == 0 || len(pos) == 1 && pos[0] == "list" {
 		err := c.request(ctx, "GET", "storage", nil, &value)
 		return value, err
@@ -408,6 +420,12 @@ func (c *workspaceClient) storageRequest(ctx context.Context, pos []string, o pr
 			return nil, errors.New("请用 --disk 明确指定该用途的授权目录")
 		}
 		body["node_id"], body["root"] = n.ID, path
+		if o.cache == "tmpfs" {
+			if !view.Runner.Transfers {
+				return nil, errors.New("当前 Runner 不支持内存暂存，请先升级 Controller 和个人 Runner")
+			}
+			body["cache"] = o.cache
+		}
 	default:
 		return nil, errors.New("use storage list, scan, copy ID, move ID or clean ID")
 	}

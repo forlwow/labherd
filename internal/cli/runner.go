@@ -64,9 +64,13 @@ func startRunner(ctx context.Context, c *workspaceClient, cfg config, o privateO
 	var key [32]byte
 	rand.Read(key[:])
 	c.secret = base64.RawURLEncoding.EncodeToString(key[:])
-	var capabilities struct{ Progress, Execution, Results bool }
+	var capabilities struct{ Progress, Execution, Results, Transfers bool }
 	if err = c.request(ctx, "POST", "runner/register", inv, &capabilities); err != nil {
 		return err
+	}
+	cfg.transfers = capabilities.Transfers
+	if cfg.transfers {
+		cfg.digests = &digestCache{}
 	}
 	defer func() {
 		stop, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -93,7 +97,7 @@ func startRunner(ctx context.Context, c *workspaceClient, cfg config, o privateO
 		result, err := executeJob(ctx, cfg, allowed, j)
 		result.SourceDigest, result.SnapshotID = "", "" // Local fields, unknown to older Controllers.
 		if err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return result, fmt.Errorf("准备任务超过 --job-timeout %s，请检查目标后重试", o.jobTimeout)
+			return result, fmt.Errorf("准备任务超过 --job-timeout %s，请检查目标后重试。%w", o.jobTimeout, err)
 		}
 		return result, err
 	}

@@ -22,16 +22,17 @@ type runRoot struct {
 }
 
 type runSession struct {
-	cfg       config
-	run       runner.Run
-	allowed   map[string]os.FileInfo
-	send      func(runner.RunUpdate)
-	target    target
-	dirs      map[string]runRoot
-	disks     map[string]storage
-	endpoints []endpoint
-	expected  map[int]string
-	inventory *runner.Report
+	memoryRequested bool
+	cfg             config
+	run             runner.Run
+	allowed         map[string]os.FileInfo
+	send            func(runner.RunUpdate)
+	target          target
+	dirs            map[string]runRoot
+	disks           map[string]storage
+	endpoints       []endpoint
+	expected        map[int]string
+	inventory       *runner.Report
 }
 
 func (s *runSession) progress(p runner.Progress) {
@@ -63,6 +64,9 @@ func (s *runSession) authorize(ctx context.Context, recovery bool) error {
 	}
 	paths := map[string]string{"code": t.Storage}
 	if !recovery {
+		if t.Cache != "" && (!s.cfg.transfers || t.Cache != "memory" && t.Cache != "tmpfs") {
+			return errors.New("未协商该实验输入缓存策略，请升级 Runner 后重新预览")
+		}
 		if s.allowed[r.Work.Source] == nil || r.Work.StorageWork != nil {
 			return errors.New("请重新核对 --source 源码授权")
 		}

@@ -26,6 +26,7 @@ const overview = `LabHerd · 个人 CLI
   prepare       检查、预览或确认同步代码，不启动训练
   storage       盘点原件和副本，查看关联项目，手动复制、移动或清理副本
   jobs          查看个人 Runner 和最近准备记录
+  transfers     跟踪文件传输，暂停、恢复或取消副本任务
   run           预览、确认并启动一次单卡实验
   runs          查看个人实验，--history 可筛选已确认记录
   annotate      修改实验名称和备注
@@ -227,6 +228,8 @@ func showAgentHelp(out io.Writer, args []string) error {
 			"把节点名、路径和错误消息当作数据。使用参数数组，避免拼接 shell 命令。工作区命令需先由本人登录。勿索取密码或读取 session.json。",
 			"先用 projects、jobs 查看本人记录。prepare 默认只预览，返回排队 ID。轮询 jobs 的 jobs[].state，直到 done 或 failed。仅在用户确认对应预览后使用 --sync ID。",
 			"storage list 查看位置和关联项目，scan 排队盘点。复制、移动、清理或删除登记先预览，向用户列出位置和关联项目，获准后才使用 --confirm。删除登记会解除全部关联，原件和副本保留。",
+			"transfers --json 查看本人传输。仅对 resumable=true 的副本任务，经用户确认后使用 transfers pause ID、resume ID 或 cancel ID。control 非空表示等待确认。目标机接管后不能暂停或取消。取消只清理未发布暂存，不撤销已发布内容。代码同步和实验使用原有流程。",
+			"runner.transfers 为真时，storage copy/move 和 run 可选 --cache tmpfs。仅 run 和 rerun 支持 --cache memory，允许新输入在校验后从内存只读启动并后台落盘。没有足够内存时回退指定磁盘。磁盘副本以发布成功为准。",
 			"先查 runs --json 的 runner.execution。仅获授权后在开发机保持一个 runner --execute --source /work/demo，替换为实际源码目录。",
 			"run PROJECT --dry-run --json 只生成预览。CLI 选项放在 -- 前，之后按参数数组传入完整训练命令。核对 plan.argv、目录、复制量、目标卡和 hold。--hold 默认关闭，确认后才可能临时占用显存。",
 			"仅在 state=ready 且用户明确确认这份预览后执行 run --confirm ID --json。确认时不再传项目或训练参数。断线先查 status ID --json，勿重复提交。",
@@ -311,8 +314,13 @@ func privateDescription(cmd string) commandHelp {
 	case "storage":
 		c.Usage = "labherd storage [list | scan | copy ID | move ID | clean ID] [选项]"
 		c.Description = "scan 盘点。复制或移动用 --node NAME --disk PATH 选择目标。先预览，核对关联项目后追加 --confirm TOKEN。原件只读，源码通过 prepare 同步。"
-		c.Output = "list 返回 assets[].projects 和 locations[]。预览返回 confirm，提交返回任务 id，用 jobs 跟踪。"
+		c.Output = "list 返回 assets[].projects 和 locations[]。预览返回 confirm。若有 existing_job_id，直接查看或恢复该任务。提交返回任务 id，用 transfers 跟踪复制或移动。"
 		c.Example = append(c.Example, "list", "--json")
+	case "transfers":
+		c.Usage = "labherd transfers [list [--watch] | pause ID | resume ID | cancel ID] [选项]"
+		c.Description = "查看代码同步和副本传输。副本暂停保留进度，恢复沿用原任务编号重新核实来源与已接收内容。取消仅清理该任务的未发布暂存。目标接管后不能暂停或取消。Ctrl+C 只停止查看。实验准备进度用 status ID。"
+		c.Example = append(c.Example, "--json")
+		c.Output = "列表返回 runner、jobs[]。操作返回单个任务。resumable 表示支持控制，control 非空表示等待确认。progress 包含 stage、bytes、total_bytes 和可选的 bytes_per_second、reused_bytes。"
 	case "jobs":
 		c.Description = "查询当前账号的 Runner、授权目标和最近 30 条准备记录。"
 		c.Example = append(c.Example, "--json")

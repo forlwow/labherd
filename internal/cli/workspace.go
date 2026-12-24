@@ -88,6 +88,7 @@ func (c *workspaceClient) request(ctx context.Context, method, path string, inpu
 	}
 	if path == "runner/register" {
 		req.Header.Set("X-LabHerd-Results", "1")
+		req.Header.Set("X-LabHerd-Transfers", "1")
 	}
 	if c.secret != "" {
 		req.Header.Set("X-LabHerd-Runner", c.secret)

@@ -1,6 +1,11 @@
 """Personal Runner. Relay file bytes between two endpoints without local staging."""
 
 import threading
+import zlib
+
+
+class AlreadyPublished(ValueError):
+    pass
 
 
 def permits(root, kind):
@@ -19,7 +24,8 @@ def endpoint_cmd(ep, req, program):
     data = base64.b64encode(canonical(dict(req, expected=ep["expected"]))).decode("ascii") if req["op"] != "scan" else ""
     # Only a fixed program and a small operation descriptor are passed on argv.
     read = "json.load(sys.stdin)" if req["op"] == "scan" else "json.loads(base64.b64decode(%r))" % data
-    script = "import base64;exec(base64.b64decode(%r));reply=endpoint(%s);" % (program, read)
+    packed = base64.b64encode(zlib.compress(base64.b64decode(program))).decode("ascii")
+    script = "import base64,zlib;exec(zlib.decompress(base64.b64decode(%r)));reply=endpoint(%s);" % (packed, read)
     script += "print(json.dumps(reply)) if reply is not None else None"
     cmd = ["python3", "-I", "-B", "-c", script]
     return [*SSH, "--", ep["ssh"], shlex.join(cmd)] if ep["ssh"] else cmd
@@ -93,17 +99,125 @@ def relay(src, cmd, dest, request, program):
         return reply
 
 
+def _relay_blocks(src, req, dest, request, program):
+    # First claim the target job. A concurrent consumer only observes this
+    # claim and never opens the source connection. On resumes the target may
+    # acknowledge existing blocks directly over the reverse SSH stream.
+    tail, errors = bytearray(), bytearray()
+    with subprocess.Popen(endpoint_cmd(dest, request, program), stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as receiver:
+        reader = threading.Thread(target=drain, args=(receiver.stderr, tail, True))
+        reader.start()
+        try:
+            line = receiver.stdout.readline()
+            reply = json.loads(line) if line else {}
+            if reply.get("stream"):
+                cmd = endpoint_cmd(src, dict(req, op="transfer_send", compare=reply["compare"]), program)
+                with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=receiver.stdin,
+                                      stderr=subprocess.PIPE) as sender:
+                    receiver.stdin.close()
+                    diagnostics = threading.Thread(target=drain, args=(sender.stderr, errors))
+                    diagnostics.start()
+                    try:
+                        # OpenSSH reads ahead on stdin. Forward only the one-byte
+                        # replies so it cannot consume the final JSON receipt.
+                        while True:
+                            prefix = receiver.stdout.read(1)
+                            if prefix not in (b"+", b"="):
+                                line = prefix + receiver.stdout.readline()
+                                break
+                            sender.stdin.write(prefix)
+                            sender.stdin.flush()
+                    finally:
+                        sender.stdin.close()
+                        diagnostics.join()
+                        sender.wait()
+                reply = json.loads(line) if line else {}
+                if (sender.returncode and errors and b"BrokenPipe" not in errors
+                        and "未收到目标机分块确认".encode() not in errors):
+                    detail = errors.decode("utf8", "replace").strip().splitlines()
+                    raise ValueError(src["id"] + " " + detail[-1][:300])
+                if sender.returncode and reply:
+                    raise ValueError("来源传输未确认，保留来源")
+        finally:
+            receiver.stdin.close()
+            reader.join()
+        if receiver.wait() or not reply:
+            detail = tail.decode("utf8", "replace").strip().splitlines()
+            raise ValueError(dest["id"] + " " + (detail[-1][:300] if detail else "SSH 连接中断"))
+        return reply
+
+
+def _resume_transfer(args, src, req, dest, request, program):
+    cache = args["work"]["target"].get("cache", "")
+    if cache not in ("", "tmpfs", "memory"):
+        raise ValueError("未知的暂存方式")
+    memory = bool(cache == "memory" and args.get("memory") and args.get("run_id"))
+    request.update(op="transfer_open", cache=cache, memory=memory, experiment=bool(args.get("run_id")),
+                   run_id=args.get("run_id") if memory else None)
+    loc, key = request["from"], request["job"]
+    size, count = loc["bytes"], loc.get("files", 0)
+    try:
+        reply = _relay_blocks(src, req, dest, request, program)
+    except (OSError, ValueError) as exc:
+        # A dropped data connection can lose the ACK even after the detached
+        # worker took the lock. Reconcile by ID before considering a retry.
+        try:
+            reply = invoke(dest, dict(request, op="transfer_poll"), program)
+        except (OSError, ValueError):
+            raise exc
+        if reply.get("stage") not in ("received", "verify", "memory", "persist", "publish"):
+            raise exc
+        reply["accepted"] = key
+    reused = reply.get("reused_bytes", 0)
+    if reply.get("accepted") == key:
+        progress("received", size, size, count, count, reused_bytes=reused)
+        progress("verify", size, size, count, count, reused_bytes=reused)
+    elif reply.get("busy") or reply.get("verified") == key:
+        progress("reuse", size if reply.get("verified") else 0, size, 0, count, reused_bytes=reused)
+    else:
+        raise ValueError("目标机未确认接管，保留来源")
+    while True:
+        if reply.get("verified") == key:
+            progress("publish", size, size, count, count, reused_bytes=reused)
+            return reply
+        if reply.get("stage") == "failed" or reply.get("error"):
+            raise ValueError(reply.get("error") or "目标机后台写入失败")
+        if memory and reply.get("memory_root"):
+            progress("memory", size, size, count, count, reused_bytes=reused)
+            return reply
+        if reply.get("stage") in ("verify", "persist", "memory", "receive"):
+            progress(reply["stage"], reply.get("bytes", 0), size, reply.get("files", 0) if count else 0,
+                     count, reused_bytes=reused, bytes_per_second=reply.get("bytes_per_second", 0))
+        if reply.get("busy"):
+            time.sleep(0.5)
+        reply = invoke(dest, dict(request, op="transfer_poll"), program)
+
+
 def transfer_copy(args, nodes, program):
     work = args["work"]
     op, plan = work["action"], work["storage_work"]
     if op not in ("copy", "move", "clean"):
         raise ValueError("未知的存储操作")
     loc = plan["from"]
-    src = nodes[loc["node_id"]]
     asset = {k: loc[k] for k in ("asset_id", "kind", "name", "source")}
     kind = asset["kind"]
     if kind not in ("code", "environment", "dataset", "input", "output"):
         raise ValueError("未知的存储用途")
+    if args.get("discard"):
+        if op not in ("copy", "move") or "transfer_endpoint" not in globals():
+            raise ValueError("该操作不支持清理传输暂存")
+        dest = nodes[work["target"]["node_id"]]
+        target = select_root(dest, work["target"]["storage"], kind)
+        request = {"owner": plan["owner"], "from": loc, "asset": asset, "node": dest["id"],
+                   "root": target, "account": dest["account"], "job": args["job"], "op": "transfer_discard"}
+        reply = invoke(dest, request, program)
+        if reply.get("already_published"):
+            raise AlreadyPublished("目标副本已经发布，未执行取消，请重新盘点")
+        if reply.get("discarded") != args["job"]:
+            raise ValueError("暂存清理未确认")
+        return None
+    src = nodes[loc["node_id"]]
     if loc.get("copy_id"):
         root = select_root(src, loc["root"], kind)
     else:
@@ -120,8 +234,11 @@ def transfer_copy(args, nodes, program):
             raise ValueError("请选择不同的目标位置")
         request = dict(req, root=target, node=dest["id"], account=dest["account"], op="receive")
         # Both endpoints may be remote. Neither host needs credentials for the other.
-        cmd = endpoint_cmd(src, dict(req, op="send"), program)
-        transfer = relay(src, cmd, dest, request, program)
+        if "transfer_endpoint" in globals():
+            transfer = _resume_transfer(args, src, req, dest, request, program)
+        else:
+            cmd = endpoint_cmd(src, dict(req, op="send"), program)
+            transfer = relay(src, cmd, dest, request, program)
     if op != "copy":
         progress("clean")
         try:
@@ -163,14 +280,17 @@ def manage(args, program):
     error = ""
     started = time.monotonic()
     transfer = None
+    already_published = False
     try:
         checked_id(plan["owner"])
         if op != "scan":
             progress("inspect")
             transfer = transfer_copy(args, nodes, program)
     except Exception as exc:
+        already_published = isinstance(exc, AlreadyPublished)
         error = str(exc)[:500] or "存储操作未确认，请重新盘点"
-    progress("scan")
+    if not error:
+        progress("scan")
     scanning = time.monotonic()
     assets = plan.get("assets", [])
     code = [a for a in assets if a["kind"] == "code"]
@@ -189,12 +309,23 @@ def manage(args, program):
             report["errors"][node] = str(exc)[:500] or "节点检查失败"
     message = {"scan": "盘点完成", "copy": "副本已校验", "move": "已校验新副本并清理原副本",
                "clean": "托管副本已清理"}.get(op, "")
+    if args.get("discard"):
+        message = "已取消，保留来源并清理未发布的暂存"
     if transfer:
         elapsed = transfer["receive_seconds"]
-        speed = f"（{plan['from']['bytes']/elapsed/1e6:.1f} MB/s）" if elapsed >= 1 else ""
+        transferred = plan["from"]["bytes"] - transfer.get("reused_bytes", 0)
+        speed = f"（{transferred/elapsed/1e6:.1f} MB/s）" if elapsed >= 1 else ""
         end = time.monotonic()
-        message += (f"，接收与落盘 {elapsed:.2f} 秒{speed}，读回校验与发布 {transfer['verify_seconds']:.2f} 秒"
-                    f"，盘点 {end-scanning:.2f} 秒，任务共 {end-started:.2f} 秒")
+        phase = "接收并交接" if transfer.get("stage") else "接收与落盘"
+        finish = "后台落盘、读回校验与发布" if transfer.get("stage") else "读回校验与发布"
+        duration = "本次尝试" if transfer.get("stage") else "任务共"
+        if transferred or not transfer.get("stage"):
+            message += f"，{phase} {elapsed:.2f} 秒{speed}，{finish} {transfer['verify_seconds']:.2f} 秒"
+        message += f"，盘点 {end-scanning:.2f} 秒，{duration} {end-started:.2f} 秒"
+        if transfer.get("fallback"):
+            message += "。" + transfer["fallback"]
+        if transfer.get("reused_bytes"):
+            message += f"，复用 {transfer['reused_bytes']} 字节"
     if report["errors"]:
         message += "，部分位置未核实"
-    print(json.dumps(dict(report=report, message=message, error=error)))
+    print(json.dumps(dict(report=report, message=error or message, error=error, already_published=already_published)))

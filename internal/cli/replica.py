@@ -10,10 +10,10 @@ SYNC_BATCH_FILES = 128
 SYNC_BATCH_BYTES = 32 * CHUNK
 
 
-def progress(stage, done=0, total=0, files=0, count=0):
+def progress(stage, done=0, total=0, files=0, count=0, **metrics):
     # Never put progress in the payload stream or include filenames.
     print("LH-PROGRESS", json.dumps(dict(stage=stage, bytes=done, total_bytes=total,
-                                         files=files, total_files=count)), file=sys.stderr, flush=True)
+                                         files=files, total_files=count, **metrics)), file=sys.stderr, flush=True)
 
 
 class CopyProgress:
@@ -79,7 +79,7 @@ class Tree:
         self.stream = stream
         self.version = hashlib.sha256()
         self.content = hashlib.sha256() if stream or verify else None
-        self.size = self.files = 0
+        self.size = self.files = self.allocated = 0
 
     def send(self, data):
         if self.content:
@@ -115,6 +115,7 @@ class Tree:
                 finally:
                     os.close(fd)
             self.size += st.st_size
+            self.allocated += min(st.st_size, st.st_blocks * 512)
             self.files += 1
             if self.content:
                 self.send(canonical(["file", label, st.st_size, bool(st.st_mode & 0o111)]) + b"\n")
@@ -354,10 +355,10 @@ def remove_tree(parent, name, pinned=None):
     os.rmdir(name, dir_fd=parent)
 
 
-def send_or_clean(req):
+def send_or_clean(req, output=None):
     loc, asset = req["from"], req["asset"]
     key = loc.get("copy_id")
-    stream = sys.stdout.buffer if req["op"] == "send" else None
+    stream = (output or sys.stdout.buffer) if req["op"] == "send" else None
     with contextlib.ExitStack() as stack:
         if key:
             code = asset if asset["kind"] == "code" else None
@@ -489,6 +490,8 @@ def endpoint(req):
         raise ValueError("节点身份未核实，拒绝操作。" + gpu["message"])
     if op == "scan":
         return scan(req)
+    if op.startswith("transfer_"):
+        return transfer_endpoint(req)
     if op == "receive":
         return receive_copy(req)
     if op in ("send", "clean"):

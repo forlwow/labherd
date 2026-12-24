@@ -6,7 +6,32 @@ def input_request(ep, data, asset, root, key="", op="content"):
         raise ValueError("无法核实输入节点 " + ep["id"])
     req = dict(op=op, node=ep["id"], account=ep["account"], owner=data["owner"],
                root=root, asset=asset, copy_id=key)
-    return invoke(ep, req, verify_program)
+    if op != "content" or not data.get("transfers"):
+        return invoke(ep, req, verify_program)
+    # Scope every hint to the actual login, host, resource, volume and copy.
+    slot = fingerprint([req, ep["ssh"], ep["expected"]])
+    req["known"] = (data.get("known") or {}).get(slot)
+    reply = invoke(ep, req, verify_program)
+    value = dict(version=reply["location"]["version"], content=reply["content"])
+    data.setdefault("digests", {})[slot] = value
+    if req["known"] == value:
+        size = reply["location"]["bytes"]
+        progress("reuse", size, size)
+    return reply
+
+
+def input_copy_id(data, original, root, keys):
+    if data.get("transfers"):
+        # Different experiments confirming the same immutable input share a
+        # target-side lock and one pinned copy, including across Runner restarts.
+        binding = [data["owner"], data["target"], root["path"], root["mount"],
+                   original["location"], original["content"]]
+        identifier = str(uuid.UUID(hex=fingerprint(binding)[:32], version=5))
+        if identifier not in keys:
+            return identifier
+        # The previously published directory no longer matches the original.
+        # Leave that user-owned copy alone and pin a new destination.
+    return str(uuid.uuid4())
 
 
 def original_source(nodes, asset):
@@ -40,7 +65,7 @@ def inspect_inputs(data, nodes):
         # never becomes a writable training directory, even on the same host.
         result.append({"from": (selected or original_data)["location"], "dest": origin["path"],
                        "root": root["path"], "content": original_data["content"],
-                       "copy_id": selected["location"]["copy_id"] if selected else str(uuid.uuid4()),
+                       "copy_id": selected["location"]["copy_id"] if selected else input_copy_id(data, original_data, root, keys),
                        "copy": selected is None})
     lexer = shlex.shlex(data.get("command") or "", posix=True, punctuation_chars="|&;<>")
     lexer.whitespace_split, lexer.commenters = True, ""
@@ -63,12 +88,17 @@ def mount_inputs(data, nodes):
         if origin["path"] != item["dest"] or item["root"] != data["roots"][kind]:
             raise ValueError("资源授权或挂载目标已变化")
         root = select_root(target, item["root"], kind)
-        if data["copy"] and item["copy"]:
+        if item["copy"] and (data["copy"] or data.get("cache") == "memory"):
             if src["id"] != loc["node_id"] or item["dest"] != loc["path"] or loc.get("copy_id"):
                 raise ValueError("原件来源不匹配")
             work = dict(action="copy", storage_work={"owner": data["owner"], "from": loc},
-                        target=dict(node_id=target["id"], storage=item["root"]))
-            transfer_copy(dict(job=key, work=work), nodes, receiver_source)
+                        target=dict(node_id=target["id"], storage=item["root"], cache=data.get("cache", "")))
+            reply = transfer_copy(dict(job=key, work=work, run_id=data.get("run_id"),
+                                       memory=data.get("cache") == "memory"), nodes, receiver_source)
+            if reply.get("memory_root"):
+                if data.get("cache") != "memory" or not data.get("transfers"):
+                    raise ValueError("未授权从内存挂载输入")
+                root = reply["memory_root"]
         progress("verify")
         copy = input_request(target, data, asset, root, key)
         found = copy["location"]
@@ -78,12 +108,17 @@ def mount_inputs(data, nodes):
         inputs.append(dict(path=found["path"], dest=item["dest"], kind=kind, content=copy["content"],
                            mount_id=copy["mount_id"], identity=copy["identity"], version=found["version"],
                            asset={k: found[k] for k in asset}, copy_id=key, root=root))
-        locations.append(found)
+        # Volatile inputs are never reported as durable managed copies.
+        if root["path"] == item["root"]:
+            locations.append(found)
     return dict(mounts=inputs, locations=locations)
 
 
 def run_bridge(data):
     nodes = {ep["id"]: ep for ep in data["endpoints"]}
     if data["op"] == "inspect":
-        return inspect_inputs(data, nodes)
-    return mount_inputs(data, nodes)
+        reply = inspect_inputs(data, nodes)
+    else:
+        reply = mount_inputs(data, nodes)
+    reply["digests"] = data.get("digests", {})
+    return reply

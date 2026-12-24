@@ -27,7 +27,8 @@ var runBridgeSource string
 var runHostSource string
 
 type runReply struct {
-	FileResult *runner.FileResult `json:"file_result,omitempty"`
+	Digests    map[string]assetDigest `json:"digests"`
+	FileResult *runner.FileResult     `json:"file_result,omitempty"`
 	runner.RunUpdate
 	LibrariesDigest string            `json:"libraries_digest"`
 	ImageID         string            `json:"image_id"`
@@ -94,6 +95,19 @@ func (s *runSession) host(ctx context.Context, op string, extra map[string]any) 
 		}
 	}
 	maps.Copy(req, extra)
+	withTransfers := s.cfg.transfers && (r.Work.Target.Cache == "memory" || r.Work.Target.Cache == "tmpfs") && r.Plan != nil &&
+		slices.Contains([]string{"status", "launch", "cancel", "unpin"}, op)
+	if withTransfers {
+		inputs := s.transferInputs()
+		req["transfer_inputs"] = inputs
+		for _, item := range r.Plan.Inputs {
+			if item.Copy && !slices.ContainsFunc(inputs, func(v map[string]any) bool { return v["copy_id"] == item.CopyID }) {
+				req["transfer_unavailable"] = true
+				break
+			}
+		}
+		req["node"] = s.target.ID
+	}
 	var report func(runner.Progress)
 	if op == "launch" {
 		report = s.progress
@@ -102,7 +116,7 @@ func (s *runSession) host(ctx context.Context, op string, extra map[string]any) 
 		ctx, cancel = context.WithTimeout(ctx, 60*time.Second)
 		defer cancel()
 	}
-	return runHelper(ctx, s.target.SSH, probeSource+"\n"+receiverSource+"\n"+replicaSource+"\n"+runHostSource, "run_host", req, report)
+	return runHelper(ctx, s.target.SSH, replicaProgram(withTransfers)+"\n"+runHostSource, "run_host", req, report)
 }
 
 func (s *runSession) bridge(ctx context.Context, op string, copyInputs bool) (runReply, error) {
@@ -115,14 +129,50 @@ func (s *runSession) bridge(ctx context.Context, op string, copyInputs bool) (ru
 	args := map[string]any{
 		"endpoints": s.endpoints, "target": s.target.ID, "owner": r.Owner, "roots": paths, "op": op,
 		"assets": r.Assets, "command": r.Command, "argv": r.Argv, "copy": copyInputs,
+		"run_id": r.ID, "cache": r.Work.Target.Cache, "transfers": s.cfg.transfers, "known": s.cfg.digests.snapshot(),
 	}
 	if r.Plan != nil {
 		args["inputs"] = r.Plan.Inputs
 	}
-	receiver := probeSource + "\n" + receiverSource + "\n" + replicaSource
-	verify := receiver + "\n" + runAssetsSource + "\nendpoint=checked_asset\n"
+	receiver := replicaProgram(s.cfg.transfers)
+	verify := replicaProgram(false) + "\n" + runAssetsSource + "\nendpoint=checked_asset\n"
 	code := receiver + "\n" + senderSource + "\n" + locationSource + "\n" + runBridgeSource +
 		"\nreceiver_source='" + base64.StdEncoding.EncodeToString([]byte(receiver)) +
 		"'\nverify_program='" + base64.StdEncoding.EncodeToString([]byte(verify)) + "'\n"
-	return runHelper(ctx, "", code, "run_bridge", args, s.progress)
+	reply, err := runHelper(ctx, "", code, "run_bridge", args, s.progress)
+	if err == nil {
+		s.cfg.digests.remember(reply.Digests)
+	}
+	return reply, err
+}
+
+// Recovery can outlive the initial authorization. Use only storage roots
+// still available to this account for the original purpose, never a path
+// supplied by the Controller alone. Status and cancellation still work
+// independently if an old input root is no longer authorized.
+func (s *runSession) transferInputs() []map[string]any {
+	var inputs []map[string]any
+	for _, item := range s.run.Plan.Inputs {
+		if !item.Copy || !runID.MatchString(item.CopyID) {
+			continue
+		}
+		use := item.From.Kind
+		if use == "input" {
+			use = "dataset"
+		}
+		if use != "dataset" && use != "environment" {
+			continue
+		}
+		for _, d := range s.target.Storage {
+			if d.Path != item.Root || d.OwnerID != s.cfg.identity().ID || len(d.Uses) > 0 && !slices.Contains(d.Uses, use) {
+				continue
+			}
+			inputs = append(inputs, map[string]any{
+				"root": d, "copy_id": item.CopyID, "content": item.Content, "asset_id": item.From.ID,
+				"kind": item.From.Kind, "source": item.From.Source,
+			})
+			break
+		}
+	}
+	return inputs
 }
