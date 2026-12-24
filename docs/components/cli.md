@@ -216,6 +216,33 @@ labherd envs delete vision
 - `storage copy` 和 `storage move` 成功后，`labherd jobs --json` 的 `result.message` 与网页任务卡显示[分阶段耗时](workspace.md#查看传输进度)。这些时间适合比较同一资源在不同目标盘上的复制速度。
 - 文件落在 `.labherd/copies/用户ID/任务ID/data`，同级 `asset.json` 标识来源。不要手动修改托管内容。写满、断线、校验失败或文件变化时查看 `jobs` 和重新盘点的结果。清理失败可能同时保留新旧副本或留下 `.incoming-*`、`.removing-*` 目录，先核实任务和文件，再处理残留。不要在其他程序使用副本时移动或清理。
 
+## 控制副本传输
+
+从 rc.14 升级时配套更新 Controller、网页和开发机 CLI，在空闲时重启个人 Runner。无需额外数据库迁移、监控 Agent 升级或目标机常驻服务。用 `labherd transfers --json` 核对 `runner.transfers`。下列 `ID` 为传输任务编号，与资源位置编号和实验编号不同。
+
+```bash
+labherd transfers
+labherd transfers list --watch
+labherd transfers pause ID
+labherd transfers resume ID
+labherd transfers cancel ID
+```
+
+- 列表包含副本操作和代码同步。加 `--json` 获取 `runner` 和 `jobs[]`。持续查看每 5 秒输出一份，Ctrl+C 只结束查看。只有 `resumable=true` 的手动复制或移动可以控制。实验的准备过程用 `labherd status ID --watch`，取回用 `labherd results`。
+- `control` 非空表示请求待确认。暂停保留进度，恢复沿用任务编号并核对原件版本、目标和关联项目。相同请求命中未完成任务时，预览给出 `existing_job_id` 和 `existing_state`，查看或恢复旧任务即可。运行中的传输在目标机接管后不再接受暂停和取消。已发布内容不会因取消而回滚。清理失败时 `cleanup=true`，再次取消可重试清理。
+- 大文件中断后重新核实已有内容再补传。接收、目标接管、校验、落盘和发布是不同阶段。可查 `progress.reused_bytes`、`bytes_per_second`、`bytes`、`total_bytes` 和文件数，速度与剩余时间只针对当前阶段。连接中断或写满后先查看状态，恢复空间或网络后再恢复任务。来源改变或移动清理结果不明确时先用 `storage scan` 盘点。
+- 默认直接在指定磁盘接收，大数据集无需放入内存。大文件通常每 4 MiB 核实一个分块，小文件合并发送。恢复时两端重新读取对应内容，只在网络上补发缺失或损坏的块。若已收齐但查询中断，恢复会先核实目标机的后台任务或已发布副本。
+- 可在手动复制或移动的预览和确认命令中都追加 `--cache tmpfs`。目标内存充足时先接收到私有内存盘，再持久化到指定目录。仍需等待磁盘发布成功。临时数据只在目标机有效，重启后可能需要补传。源码快照使用所选磁盘。监控 Agent 不代用户执行。
+- 实验预览另支持 `--cache memory`。新增的环境或小数据集在内存中完整校验后即可只读挂载，同时后台落盘。已存在的有效副本优先直接复用。空间不足或内存挂载条件不满足时使用选定磁盘。运行时沿用原路径，输出和检查点写入磁盘。若实验结束时提示仍在落盘，稍后重新盘点。该参数与设置算子编译目录的 `--cache-disk` 相互独立。
+- 同一账号一次接收一份新的内存暂存。预估占用超过可用内存的一半、内存盘空间不足或已有另一份输入正在接收时，新任务使用所选磁盘。`/dev/shm` 禁止执行时仍可暂存环境，但从磁盘启动。若实际落盘失败，检查空间、配额和挂载，再恢复副本任务或重新预览实验。
+
+```bash
+labherd storage copy LOCATION --node train --disk /mnt/large --cache tmpfs
+labherd storage copy LOCATION --node train --disk /mnt/large --cache tmpfs --confirm TOKEN
+labherd run demo --node train --gpu 0 --disk /mnt/large --cache memory --dry-run
+labherd run --confirm RUN_ID
+```
+
 ## 运行单卡实验
 
 先按[工作区升级说明](workspace.md#备份和升级)应用至 0006，升级 Controller、网页和发起端 CLI。执行权限默认关闭。启用后，登录同一账号的人可以让个人 Runner 在授权节点的容器里运行程序、读取已挂载的输入和写入自己的实验目录。只在可信内网和个人设备上使用，命令参数会出现在实验记录中，不要放口令或令牌。
@@ -242,7 +269,7 @@ nodes:
 ```
 
 - 默认镜像为 `ubuntu:22.04`。使用 Conda 时，Runner 将环境副本只读挂回原前缀，设置 `CONDA_PREFIX`、程序路径和动态库搜索路径。需要额外激活脚本的项目请在源码里准备启动脚本。未指定环境时，镜像内要有 `python3` 和所需依赖。
-- 每个环境、数据集和附加输入都要有匹配的 `origins`。优先匹配开发机，其他节点仅在没有本机匹配且来源唯一时使用。预览会读取原件和选定盘的候选副本核对内容，大目录即使无需传输也需要时间。匹配则复用，缺少则在确认后复制。即使原件与目标同机也使用托管副本。
+- 每个环境、数据集和附加输入都要有匹配的 `origins`。优先匹配开发机，其他节点仅在没有本机匹配且来源唯一时使用。预览首次读取原件和候选副本核对内容。个人 Runner 为未变化的输入复用内容摘要，每次仍核实完整目录元数据、链接和挂载，重启后重新读取。匹配则复用，缺少则在确认后复制。即使原件与目标同机也使用托管副本。
 - 可在目标的 `image` 同级添加 `libraries`，例如 `libraries: [/opt/cuda/lib64/libcudart.so.12]`。只列出允许容器读取的具体库或工具链目录。库文件按原文件名挂载，目录挂回原路径。目录含 `bin/nvcc` 时会设置 `CUDA_HOME`。仅挂载运行库不足以编译 CUDA 扩展。
 - 验证容器先核对可见的唯一 GPU 和 Python 前缀，安装了 PyTorch 时再执行 CUDA 小样。检测到 `pdvc/ops/setup.py` 时会测试可变形注意力的前向和反向，必要时尝试编译并复测。目标镜像或授权工具链需提供兼容的编译器、头文件及其他构建依赖。错误与检查日志保留在目标机。
 - 其他项目可以在配置的顶层按源码绝对路径指定以下可选命令。命令在容器中运行，每个参数占一项。测试通过时复用已有扩展。编译脚本要向 `LABHERD_BUILD_DIR` 写入产物，再通过测试。缓存按账号、源码、环境、镜像、工具链、算力和检查命令隔离，使用时以只读方式加入 `PYTHONPATH`。

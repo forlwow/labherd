@@ -29,6 +29,7 @@ import {
 } from '../../api/workspace';
 import { useRuns } from '../../api/useRuns';
 import { StoragePanel } from './StoragePanel';
+import { TransfersPanel } from './TransfersPanel';
 import { RunDialog, type RunDialogSelection } from './RunDialog';
 import { RunInspector } from './RunInspector';
 import { RunNotices } from './RunNotices';
@@ -98,6 +99,7 @@ function Projects({
   // Undefined opens recent activity. An empty project filter opens all history.
   const [historyProject, setHistoryProject] = useState<string>();
   const [storageFilter, setStorageFilter] = useState<{ project?: string; asset?: string }>({});
+  const [transferID, setTransferID] = useState<string>();
   const [runDialog, setRunDialog] = useState<RunDialogSelection | null>(null);
   const [preparing, setPreparing] = useState<string | null>(null);
   const [view, setView] = useState('active');
@@ -352,6 +354,7 @@ function Projects({
           onChange={(value) => {
             setTab(value);
             setStorageFilter({});
+            setTransferID(undefined);
             setHistoryProject(undefined);
           }}
           keepMounted={false}
@@ -363,9 +366,10 @@ function Projects({
               <Tabs.Tab value="environments">环境</Tabs.Tab>
               <Tabs.Tab value="datasets">数据集</Tabs.Tab>
               <Tabs.Tab value="storage">存储</Tabs.Tab>
+              <Tabs.Tab value="transfers">传输</Tabs.Tab>
             </Tabs.List>
           )}
-          {!locked && !selected && tab !== 'storage' && tab !== 'runs' && (
+          {!locked && !selected && tab !== 'storage' && tab !== 'runs' && tab !== 'transfers' && (
             <WorkspaceActivity userID={userID} onError={handleRequestError} />
           )}
           <Tabs.Panel value="runs">
@@ -418,6 +422,22 @@ function Projects({
                 userID={userID}
                 projects={projects}
                 initialFilter={storageFilter}
+                onViewTransfer={(id) => {
+                  setTransferID(id);
+                  setTab('transfers');
+                }}
+                onError={handleRequestError}
+              />
+            )}
+          </Tabs.Panel>
+          <Tabs.Panel value="transfers">
+            {!locked && (
+              <TransfersPanel
+                userID={userID}
+                runs={runs}
+                selectedID={transferID}
+                onReset={() => setTransferID(undefined)}
+                onOpen={setRunDialog}
                 onError={handleRequestError}
               />
             )}

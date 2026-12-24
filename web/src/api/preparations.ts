@@ -9,10 +9,12 @@ export const EXTRA_USES = {
   cache: '编译缓存',
 };
 export type ExtraUse = keyof typeof EXTRA_USES;
+export type TransferCache = '' | 'tmpfs' | 'memory';
 export type Target = {
   node_id: string;
   storage: string;
   gpu_uuid: string;
+  cache?: TransferCache;
   paths?: Partial<Record<ExtraUse, string>>;
 };
 export interface Candidate {
@@ -20,26 +22,65 @@ export interface Candidate {
   alias: string;
   storage: { path: string; mount: string; uses?: string[] }[];
 }
+export interface Runner {
+  name: string;
+  storage_ops?: boolean;
+  execution?: boolean;
+  results?: boolean;
+  transfers?: boolean;
+  nodes: Candidate[];
+}
 export type Action = 'check' | 'preview' | 'sync';
+export type TransferAction = 'pause' | 'resume' | 'cancel';
 export interface TransferProgress {
-  stage: 'inspect' | 'transfer' | 'verify' | 'clean' | 'scan' | 'freeze' | 'building' | 'starting';
+  stage:
+    | 'inspect'
+    | 'transfer'
+    | 'verify'
+    | 'clean'
+    | 'scan'
+    | 'freeze'
+    | 'building'
+    | 'starting'
+    | 'receive'
+    | 'received'
+    | 'persist'
+    | 'memory'
+    | 'resume'
+    | 'reuse'
+    | 'publish';
   bytes: number;
   total_bytes: number;
   files: number;
   total_files: number;
+  bytes_per_second?: number;
+  reused_bytes?: number;
 }
+export const JOB_STATES = {
+  queued: '排队中',
+  running: '执行中',
+  paused: '已暂停',
+  canceled: '已取消',
+  done: '已完成',
+  failed: '失败',
+};
 export interface Job {
   progress?: TransferProgress;
   id: string;
   created_at: string;
   confirmable?: boolean;
-  state: 'queued' | 'running' | 'done' | 'failed';
+  state: keyof typeof JOB_STATES;
+  control?: 'pause' | 'cancel';
+  resumable?: boolean;
+  cleanup?: boolean;
+  attempt?: number;
   request: {
     action: Action | Operation | 'scan';
     project_name?: string;
     selected?: string;
+    source_path?: string;
     storage_work?: {
-      from?: { kind: Kind; name: string; node_id: string; mount: string };
+      from?: { kind: Kind; name: string; node_id: string; mount: string; path?: string };
     };
     project_id: string;
     revision: number;
@@ -49,6 +90,7 @@ export interface Job {
   };
   result?: {
     message: string;
+    progress?: TransferProgress;
     storage?: string;
     gpu_uuid?: string;
     gpu_free: boolean;
@@ -67,17 +109,29 @@ export interface Job {
   };
 }
 export interface Overview {
-  runner: { name: string; storage_ops?: boolean; nodes: Candidate[] } | null;
+  runner: Runner | null;
   jobs: Job[];
 }
 
-export function fetchPreparations(userID: string, signal: AbortSignal, latest = false) {
-  const query = latest ? '?latest=1' : '';
+export function fetchPreparations(
+  userID: string,
+  signal: AbortSignal,
+  scope?: 'latest' | 'transfers',
+) {
+  const query = scope ? '?' + scope + '=1' : '';
   return requestJSON<Overview>('/api/v1/workspace/preparations' + query, {
     signal,
     cache: 'no-store',
     headers: { 'X-LabHerd-User': userID },
   });
+}
+export function controlTransfer(userID: string, job: Job, action: TransferAction) {
+  return send<Job>(
+    'jobs/' + encodeURIComponent(job.id) + '/' + action,
+    'POST',
+    { attempt: job.attempt },
+    userID,
+  );
 }
 export function saveTarget(userID: string, p: Project, target: Target) {
   return send<Project>(

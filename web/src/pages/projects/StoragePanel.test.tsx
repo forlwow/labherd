@@ -60,7 +60,7 @@ const view = {
 
 afterEach(() => vi.unstubAllGlobals());
 
-function setup(loseRefresh = false) {
+function setup(loseRefresh = false, transfers = false, existing = false) {
   let removed = false;
   let cleaned = false;
   const submitted: Record<string, unknown>[] = [];
@@ -76,8 +76,29 @@ function setup(loseRefresh = false) {
       });
     if (url.endsWith('/preparations?latest=1'))
       return Response.json({ jobs: [], runner: view.runner });
+    if (url.endsWith('/preparations?transfers=1'))
+      return Response.json({
+        runner: { ...view.runner, transfers },
+        jobs: [
+          {
+            id: 'existing-job',
+            state: 'paused',
+            resumable: true,
+            request: {
+              action: 'copy',
+              storage_work: { from: { ...original, name: dataset.name } },
+              target: { node_id: 'worker', storage: '/dest' },
+            },
+            created_at: '2026-02-20T12:00:00Z',
+          },
+        ],
+      });
     if (url.endsWith('/storage') && options.method !== 'POST')
-      return Response.json(cleaned ? { ...view, locations: [original] } : view);
+      return Response.json({
+        ...view,
+        locations: cleaned ? [original] : view.locations,
+        runner: { ...view.runner, transfers },
+      });
     const body = JSON.parse(String(options.body));
     submitted.push(body);
     if (body.action === 'clean' && body.confirm === 'checked') cleaned = true;
@@ -91,7 +112,15 @@ function setup(loseRefresh = false) {
       });
     }
     return Response.json(
-      body.confirm ? { id: 'job' } : { ...body, projects: refs, from: replica, confirm: 'checked' },
+      body.confirm
+        ? { id: 'job' }
+        : {
+            ...body,
+            projects: refs,
+            from: replica,
+            confirm: 'checked',
+            ...(existing && { existing_job_id: 'existing-job', existing_state: 'paused' }),
+          },
     );
   });
   renderRoute('/projects');
@@ -111,6 +140,7 @@ it('filters locations from a project, keeps originals read-only and previews a m
   await user.click(screen.getByRole('button', { name: '移动' }));
   const modal = within(await screen.findByRole('dialog'));
   expect(modal.queryByText(/ssd/)).toBeNull();
+  expect(modal.queryByLabelText('文件接收方式')).toBeNull();
   await user.selectOptions(
     modal.getByLabelText('目标服务器、挂载点和目录'),
     JSON.stringify(['worker', '/dest']),
@@ -119,6 +149,33 @@ it('filters locations from a project, keeps originals read-only and previews a m
   expect(await modal.findByText(/旧项目（已归档）/)).toBeInTheDocument();
   expect(submitted).toEqual([{ action: 'move', id: 'replica', node_id: 'worker', root: '/dest' }]);
   await user.click(modal.getByText('确认移动'));
+  expect(submitted[1]).toEqual({ ...submitted[0], confirm: 'checked' });
+});
+
+it('previews and confirms the selected memory buffer without offering a training mount for copies', async () => {
+  const { user, submitted } = setup(false, true);
+  await user.click(await screen.findByRole('tab', { name: '存储' }));
+  await user.selectOptions(await screen.findByLabelText('服务器'), 'dev');
+  await user.click(screen.getByRole('button', { name: '复制' }));
+  const modal = within(await screen.findByRole('dialog'));
+  await user.selectOptions(
+    modal.getByLabelText('目标服务器、挂载点和目录'),
+    JSON.stringify(['worker', '/dest']),
+  );
+  const cache = modal.getByLabelText('文件接收方式');
+  expect(cache).toHaveValue('');
+  expect(within(cache).queryByText('优先从内存启动')).toBeNull();
+  await user.selectOptions(cache, 'tmpfs');
+  await user.click(modal.getByText('预览复制'));
+  expect(await modal.findByText(/内存不足时直接用所选磁盘/)).toBeVisible();
+  await user.click(await modal.findByText('确认复制'));
+  expect(submitted[0]).toEqual({
+    action: 'copy',
+    id: 'original',
+    node_id: 'worker',
+    root: '/dest',
+    cache: 'tmpfs',
+  });
   expect(submitted[1]).toEqual({ ...submitted[0], confirm: 'checked' });
 });
 
@@ -132,6 +189,25 @@ it('resets the server filter when the last copy leaves that server', async () =>
   expect(await screen.findByText('只读原件')).toBeInTheDocument();
   expect(screen.getByLabelText('服务器')).toHaveValue('');
   expect(screen.queryByText('暂无匹配资源')).toBeNull();
+});
+
+it('opens the matching paused transfer from a storage preview without creating or resuming anything', async () => {
+  const { user, submitted } = setup(false, true, true);
+  await user.click(await screen.findByRole('tab', { name: '存储' }));
+  await user.selectOptions(await screen.findByLabelText('服务器'), 'dev');
+  await user.click(screen.getByRole('button', { name: '复制' }));
+  const modal = within(await screen.findByRole('dialog'));
+  await user.selectOptions(
+    modal.getByLabelText('目标服务器、挂载点和目录'),
+    JSON.stringify(['worker', '/dest']),
+  );
+  await user.click(modal.getByText('预览复制'));
+  expect(await modal.findByText(/已有相同任务 #existing · 已暂停/)).toBeVisible();
+  expect(modal.queryByText('确认复制')).toBeNull();
+  await user.click(modal.getByText('查看已有任务'));
+  expect(await screen.findByText('查看任务 · #existing')).toBeVisible();
+  expect(screen.getByRole('button', { name: '恢复' })).toBeEnabled();
+  expect(submitted).toHaveLength(1);
 });
 
 it('previews all projects before removing a registration, then refreshes the catalog', async () => {
