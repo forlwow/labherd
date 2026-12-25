@@ -29,6 +29,12 @@ labherd help logs            # 跟随输出或分别读取标准输出和标准�
 labherd help pull            # 核对取回范围、冲突与确认方法
 labherd help-agent           # 给 AI Agent 阅读的操作指南
 labherd help-agent --json    # 给程序解析的命令、选项、示例和退出码
+labherd help-agent run --json  # 只取 run 的说明和相关调用约定
+labherd help-agent guide       # 列出任务教程
+labherd help-agent guide train # 跨机选卡、分盘、传参和确认
+labherd help-agent guide recover --json  # 实验、传输或取回中断后的核实步骤
+labherd help-agent guide pull  # 训练中查看文件、解决冲突并取回
+labherd help-agent template    # 输出可合入训练项目 AGENTS.md 的片段
 labherd nodes --free --json
 labherd doctor --node train --purpose output --need 50G --json
 ```
@@ -40,6 +46,39 @@ labherd doctor --node train --purpose output --need 50G --json
 自动化执行[单卡实验](#运行单卡实验)前，先用 `labherd runs --json` 核对 `runner.execution`。首次调用 `labherd run PROJECT --dry-run --json` 返回预览。只有用户确认了状态为 `ready` 的这份预览，才能用 `labherd run --confirm ID --json` 提交。请求中断或取消后，用 `labherd status ID --json` 核实原实验。查询退出码 0 只代表请求成功，训练成功需核对 `state=succeeded` 和 `exit_code=0`。
 
 查询和诊断时分开捕获标准输出、标准错误和退出码。即使退出码为 1 或 2，仍应读取已有的 JSON 报告。默认只读检查常返回 2，表示有条件尚未验证。先报告缺失的验证项，不要自动追加试写或启动容器。退出码 0 也不能保证有空闲卡，应单独检查 `nodes[].gpus[].load` 或 `reports[].free_gpus`。
+
+### 按需读取帮助
+
+单命令查询保留全量帮助的结构。例如 `labherd help-agent run --json` 只返回 `commands.run` 和相关规则，`--json` 也可放在命令名前。旧 CLI 不支持单项时，可读取全量帮助的同名条目。未知主题或多余参数会报错，不执行示例。帮助在离线环境也能用。
+
+- `fields` 以 JSON 路径说明关键字段，`[]` 表示数组元素。`states` 解释已有状态，列表与单条记录共用状态定义。字段可能省略或为 null，遇到未知状态先核实。列表命令兼有单项操作时按 `output` 区分返回结构，例如 `transfers resume` 直接返回一个任务。
+- `json_mode` 标记输出方式。`object` 为单个对象，`jsonl` 为逐行对象，`jsonl_on_watch` 只在加 `--watch` 时逐行返回，`none` 表示不接受 `--json`。示例中的 `--json` 不能代替预览或授权。
+- `guides` 索引三份教程。指定 `guide 名称` 或 `template` 默认输出 Markdown，加 `--json` 后读取 `markdown` 字段。教程的命令按步骤选用，涉及确认的命令须先核对预览，不要整段执行。
+
+| 要核实的操作 | 应保留的编号 | 查看进度 | 确认或恢复 |
+|---|---|---|---|
+| 实验 | 预览返回的 `id` | `status RUN_ID` | `run --confirm RUN_ID` |
+| 源码同步 | `prepare` 预览返回的 `id` | `jobs` | `prepare PROJECT --sync PREVIEW_ID` |
+| 副本复制或移动 | 提交后的任务 `id` 或预览的 `existing_job_id` | `transfers` | 首次确认在原命令追加 `--confirm TOKEN`，恢复用 `transfers resume JOB_ID` |
+| 取回或清理 | 预览的任务 `id` 和实验 `run_id` | `results RUN_ID` | 原操作加 `--confirm TASK_ID` |
+
+### 为训练项目接入 LabHerd Skill
+
+[独立 Skill](../../skills/labherd/SKILL.md) 可随项目之外的个人工具一起安装。将整个 `skills/labherd` 目录放在运行 AI Agent 的用户目录中。下面在仓库根目录安装到 Codex 的个人目录，遇到已有安装会停止，便于先检查本地修改。
+
+```bash
+(
+  set -eu
+  dest="${CODEX_HOME:-$HOME/.codex}/skills/labherd"
+  mkdir -p "$(dirname "$dest")"
+  mkdir "$dest"
+  cp -R skills/labherd/. "$dest/"
+)
+```
+
+在新会话中可以说“用 LabHerd 找一张至少剩余 20 GiB 的空闲卡，预览 demo 的训练，等我确认”，或用 `$labherd` 显式指定。Skill 允许按任务自动选择，实际操作仍沿用开发机已有的 CLI 登录、Runner 和授权。不需要把账号写进 Skill。仅访问帮助无需 Runner。
+
+如需让没有安装 Skill 的 Agent 也能找到命令，把 [项目模板](../../skills/labherd/assets/agents.md) 或 `labherd help-agent template` 的输出合并到**训练项目**的 `AGENTS.md`，保留原有说明。此命令只写标准输出，不改项目。CLI 与 Skill 共享[跨机训练](../../skills/labherd/references/train.md)、[异常恢复](../../skills/labherd/references/recover.md)和[结果取回](../../skills/labherd/references/pull.md)教程。只需更新使用方的 CLI 和 Skill，无需重启已有服务。
 
 ## 个人配置
 

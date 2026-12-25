@@ -55,7 +55,7 @@ func privateFlags(cmd string, o *privateOptions) *flag.FlagSet {
 		if cmd == "run" || cmd == "rerun" {
 			fs.StringVar(&o.cache, "cache", "", "输入使用 disk（默认）、tmpfs 暂存或 memory 校验后从内存启动，空间不足回退指定盘 `MODE`")
 			fs.BoolVar(&o.hold, "hold", false, "准备时临时占用所选卡显存，GPU 验证前释放")
-			fs.BoolVar(&o.dryRun, "dry-run", false, "仅生成只读预览，不启动或占卡")
+			fs.BoolVar(&o.dryRun, "dry-run", false, "创建实验预览记录，不启动或占卡")
 			if cmd == "run" {
 				fs.StringVar(&o.confirm, "confirm", "", "确认预览并启动实验，沿用预览的全部选项 `ID`")
 			}
