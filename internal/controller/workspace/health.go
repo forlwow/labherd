@@ -30,7 +30,7 @@ func (s *Store) Check(ctx context.Context) string {
 	// as applied. LIMIT 0 checks the projections without reading user records.
 	for _, query := range []string{
 		"SELECT id,username,password_hash,role,disabled,is_admin,updated_at FROM users",
-		"SELECT user_id,node_id,account,ssh_host,revision FROM server_accounts",
+		"SELECT user_id,node_id,account,ssh_host,revision,last_check,checked_at FROM server_accounts",
 		"SELECT id,user_id,token_hash,expires_at,created_at FROM sessions",
 		"SELECT " + projectFields + " FROM projects",
 		"SELECT user_id,report,updated_at FROM storage_reports",

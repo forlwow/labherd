@@ -205,17 +205,7 @@ func (h *handler) manageUsers(w http.ResponseWriter, r *http.Request, u Session)
 func (h *handler) accounts(w http.ResponseWriter, r *http.Request, uid string) {
 	ctx := r.Context()
 	if r.Method == http.MethodGet {
-		rows, err := h.store.db.Query(ctx, `SELECT node_id,account,ssh_host,revision FROM server_accounts WHERE user_id=$1 ORDER BY node_id`, uid)
-		if err != nil {
-			h.unavailable(w, err)
-			return
-		}
-		list, err := pgx.CollectRows(rows, pgx.RowToStructByPos[onboarding.Account])
-		if err != nil {
-			h.unavailable(w, err)
-			return
-		}
-		respond(w, 200, map[string]any{"accounts": list, "user_id": uid})
+		h.listAccounts(w, r, uid)
 		return
 	}
 	var v struct {
@@ -238,7 +228,7 @@ func (h *handler) accounts(w http.ResponseWriter, r *http.Request, uid string) {
 		}
 		_, err = h.store.db.Exec(ctx, `INSERT INTO server_accounts(user_id,node_id,account,ssh_host) VALUES ($1,$2,$3,$4)`, uid, v.NodeID, v.Login, v.Host)
 	default:
-		err = h.store.db.QueryRow(ctx, `UPDATE server_accounts SET account=$4,ssh_host=$5,revision=gen_random_uuid(),updated_at=now()
+		err = h.store.db.QueryRow(ctx, `UPDATE server_accounts SET account=$4,ssh_host=$5,last_check=NULL,checked_at=NULL,revision=gen_random_uuid(),updated_at=now()
  WHERE user_id=$1 AND node_id=$2 AND revision=$3 RETURNING id`, uid, v.NodeID, v.Revision, v.Login, v.Host).Scan(&id)
 	}
 	h.accountResult(w, err, 200)

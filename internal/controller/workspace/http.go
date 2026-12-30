@@ -42,6 +42,7 @@ func Handler(store *Store, log *slog.Logger, nodes *registry.Registry) http.Hand
 	mux.HandleFunc("POST "+Prefix+"password", h.authenticated(h.changePassword))
 	mux.HandleFunc("GET "+Prefix+"accounts", h.personal(h.accounts))
 	mux.HandleFunc("POST "+Prefix+"accounts", h.personal(h.accounts))
+	mux.HandleFunc("POST "+Prefix+"accounts/check", h.personal(h.updateCheck))
 	mux.HandleFunc("GET "+Prefix+"users", h.authenticated(h.manageUsers))
 	mux.HandleFunc("POST "+Prefix+"users", h.authenticated(h.manageUsers))
 	mux.HandleFunc("POST "+Prefix+"logout", h.logout)
@@ -102,6 +103,9 @@ func Handler(store *Store, log *slog.Logger, nodes *registry.Registry) http.Hand
 				return
 			}
 			limit := int64(16 << 10)
+			if r.URL.Path == Prefix+"accounts/check" {
+				limit = 64 << 10
+			}
 			if r.URL.Path == Prefix+"projects" || strings.HasPrefix(r.URL.Path, Prefix+"projects/") || r.URL.Path == Prefix+"runs/preview" {
 				// Project inputs and experimental targets may contain long Unicode paths.
 				limit = 256 << 10
