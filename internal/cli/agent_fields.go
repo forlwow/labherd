@@ -5,6 +5,8 @@ package cli
 func (c *commandHelp) describeOutput(cmd string) {
 	c.JSONMode = "object"
 	switch cmd {
+	case "init":
+		c.Fields = map[string]string{"path": "将创建的个人配置", "user_id": "登录的工作区 ID", "nodes": "按节点列出的 SSH、账号和个人目录", "confirm": "只匹配本次配置的确认摘要", "written": "是否已写入配置", "reports[]": "保存后的只读 doctor 报告"}
 	case "nodes":
 		c.Fields = map[string]string{
 			"nodes[].node_id":                      "监控节点 ID，alias 来自个人配置",

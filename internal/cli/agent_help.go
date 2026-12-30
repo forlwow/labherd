@@ -38,6 +38,7 @@ func callingRules(cmd string) []string {
 	add("", "选项跟在子命令后。stdout 与 stderr 分开，非零退出也检查已有 JSON。字段可能缺失或为 null。写入或控制请求断线后先按原编号核实，勿重复提交。")
 	add("", "帮助、nodes 和 doctor 无需登录。工作区由本人登录。勿索取密码、读取 session.json 或输出密钥和完整配置。")
 	add("", "按 guides 的名称调用 labherd help-agent guide 名称 查看教程。labherd help-agent template 只输出 AGENTS.md 模板。")
+	add("init", "init --dry-run --json 只预览本人映射。默认沿用登录地址，--controller 或 LABHERD_CONTROLLER_URL 必须与会话一致。--config 指定新文件。核对用户、SSH、挂载与目录并获授权后，按原参数换用 --confirm TOKEN，新建配置并只读检查。不会代为创建系统账号或安装密钥。")
 	add("nodes doctor login runner", "Controller 依次取 --controller、LABHERD_CONTROLLER_URL、配置文件、http://127.0.0.1:8080。配置依次取 --config、LABHERD_CONFIG、$XDG_CONFIG_HOME/labherd/config.yaml（默认 ~/.config/labherd/config.yaml）。")
 	add("nodes doctor target prepare run rerun", "用 nodes --json 查 GPU。仅 load=free 视为空闲，按 UUID 复查，不预留 GPU 或磁盘。容量按 1024 进位，20G 即 20 GiB。仅访问已授权目标，勿从监控地址推断 SSH 目标。")
 	add("doctor", "--node NAME 用个人配置的 alias 或 node_id，与 --all 二选一。--storage 仅配合 --node。逐项检查 result.status 和 probe.storage，recommended_path 仅供参考，勿合计不同盘的空间。")

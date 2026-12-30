@@ -13,6 +13,7 @@ const overview = `LabHerd · 个人 CLI
 
 用法  labherd <命令> [选项]
 
+  init          导入本人网页服务器账号，确认后新建配置并只读检查
   nodes         查看节点、GPU 和磁盘余量，只访问 Controller
   doctor        用个人 SSH 或本机配置检查执行条件，默认只读
   login/logout  登录或退出个人工作区，密码从终端或标准输入读取
@@ -45,6 +46,8 @@ const overview = `LabHerd · 个人 CLI
 
 快速开始
   labherd nodes --free
+  labherd login --controller URL --user NAME
+  labherd init                           逐台核对网页登记并新建个人配置
   labherd nodes --model 4090 --min-vram 20G --json
   labherd doctor --node NAME --purpose output --need 50G
   labherd help doctor
@@ -150,6 +153,8 @@ func describe(cmd string) commandHelp {
 		switch f.Name {
 		case "confirm":
 			switch cmd {
+			case "init":
+				option.Effect = "write_config_and_probe"
 			case "run":
 				option.Effect = "launch_experiment"
 			case "pull":
@@ -208,6 +213,10 @@ func privateDescription(cmd string) commandHelp {
 	c.Usage = "labherd " + cmd + " [选项]"
 	c.Example = []string{"labherd", cmd}
 	switch cmd {
+	case "init":
+		c.Description = "先在网页登记服务器账号，再用 login 登录。终端逐台确认导入和挂载目录，非交互默认只预览。保存后自动只读检查 SSH 和目录，不覆盖旧配置。"
+		c.Example = append(c.Example, "--dry-run", "--storage", "gpu-01=/data:/data/alice/labherd", "--json")
+		c.Output = "核对 nodes、path 和 user_id 后，用相同选项将 --dry-run 换成 --confirm TOKEN。written=true 表示已创建，检查不通过也保留配置。"
 	case "login":
 		c.Description = "登录与网页相同的个人工作区，请本人从终端输入密码。"
 		c.Example = append(c.Example, "--user", "NAME")

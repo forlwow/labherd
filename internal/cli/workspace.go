@@ -52,17 +52,28 @@ func newWorkspaceClient(addr string, login bool) (*workspaceClient, error) {
 	if login {
 		return c, nil
 	}
-	info, err := os.Lstat(c.path)
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 || info.Size() > 8192 {
-		return nil, errors.New("请先运行 labherd login，确认 session.json 仅本人可读")
+	saved, err := readCredential(c.path)
+	if err != nil {
+		return nil, err
 	}
-	data, err := os.ReadFile(filepath.Clean(c.path))
-	var saved credential
-	if err != nil || json.Unmarshal(data, &saved) != nil || saved.User == "" || len(saved.Token) != 43 || saved.Controller != c.Controller {
-		return nil, errors.New("会话无效或 Controller 已变化，请重新登录")
+	if saved.Controller != c.Controller {
+		return nil, errors.New("工作区地址已变化，请重新登录")
 	}
 	c.credential = saved
 	return c, nil
+}
+
+func readCredential(path string) (credential, error) {
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 || info.Size() > 8192 {
+		return credential{}, errors.New("请先运行 labherd login，确认 session.json 仅本人可读")
+	}
+	data, err := os.ReadFile(filepath.Clean(path))
+	var saved credential
+	if err != nil || json.Unmarshal(data, &saved) != nil || saved.User == "" || len(saved.Token) != 43 {
+		return credential{}, errors.New("会话无效，请重新登录")
+	}
+	return saved, nil
 }
 
 func (c *workspaceClient) request(ctx context.Context, method, path string, input, output any) error {
@@ -143,7 +154,7 @@ func (c *workspaceClient) persist() error {
 	return os.Rename(f.Name(), c.path)
 }
 
-func (c *workspaceClient) login(ctx context.Context, name string, stderr io.Writer) error {
+func (c *workspaceClient) login(ctx context.Context, name, expected string, stderr io.Writer) error {
 	if name == "" {
 		return errors.New("请指定网页用户名，例如 labherd login --user researcher")
 	}
@@ -168,7 +179,9 @@ func (c *workspaceClient) login(ctx context.Context, name string, stderr io.Writ
 		return errors.New("invalid login response")
 	}
 	c.User = reply.User.ID
-	if reply.User.Role != "user" {
+	if expected != "" && c.User != expected {
+		err = errors.New("账号与已绑定的个人配置不符，保留原会话")
+	} else if reply.User.Role != "user" {
 		err = errors.New("当前账号仅可查看监控")
 	} else {
 		err = c.persist()

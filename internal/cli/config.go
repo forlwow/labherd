@@ -21,6 +21,7 @@ type runCommands struct {
 }
 
 type config struct {
+	WorkspaceID string `yaml:"workspace_id,omitempty"`
 	digests     *digestCache
 	transfers   bool                   // Negotiated with the Controller at Runner registration.
 	pullRate    uint64                 // Per-transfer bytes/sec, set only by the local Runner.

@@ -15,6 +15,9 @@ const (
 
 func (c config) identity() principal {
 	if c.User == nil {
+		if c.WorkspaceID != "" {
+			return principal{ID: c.WorkspaceID, Role: roleUser}
+		}
 		// 旧配置只在当前人的配置范围内使用。不能把这个占位值当作全局用户 ID。
 		return principal{ID: "personal", Role: roleUser}
 	}

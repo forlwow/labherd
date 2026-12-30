@@ -80,6 +80,25 @@ type report struct {
 var ErrUnverified = errors.New("部分条件未验证，详见报告")
 
 func doctor(ctx context.Context, w io.Writer, cfg config, o options, nodes []node, fetchErr error, policy policies) error {
+	reports, err := diagnoseAll(ctx, cfg, o, nodes, fetchErr, policy)
+	if reports == nil {
+		return err
+	}
+	if o.json {
+		if err := json.NewEncoder(w).Encode(map[string][]report{"reports": reports}); err != nil {
+			return err
+		}
+	} else {
+		for _, r := range reports {
+			if _, err := io.WriteString(w, r.text()); err != nil {
+				return err
+			}
+		}
+	}
+	return err
+}
+
+func diagnoseAll(ctx context.Context, cfg config, o options, nodes []node, fetchErr error, policy policies) ([]report, error) {
 	var reports []report
 	failed, incomplete := false, false
 	for _, alias := range slices.Sorted(maps.Keys(cfg.Nodes)) {
@@ -88,7 +107,7 @@ func doctor(ctx context.Context, w io.Writer, cfg config, o options, nodes []nod
 			continue
 		}
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return nil, ctx.Err()
 		}
 		r := report{Alias: alias, ID: t.ID, User: cfg.identity(), Free: []int{}, Purpose: o.purpose}
 		if selected, err := policy.prepare(ctx, r.User, t, o); err != nil {
@@ -104,26 +123,15 @@ func doctor(ctx context.Context, w io.Writer, cfg config, o options, nodes []nod
 		incomplete = incomplete || r.Result.Status == "unknown"
 	}
 	if len(reports) == 0 {
-		return errors.New("no matching personal target, check --config and --node (no automatic SSH from API addresses)")
-	}
-	if o.json {
-		if err := json.NewEncoder(w).Encode(map[string][]report{"reports": reports}); err != nil {
-			return err
-		}
-	} else {
-		for _, r := range reports {
-			if _, err := io.WriteString(w, r.text()); err != nil {
-				return err
-			}
-		}
+		return nil, errors.New("no matching personal target, check --config and --node (no automatic SSH from API addresses)")
 	}
 	if failed {
-		return errors.New("部分节点检查失败，详见报告")
+		return reports, errors.New("部分节点检查失败，详见报告")
 	}
 	if incomplete {
-		return ErrUnverified
+		return reports, ErrUnverified
 	}
-	return nil
+	return reports, nil
 }
 
 func (r *report) diagnose(ctx context.Context, t target, o options, nodes []node, fetchErr error) {

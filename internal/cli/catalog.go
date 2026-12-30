@@ -15,7 +15,7 @@ import (
 	"github.com/forlwow/labherd/internal/runner"
 )
 
-var workspaceCommands = []string{"login", "logout", "projects", "envs", "datasets", "runner", "prepare", "jobs", "transfers", "target", "storage", "run", "runs", "status", "cancel", "logs", "files", "stat", "head", "cat", "tail", "pull", "clean", "results", "notifications", "annotate", "rerun"}
+var workspaceCommands = []string{"init", "login", "logout", "projects", "envs", "datasets", "runner", "prepare", "jobs", "transfers", "target", "storage", "run", "runs", "status", "cancel", "logs", "files", "stat", "head", "cat", "tail", "pull", "clean", "results", "notifications", "annotate", "rerun"}
 
 type privateOptions struct {
 	resultOptions
@@ -37,6 +37,12 @@ func privateFlags(cmd string, o *privateOptions) *flag.FlagSet {
 	}
 	resultFlags(fs, cmd, o)
 	switch cmd {
+	case "init":
+		fs.StringVar(&o.confirm, "confirm", "", "按核对过的预览摘要 `TOKEN` 新建配置并只读检查")
+		fs.BoolVar(&o.dryRun, "dry-run", false, "只预览，不连 SSH、不写文件")
+		fs.Func("storage", "个人目录 `NODE=MOUNT:PATH`，可重复", func(v string) error { o.inputs = append(o.inputs, v); return nil })
+		fs.Func("node", "选择已登记的节点 `ID`，可重复，默认全部", func(v string) error { o.sources = append(o.sources, v); return nil })
+		fs.StringVar(&o.node, "local", "", "指定开发机本机对应的节点 `ID`")
 	case "login":
 		fs.StringVar(&o.user, "user", "", "网页用户名 `NAME`，密码从终端或标准输入读取")
 	case "runner":
@@ -134,7 +140,7 @@ func privateRun(ctx context.Context, cmd string, args []string, out, stderr io.W
 	pos = append(pos, fs.Args()...)
 	var empty string
 	fs.Visit(func(f *flag.Flag) {
-		if (f.Name == "node" || f.Name == "gpu" || f.Name == "disk" || f.Name == "sync" || f.Name == "confirm" || f.Name == "cache") && f.Value.String() == "" {
+		if ((f.Name == "node" && cmd != "init") || f.Name == "local" || f.Name == "gpu" || f.Name == "disk" || f.Name == "sync" || f.Name == "confirm" || f.Name == "cache") && f.Value.String() == "" {
 			empty = f.Name
 		}
 	})
@@ -153,6 +159,12 @@ func privateRun(ctx context.Context, cmd string, args []string, out, stderr io.W
 	if len(pos) > 0 && slices.Contains([]string{"login", "logout", "jobs", "runner", "runs"}, cmd) {
 		return fmt.Errorf("unexpected argument %q", pos[0])
 	}
+	if cmd == "init" {
+		if len(pos) > 0 || o.dryRun && o.confirm != "" {
+			return errors.New("请使用 labherd help init 查看用法")
+		}
+		return initialize(ctx, o, out, stderr)
+	}
 	cfg, err := readConfig(o.config)
 	if err != nil {
 		return err
@@ -164,10 +176,13 @@ func privateRun(ctx context.Context, cmd string, args []string, out, stderr io.W
 	if err != nil {
 		return err
 	}
+	if cfg.WorkspaceID != "" && cmd != "login" && cmd != "logout" && cfg.WorkspaceID != c.User {
+		return errors.New("配置属于其他工作区，请切换配置或重新登录")
+	}
 	var value any
 	switch cmd {
 	case "login":
-		err = c.login(ctx, o.user, stderr)
+		err = c.login(ctx, o.user, cfg.WorkspaceID, stderr)
 		value = map[string]string{"user": o.user, "message": "已登录"}
 	case "logout":
 		err = c.request(ctx, "POST", "logout", struct{}{}, nil)
