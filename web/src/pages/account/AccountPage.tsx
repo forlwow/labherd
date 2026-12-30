@@ -26,6 +26,8 @@ import { useNodeList } from '../../api/useNodeList';
 import type { SessionState } from '../../api/useSession';
 import { send, workspaceError, type Account } from '../../api/workspace';
 
+import { AccountCheck } from './AccountCheck';
+
 type Actions = { user: Account; onDenied: () => void };
 type Submit = (fields: FormData) => Promise<void>;
 
@@ -98,6 +100,7 @@ function Servers({ user, onDenied }: Actions) {
   const accounts = useQuery({
     queryKey: ['accounts', user.id],
     queryFn: ({ signal }) => fetchAccounts(user.id, signal),
+    refetchInterval: 5000,
     retry: false,
     gcTime: 0,
   });
@@ -142,10 +145,33 @@ function Servers({ user, onDenied }: Actions) {
   }
   return (
     <Stack>
-      <Text size="sm" c="dimmed">
-        每台服务器可用不同的 Linux
-        用户名。这里只登记已有账号，不创建系统用户，也不保存服务器密码或密钥。
-      </Text>
+      <Card withBorder padding="md">
+        <Stack gap="xs">
+          <Group justify="space-between">
+            <Text fw={600}>在开发机初始化 CLI</Text>
+            <Badge tt="none" variant="light" color={accounts.data.runner_online ? 'teal' : 'gray'}>
+              个人 Runner{' '}
+              {accounts.data.runner_online === undefined
+                ? '状态未知'
+                : accounts.data.runner_online
+                  ? '在线'
+                  : '离线'}
+            </Badge>
+          </Group>
+          <Text size="sm">
+            先在下方登记各节点已有的 Linux 账号，用户名可以不同。然后在开发机运行
+          </Text>
+          <Code block>{'labherd init --controller ' + window.location.origin}</Code>
+          <Text size="xs" c="dimmed">
+            用 {user.username} 登录，逐台核对 SSH 和个人目录。安装公钥、临时试写和启动 Runner
+            都由本人确认。网页不接收服务器密码或密钥。
+          </Text>
+          <Text size="xs" c="dimmed">
+            每 5 秒刷新。下方是最近一次 init 的检查摘要，权限变化后请重新运行。原配置会保留，可用
+            --config 指定新文件。
+          </Text>
+        </Stack>
+      </Card>
       {notice && (
         <Alert color="teal" withCloseButton onClose={() => setNotice('')}>
           {notice}
@@ -191,6 +217,7 @@ function Servers({ user, onDenied }: Actions) {
               >
                 {item ? item.account + '@' + item.ssh_host : '未登记'}
               </Text>
+              {item && <AccountCheck latest={accounts.data.checks?.[id]} />}
               <Group justify="end" gap="xs" mt="auto">
                 {item && (
                   <Button
@@ -219,23 +246,6 @@ function Servers({ user, onDenied }: Actions) {
           );
         })}
       </SimpleGrid>
-      <Card withBorder>
-        <Stack gap="xs">
-          <Text fw={600}>在开发机初始化 CLI</Text>
-          <Text size="sm">
-            先核对 SSH 主机指纹并配置免密登录。用本人账号执行以下命令，在终端选择服务器和个人目录。
-          </Text>
-          <Code block>
-            {[
-              'labherd login --controller ' + window.location.origin + ' --user ' + user.username,
-              'labherd init --controller ' + window.location.origin,
-            ].join('\n')}
-          </Code>
-          <Text size="xs" c="dimmed">
-            已有配置可用 init --config 指定新文件，核对后手动合并。只有本机确认后才会发起只读检查。
-          </Text>
-        </Stack>
-      </Card>
       <Modal
         centered
         opened={!!dialog}

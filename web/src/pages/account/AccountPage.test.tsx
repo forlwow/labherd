@@ -112,3 +112,44 @@ it('permits a viewer to change their password without opening private resources'
   await waitFor(() => expect(screen.getByText(/密码已更新/)).toBeInTheDocument());
   expect(calls.every((c) => c.endsWith('/session') || c.endsWith('/password'))).toBe(true);
 });
+
+it('separates live Runner state from the last CLI checks and distinguishes access from writes', async () => {
+  vi.stubGlobal('fetch', async (url: string) => {
+    if (url.endsWith('/session')) return Response.json({ enabled: true, user: person });
+    if (url.endsWith('/nodes')) return Response.json({ nodes: [makeNode()] });
+    return Response.json({
+      accounts: [{ node_id: 'gpu-01', account: 'alice2', ssh_host: 'train', revision: 'v1' }],
+      runner_online: true,
+      checks: {
+        'gpu-01': {
+          checked_at: '2026-01-02T03:04:05Z',
+          check: {
+            local: false,
+            connection: 'pass',
+            gpu: 'pass',
+            docker: 'fail',
+            rsync: 'unknown',
+            disks: [
+              { mount: '/data1', status: 'access' },
+              { mount: '/data2', status: 'pass' },
+              { mount: '/data3', status: 'fail', code: 'permission_denied' },
+            ],
+          },
+        },
+      },
+    });
+  });
+  renderRoute('/account');
+  expect(await screen.findByText('个人 Runner 在线')).toBeInTheDocument();
+  for (const text of [
+    'SSH 免密 通过',
+    'Docker 失败',
+    '权限通过 · 未试写',
+    '试写通过',
+    '无写入权限',
+    '/data3',
+  ])
+    expect(screen.getByText(text)).toBeInTheDocument();
+  expect(screen.getByText(/labherd init --controller/)).toHaveTextContent(window.location.origin);
+  expect(screen.queryByText(/labherd login/)).toBeNull();
+});

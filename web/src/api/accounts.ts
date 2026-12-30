@@ -11,8 +11,25 @@ export interface Member extends Pick<Account, 'username' | 'role' | 'admin' | 'i
   disabled: boolean;
 }
 
+type CheckStatus = 'pass' | 'fail' | 'unknown';
+export interface LatestCheck {
+  checked_at: string;
+  check: {
+    local: boolean;
+    connection: CheckStatus;
+    gpu: CheckStatus;
+    docker: CheckStatus;
+    rsync: CheckStatus;
+    disks: { mount: string; status: CheckStatus | 'access'; code?: string }[];
+  };
+}
+
 export function fetchAccounts(userID: string, signal: AbortSignal) {
-  return requestJSON<{ accounts: ServerAccount[] }>('/api/v1/workspace/accounts', {
+  return requestJSON<{
+    accounts: ServerAccount[];
+    checks?: Record<string, LatestCheck>;
+    runner_online?: boolean;
+  }>('/api/v1/workspace/accounts', {
     signal,
     cache: 'no-store',
     headers: { 'X-LabHerd-User': userID },
