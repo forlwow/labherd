@@ -82,17 +82,19 @@ labherd doctor --node train --purpose output --need 50G --json
 
 ## 从网页初始化个人配置
 
-在网页[注册并登记服务器账号](workspace.md#注册和登记服务器)。每个人用自己的 Linux 账号运行 CLI。先配置好 SSH 密钥和主机指纹，确认可用个人身份免密登录。管理员可以[统一安装程序](../operations/deploy.md#为多人安装-cli)。在开发机上将地址、用户和示例路径换成自己的值。
+在网页[注册并登记服务器账号](workspace.md#注册和登记服务器)。管理员可以[统一安装程序](../operations/deploy.md#为多人安装-cli)。每个人在开发机自己的 Linux 账号下运行以下命令，将地址换成实际网页地址。
 
 ```bash
-labherd login --controller http://controller:8080 --user researcher
-labherd init
-labherd doctor --all
+labherd init --controller http://controller:8080
 ```
 
-`init` 默认使用本次登录的地址，显式提供的 `--controller` 或 `LABHERD_CONTROLLER_URL` 必须与会话一致。终端逐台询问是否导入，按监控中有效的挂载点填写个人目录，留空可跳过。默认通过 SSH 访问，只有指定 `--local gpu-01` 才会把该节点当作本机。最终确认后新建权限为 `0600` 的配置，再只读检查账号、设备、工具和目录。不会试写、启动容器或自动启动 Runner。检查结果为 `unknown` 表示仍有条件未验证，检查失败也会保留已写文件。请修正后用 `doctor` 复查。
+1. **登录工作区**。CLI 优先复用该地址的有效会话。首次使用或会话失效时输入网页用户名和密码。网页与 CLI 各自登录，使用同一工作区。内网 HTTP 未加密，请使用独立口令。
+2. **核对节点**。逐台确认 Linux 用户名、SSH 目标和各挂载点下的个人目录，留空跳过目录。只有 `--local gpu-01` 指定的节点使用本机身份。确认后创建权限为 `0600` 的配置，后续某一步失败仍会保留。
+3. **配置免密**。先尝试已有 SSH 公钥。首次连接时向管理员核实 OpenSSH 显示的指纹。指纹变更时停止安装。认证失败可选择用 `ssh-keygen` 生成无口令 Ed25519 专用密钥，由 `ssh-copy-id` 追加公钥。只在 OpenSSH 提示时输入服务器密码。私钥位于本人开发机 `~/.ssh/labherd/`，按工作区、节点和 SSH 目标隔离。配置中的 `labherd_key: true` 允许 CLI 和 Runner 复用对应密钥，不改写 SSH 配置。撤销时需在目标账号的 `authorized_keys` 中移除相应公钥。
+4. **检查权限**。核对账号、GPU 序号与 UUID、Docker 访问、rsync、挂载点及空间。默认检查目录权限，确认试写或显式传入 `--write-test` 后才在核实身份的目标目录临时写入 4 KiB、同步、改名、读回并清理。不会启动容器。自测容器 GPU 请另用 `doctor --gpu-test IMAGE`。每台机器的状态与挂载点同步到本人网页，原始诊断留在终端。
+5. **选择启动 Runner**。已有实例在线会跳过。启动后在前台等待，Ctrl+C 停止。留空源码目录只处理检查和存储，填写项目绝对路径可准备代码，执行实验与访问结果还需单独确认。启动不提交训练。再次运行 `labherd init` 可使用已绑定且与网页一致的配置复查和恢复，原文件保持不变。
 
-非交互调用默认只预览，不写配置或连接 SSH。可重复指定 `--node` 和 `--storage`，不指定节点时预览本人全部登记。检查返回的用户、SSH 目标、挂载点、目录和写入路径，再用同一组选项与返回的 `confirm` 摘要确认。任何配置内容变化都需要重新预览。
+非交互、`--json` 或 `--dry-run` 需本人先用 `labherd login --controller URL --user NAME` 登录。默认只预览，不写配置或连接 SSH。确认后新建配置、检查并同步，不安装密钥或启动 Runner。检查 `written`、`reports` 和逐节点的 `synced`，同步失败时在终端复查。试写选项必须同时出现在预览和确认中。可重复指定 `--node` 和 `--storage`，不指定节点时预览本人全部登记。检查返回的用户、SSH 目标、挂载点、目录和写入路径，再用同一组选项与返回的 `confirm` 摘要确认。任何配置内容变化都需要重新预览。
 
 ```bash
 labherd init --node gpu-01 --storage gpu-01=/data:/data/researcher --dry-run --json
@@ -305,7 +307,7 @@ labherd run --confirm RUN_ID
 
 ## 运行单卡实验
 
-先按[工作区升级说明](workspace.md#备份和升级)应用至 0007，升级 Controller、网页和发起端 CLI。执行权限默认关闭。启用后，登录同一账号的人可以让个人 Runner 在授权节点的容器里运行程序、读取已挂载的输入和写入自己的实验目录。只在可信内网和个人设备上使用，命令参数会出现在实验记录中，不要放口令或令牌。
+先按[工作区升级说明](workspace.md#备份和升级)应用至 0008，升级 Controller、网页和发起端 CLI。执行权限默认关闭。启用后，登录同一账号的人可以让个人 Runner 在授权节点的容器里运行程序、读取已挂载的输入和写入自己的实验目录。只在可信内网和个人设备上使用，命令参数会出现在实验记录中，不要放口令或令牌。
 
 ### 配置运行环境
 

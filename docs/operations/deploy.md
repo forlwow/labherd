@@ -231,7 +231,9 @@ ansible gpu_nodes -b -m shell -a "systemctl disable --now labherd-agent; \
 
 ## 为多人安装 CLI
 
-只需在用户发起任务的 Linux 开发机安装。如果多台服务器都作为开发机，可逐台安装同一版本。在仓库根目录使用已核验的发布包二进制，也可用本地构建的 `bin/labherd` 作为脚本参数。
+开发机需有 OpenSSH 客户端和 rsync。向导可选的公钥安装步骤依赖 `ssh-keygen` 和 `ssh-copy-id`。Ubuntu 可执行 `sudo apt install openssh-client rsync`。目标机需要已有个人账号、SSH 服务、Python 3 和 rsync。
+
+只需在用户发起任务的 Linux 开发机安装 CLI。如果多台服务器都作为开发机，可逐台安装同一版本。在仓库根目录使用已核验的发布包二进制，也可用本地构建的 `bin/labherd` 作为脚本参数。
 
 ```bash
 sudo ./deploy/install-cli.sh /path/to/labherd-linux-amd64

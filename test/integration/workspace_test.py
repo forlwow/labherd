@@ -3,6 +3,8 @@
 import base64
 import json
 import os
+import pwd
+import select
 import secrets
 import shlex
 import shutil
@@ -113,7 +115,7 @@ class WorkspaceTest(unittest.TestCase):
         self.stack = monitoring.DiskFullTest()
         self.addCleanup(self.stack.doCleanups)
         self.smi = "/bin/false"
-        if self._testMethodName in ("test_runner", "test_runs", "test_two_users", "test_init", "test_execution", "test_results", "test_transfers"):
+        if self._testMethodName in ("test_runner", "test_runs", "test_two_users", "test_init", "test_init_wizard", "test_execution", "test_results", "test_transfers"):
             tmp = tempfile.TemporaryDirectory()
             self.addCleanup(tmp.cleanup)
             self.smi = Path(tmp.name) / "nvidia-smi"
@@ -172,18 +174,35 @@ esac
         self.assertEqual(self.api("accounts", user=b)["accounts"], [])
         self.api("accounts", data=dict(row, account="bob2"), user=b)
         old = self.api("accounts", user=a)["accounts"][0]
+        report = dict(local=False, connection="pass", gpu="pass", docker="unknown", rsync="pass",
+                      disks=[dict(mount="/data", status="access")])
+        update = dict(node_id="check", revision=old["revision"], check=report)
+        self.api("accounts/check", 401, update)
+        self.api("accounts/check", 409, update, b)
+        for invalid in [dict(stderr="secret"), dict(gpu="ok"), dict(connection="fail"),
+                        dict(disks=[dict(mount="/data", status="fail", code="private")])]:
+            self.api("accounts/check", 400, dict(update, check={**report, **invalid}), a)
+        self.api("accounts/check", data=update, user=a)
+        latest = self.api("accounts", user=a)["checks"]["check"]
+        self.assertEqual(latest["check"], report)
+        self.assertTrue(latest["checked_at"])
+        self.assertEqual(self.api("accounts", user=b)["checks"], {})
         self.api("accounts", 409, dict(old, remove=True), b)
         self.api("accounts", 409, dict(old, ssh_host="other"), b)
         self.sql("""CREATE FUNCTION full_disk() RETURNS trigger LANGUAGE plpgsql AS $$
                     BEGIN RAISE EXCEPTION 'disk full' USING ERRCODE = '53100'; END; $$;
                     CREATE TRIGGER disk BEFORE INSERT OR UPDATE ON server_accounts
                     FOR EACH ROW EXECUTE FUNCTION full_disk();""")
+        self.api("accounts/check", 503, update, a)
+        self.assertEqual(self.api("accounts", user=a)["checks"]["check"], latest)
         self.api("accounts", 503, dict(old, account="alice3"), a)
         self.health("write_failed")
         self.assertEqual(self.api("accounts", user=a)["accounts"], [old])
         self.stack.wait_for("/api/v1/nodes/check")
         self.sql("DROP TRIGGER disk ON server_accounts")
         self.api("accounts", data=dict(old, account="alice3"), user=a)
+        self.api("accounts/check", 409, update, a)
+        self.assertEqual(self.api("accounts", user=a)["checks"], {})
         self.api("accounts", 409, dict(old, remove=True), a)
         self.assertEqual(self.api("accounts", user=b)["accounts"][0]["account"], "bob2")
         current = self.api("accounts", user=a)["accounts"][0]
@@ -197,6 +216,8 @@ esac
         a = self.api("login", data=dict(alice, password="new"))
         self.assertEqual(a[1], self.api("accounts", user=a)["user_id"])
         self.health("ready")
+        self.sql((monitoring.BIN.parent / "migrations/0008_account_checks.down.sql").read_text())
+        self.health("migration_required")
         self.sql((monitoring.BIN.parent / "migrations/0007_accounts.down.sql").read_text())
         self.health("migration_required")
         self.admin("migrate")
@@ -271,12 +292,101 @@ esac
             self.assertFalse(cfg.exists())
             result = cli(name, *args, "--confirm", plan["confirm"])
             self.assertTrue(result["written"])
+            self.assertEqual(result["synced"], {"check": True})
             self.assertIn(target, (home / "probe").read_text())
             self.assertEqual(cfg.stat().st_mode & 0o777, 0o600)
             self.assertNotIn(password, cfg.read_text())
             self.assertEqual(cli(name, "projects", "show", "trial")["source_path"], "/" + name)
         cli("alice", "login", "--user", "bob", stdin=people["bob"][1], success=False)
         self.assertEqual(cli("alice", "projects", "show", "trial")["source_path"], "/alice")
+
+    def test_init_wizard(self):
+        """A real terminal logs in, checks local permissions and opts into a foreground Runner."""
+        self.admin("migrate")
+        self.stack.wait_for("/api/v1/nodes/check")
+        creds = dict(username="alice", password=secrets.token_hex(10))
+        self.api("register", 201, creds)
+        web = self.api("login", data=creds)
+        self.api("accounts", data=dict(node_id="check", account=pwd.getpwuid(os.getuid()).pw_name,
+                                       ssh_host="test"), user=web)
+        home = self.smi.parent
+        source = home / "code"
+        source.mkdir()
+        (home / "rsync").symlink_to("/bin/true")
+        (home / "docker").write_text("#!/bin/sh\necho 25.0.0\n")
+        (home / "docker").chmod(0o700)
+        env = dict(os.environ, HOME=str(home), XDG_CONFIG_HOME=str(home), LABHERD_CONFIG="",
+                   LABHERD_CONTROLLER_URL="", PATH=str(home) + os.pathsep + os.environ["PATH"])
+        with monitoring.HTTP.open(self.stack.url + "/api/v1/nodes/check", timeout=5) as response:
+            mounts = [d["mount_point"] for d in json.load(response)["host"]["disks"] or []]
+        disk = home / "personal"
+        mount = subprocess.check_output(["findmnt", "-T", str(home), "-no", "TARGET"], text=True).strip()
+        args = ["--storage", f"check={mount}:{disk}"] if mount in mounts else []
+
+        def wizard(*flags):
+            master, slave = os.openpty()
+            self.addCleanup(os.close, master)
+            with os.fdopen(slave, "rb") as tty:
+                proc = subprocess.Popen([monitoring.BIN / "labherd", "init", *flags], env=env,
+                                        stdin=tty, stdout=tty, stderr=tty)
+            self.addCleanup(monitoring.stop, proc)
+            buf = bytearray()
+
+            def answer(prompt, value=None):
+                deadline = time.monotonic() + 12
+                while prompt.encode() not in buf:
+                    if time.monotonic() > deadline or proc.poll() is not None:
+                        self.fail("missing terminal prompt " + prompt)
+                    if select.select([master], [], [], 0.1)[0]:
+                        try:
+                            buf.extend(os.read(master, 4096))
+                        except OSError:
+                            self.fail("terminal closed before " + prompt)
+                self.assertNotIn(creds["password"].encode(), buf)
+                del buf[:buf.index(prompt.encode()) + len(prompt.encode())]
+                if value is not None:
+                    os.write(master, (value + "\n").encode())
+            return proc, answer
+
+        proc, answer = wizard("--controller", self.stack.url, "--local", "check", *args)
+        answer("网页用户名", "alice")
+        answer("工作区密码")
+        time.sleep(0.05)
+        answer("输入隐藏", creds["password"])
+        answer("导入此节点", "y")
+        if not args:
+            for _ in mounts:
+                answer("回车跳过", "")
+        answer("确认新建", "y")
+        if args:
+            answer("临时写入", "y")
+        answer("现在启动个人前台 Runner", "y")
+        answer("授权源码目录", str(source))
+        answer("授权源码目录", "")
+        answer("授权在这些源码目录", "n")
+        answer("Runner 已上线")
+        page = self.api("accounts", user=web)
+        self.assertTrue(page["runner_online"])
+        report = page["checks"]["check"]["check"]
+        self.assertTrue(report["local"])
+        self.assertEqual(report["gpu"], "pass")
+        if args:
+            self.assertEqual(report["disks"], [dict(mount=mount, status="pass")])
+            self.assertFalse(disk.exists())
+        config = home / "labherd/config.yaml"
+        original = config.read_bytes()
+        again, answer = wizard()
+        answer("确认使用已有配置", "y")
+        if args:
+            answer("临时写入", "")
+        answer("本人 Runner 已在线")
+        self.assertEqual(again.wait(timeout=5), 0)
+        self.assertEqual(config.read_bytes(), original)
+        if args:
+            check = self.api("accounts", user=web)["checks"]["check"]["check"]
+            self.assertEqual(check["disks"], [dict(mount=mount, status="access")])
+        monitoring.stop(proc)
+        self.assertFalse(self.api("accounts", user=web)["runner_online"])
 
     def test_admin(self):
         self.admin("migrate")
