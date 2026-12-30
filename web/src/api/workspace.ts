@@ -5,6 +5,7 @@ export interface Account {
   id: string;
   username: string;
   role: 'user' | 'viewer';
+  admin?: boolean;
   expires_at: string | null;
 }
 
