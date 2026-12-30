@@ -80,6 +80,27 @@ labherd doctor --node train --purpose output --need 50G --json
 
 如需让没有安装 Skill 的 Agent 也能找到命令，把 [项目模板](../../skills/labherd/assets/agents.md) 或 `labherd help-agent template` 的输出合并到**训练项目**的 `AGENTS.md`，保留原有说明。此命令只写标准输出，不改项目。CLI 与 Skill 共享[跨机训练](../../skills/labherd/references/train.md)、[异常恢复](../../skills/labherd/references/recover.md)和[结果取回](../../skills/labherd/references/pull.md)教程。只需更新使用方的 CLI 和 Skill，无需重启已有服务。
 
+## 从网页初始化个人配置
+
+在网页[注册并登记服务器账号](workspace.md#注册和登记服务器)。每个人用自己的 Linux 账号运行 CLI。先配置好 SSH 密钥和主机指纹，确认可用个人身份免密登录。管理员可以[统一安装程序](../operations/deploy.md#为多人安装-cli)。在开发机上将地址、用户和示例路径换成自己的值。
+
+```bash
+labherd login --controller http://controller:8080 --user researcher
+labherd init
+labherd doctor --all
+```
+
+`init` 默认使用本次登录的地址，显式提供的 `--controller` 或 `LABHERD_CONTROLLER_URL` 必须与会话一致。终端逐台询问是否导入，按监控中有效的挂载点填写个人目录，留空可跳过。默认通过 SSH 访问，只有指定 `--local gpu-01` 才会把该节点当作本机。最终确认后新建权限为 `0600` 的配置，再只读检查账号、设备、工具和目录。不会试写、启动容器或自动启动 Runner。检查结果为 `unknown` 表示仍有条件未验证，检查失败也会保留已写文件。请修正后用 `doctor` 复查。
+
+非交互调用默认只预览，不写配置或连接 SSH。可重复指定 `--node` 和 `--storage`，不指定节点时预览本人全部登记。检查返回的用户、SSH 目标、挂载点、目录和写入路径，再用同一组选项与返回的 `confirm` 摘要确认。任何配置内容变化都需要重新预览。
+
+```bash
+labherd init --node gpu-01 --storage gpu-01=/data:/data/researcher --dry-run --json
+labherd init --node gpu-01 --storage gpu-01=/data:/data/researcher --confirm TOKEN --json
+```
+
+已有文件绝不会被覆盖。可用 `labherd init --config ~/.config/labherd/review.yaml` 生成新文件再手动合并，保留 `workspace_id`。新配置绑定登录账号，使用其他工作区会被拒绝。旧版无绑定的手写配置继续可用。各用户独立保管配置和会话，不共用一个 Linux 登录。网页修改不会自动变更本地授权。按需再配置原件、镜像和[运行环境](#配置运行环境)。
+
 ## 个人配置
 
 在开发机建立 `~/.config/labherd/config.yaml`，建议权限为 `0600`。如有 `XDG_CONFIG_HOME` 则使用该目录。也可用 `LABHERD_CONFIG` 或子命令后的 `--config` 指定路径。Controller 地址依次优先使用 `--controller`、`LABHERD_CONTROLLER_URL`、配置文件和默认值。
@@ -284,7 +305,7 @@ labherd run --confirm RUN_ID
 
 ## 运行单卡实验
 
-先按[工作区升级说明](workspace.md#备份和升级)应用至 0006，升级 Controller、网页和发起端 CLI。执行权限默认关闭。启用后，登录同一账号的人可以让个人 Runner 在授权节点的容器里运行程序、读取已挂载的输入和写入自己的实验目录。只在可信内网和个人设备上使用，命令参数会出现在实验记录中，不要放口令或令牌。
+先按[工作区升级说明](workspace.md#备份和升级)应用至 0007，升级 Controller、网页和发起端 CLI。执行权限默认关闭。启用后，登录同一账号的人可以让个人 Runner 在授权节点的容器里运行程序、读取已挂载的输入和写入自己的实验目录。只在可信内网和个人设备上使用，命令参数会出现在实验记录中，不要放口令或令牌。
 
 ### 配置运行环境
 

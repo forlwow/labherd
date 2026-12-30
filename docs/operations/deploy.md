@@ -228,3 +228,15 @@ ansible gpu_nodes -b -m shell -a "systemctl disable --now labherd-agent; \
   rm -f /etc/systemd/system/labherd-agent.service /usr/local/bin/labherd-agent; \
   rm -rf /etc/labherd; systemctl daemon-reload; userdel labherd"
 ```
+
+## 为多人安装 CLI
+
+只需在用户发起任务的 Linux 开发机安装。如果多台服务器都作为开发机，可逐台安装同一版本。在仓库根目录使用已核验的发布包二进制，也可用本地构建的 `bin/labherd` 作为脚本参数。
+
+```bash
+sudo ./deploy/install-cli.sh /path/to/labherd-linux-amd64
+/usr/local/bin/labherd --version
+type -a labherd
+```
+
+脚本原子替换 `/usr/local/bin/labherd`，权限为 `0755`，不安装密钥、会话、个人配置或常驻服务。个人目录中旧版可能在 PATH 中优先，必要时使用完整路径。已启动的 Runner 仍使用原程序，空闲时由本人重启。每人用自己的账号[初始化 CLI](../components/cli.md#从网页初始化个人配置)，日常运行不要加 sudo。注册不会创建 Linux 账号或开通 SSH、目录、Docker 权限。Docker 组通常有主机 root 等效权限，请由管理员单独评估。

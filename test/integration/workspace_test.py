@@ -113,7 +113,7 @@ class WorkspaceTest(unittest.TestCase):
         self.stack = monitoring.DiskFullTest()
         self.addCleanup(self.stack.doCleanups)
         self.smi = "/bin/false"
-        if self._testMethodName in ("test_runner", "test_runs", "test_execution", "test_results", "test_transfers"):
+        if self._testMethodName in ("test_runner", "test_runs", "test_two_users", "test_init", "test_execution", "test_results", "test_transfers"):
             tmp = tempfile.TemporaryDirectory()
             self.addCleanup(tmp.cleanup)
             self.smi = Path(tmp.name) / "nvidia-smi"
@@ -138,6 +138,248 @@ esac
             self.smi.chmod(0o700)
         with patch.dict(os.environ, self.env):
             self.stack.start(subprocess.DEVNULL, nvidia_smi=self.smi)
+
+    def test_accounts(self):
+        self.admin("migrate")
+        self.stack.wait_for("/api/v1/nodes/check")
+        alice = dict(username="alice", password="短")
+        bob = dict(username="bob", password=secrets.token_hex(12))
+        self.api("register", 400, dict(alice, role="admin"))
+        self.api("register", 400, dict(alice, admin=True))
+        self.api("register", 400, dict(alice, password=" "))
+        self.api("register", 400, dict(alice, password="测" * 25))
+        self.api("register", 201, alice)
+        self.api("register", 409, alice)
+        self.api("register", 201, bob)
+        a = self.api("login", data=alice)
+        b = self.api("login", data=bob)
+        self.api("users", 401)
+        self.api("users", 403, user=a)
+        self.api("users", 403, dict(action="disable", id=b[1]), a)
+        self.api("accounts", 403, user=(b[0], a[1]))
+        row = dict(node_id="check", account="alice2", ssh_host="lab-gpu")
+        for bad in [
+            dict(user_id=b[1]),
+            dict(password="bad"),
+            dict(ssh_host="-oFail"),
+            dict(ssh_host="person@host"),
+            dict(account="x/y"),
+            dict(node_id="unknown"),
+        ]:
+            self.api("accounts", 400, {**row, **bad}, a)
+        self.api("accounts", data=row, user=a)
+        self.api("accounts", 409, row, a)
+        self.assertEqual(self.api("accounts", user=b)["accounts"], [])
+        self.api("accounts", data=dict(row, account="bob2"), user=b)
+        old = self.api("accounts", user=a)["accounts"][0]
+        self.api("accounts", 409, dict(old, remove=True), b)
+        self.api("accounts", 409, dict(old, ssh_host="other"), b)
+        self.sql("""CREATE FUNCTION full_disk() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN RAISE EXCEPTION 'disk full' USING ERRCODE = '53100'; END; $$;
+                    CREATE TRIGGER disk BEFORE INSERT OR UPDATE ON server_accounts
+                    FOR EACH ROW EXECUTE FUNCTION full_disk();""")
+        self.api("accounts", 503, dict(old, account="alice3"), a)
+        self.health("write_failed")
+        self.assertEqual(self.api("accounts", user=a)["accounts"], [old])
+        self.stack.wait_for("/api/v1/nodes/check")
+        self.sql("DROP TRIGGER disk ON server_accounts")
+        self.api("accounts", data=dict(old, account="alice3"), user=a)
+        self.api("accounts", 409, dict(old, remove=True), a)
+        self.assertEqual(self.api("accounts", user=b)["accounts"][0]["account"], "bob2")
+        current = self.api("accounts", user=a)["accounts"][0]
+        self.api("accounts", data=dict(current, remove=True), user=a)
+        self.assertEqual(self.api("accounts", user=a)["accounts"], [])
+        self.api("password", 400, dict(current="wrong", password="new"), a)
+        self.api("password", 403, dict(current="短", password="new"), (a[0], b[1]))
+        self.api("password", data=dict(current="短", password="new"), user=a)
+        self.api("accounts", 401, user=a)
+        self.api("login", 401, alice)
+        a = self.api("login", data=dict(alice, password="new"))
+        self.assertEqual(a[1], self.api("accounts", user=a)["user_id"])
+        self.health("ready")
+        self.sql((monitoring.BIN.parent / "migrations/0007_accounts.down.sql").read_text())
+        self.health("migration_required")
+        self.admin("migrate")
+        self.health("ready")
+        self.assertEqual(self.api("session", user=b)["user"]["username"], "bob")
+
+    def test_init(self):
+        """Two private CLI homes import only their own web settings, with simulated SSH."""
+        self.admin("migrate")
+        self.stack.wait_for("/api/v1/nodes/check")
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        people = {}
+        for name in ("alice", "bob"):
+            password = secrets.token_hex(10)
+            creds = dict(username=name, password=password)
+            self.api("register", 201, creds)
+            web = self.api("login", data=creds)
+            self.api("accounts", data=dict(node_id="check", account=name + "2", ssh_host="gpu-" + name), user=web)
+            self.api("projects", 201, dict(name="trial", source_path="/" + name), web)
+            home = root / name
+            home.mkdir()
+            (home / "rsync").symlink_to("/bin/true")
+            probe = dict(
+                account=name + "2",
+                rsync=dict(status="pass"),
+                gpu=dict(status="pass"),
+                docker=dict(status="pass"),
+                devices=[dict(index=0, container=dict(status="unknown"))],
+            )
+            ssh = home / "ssh"
+            ssh.write_text(
+                '#!/bin/sh\necho "$@" >> "$XDG_CONFIG_HOME/probe"\necho ' + shlex.quote(json.dumps(probe)) + "\n"
+            )
+            ssh.chmod(0o700)
+            env = dict(
+                os.environ,
+                XDG_CONFIG_HOME=str(home),
+                LABHERD_CONFIG="",
+                LABHERD_CONTROLLER_URL="",
+                PATH=str(home) + os.pathsep + os.environ["PATH"],
+            )
+            people[name] = (env, password, web[1])
+
+        def cli(name, *args, stdin=None, success=True):
+            env = people[name][0]
+            result = subprocess.run(
+                [monitoring.BIN / "labherd", *args, "--json"],
+                env=env,
+                input=stdin,
+                text=True,
+                capture_output=True,
+                timeout=15,
+            )
+            self.assertEqual(result.returncode == 0, success, result.stderr)
+            if stdin:
+                self.assertNotIn(stdin, result.stdout + result.stderr)
+            if success:
+                return json.loads(result.stdout)
+
+        for name, (_, password, uid) in people.items():
+            home = root / name
+            cli(name, "login", "--controller", self.stack.url, "--user", name, stdin=password)
+            args = ("init",) if name == "alice" else ("init", "--controller", self.stack.url)
+            plan = cli(name, *args, "--dry-run")
+            target = name + "2@gpu-" + name
+            self.assertEqual(plan["user_id"], uid)
+            self.assertEqual(plan["nodes"]["check"]["ssh"], target)
+            self.assertFalse((home / "probe").exists())
+            cfg = home / "labherd/config.yaml"
+            self.assertFalse(cfg.exists())
+            result = cli(name, *args, "--confirm", plan["confirm"])
+            self.assertTrue(result["written"])
+            self.assertIn(target, (home / "probe").read_text())
+            self.assertEqual(cfg.stat().st_mode & 0o777, 0o600)
+            self.assertNotIn(password, cfg.read_text())
+            self.assertEqual(cli(name, "projects", "show", "trial")["source_path"], "/" + name)
+        cli("alice", "login", "--user", "bob", stdin=people["bob"][1], success=False)
+        self.assertEqual(cli("alice", "projects", "show", "trial")["source_path"], "/alice")
+
+    def test_admin(self):
+        self.admin("migrate")
+        creds = dict(username="admin", password=secrets.token_urlsafe(16))
+        self.admin("create-user", "admin", password=creds["password"])
+        first = self.api("login", data=creds)
+        self.api("users", 403, user=first)
+        self.admin("grant-admin", "admin")
+        self.api("users", 401, user=first)
+        admin = self.api("login", data=creds)
+        self.assertTrue(self.api("session", user=admin)["user"]["admin"])
+        self.api("users", 400, dict(action="disable", id=admin[1]), admin)
+        user = dict(username="newuser", password="abc")
+        self.api("users", 400, dict(user, action="create", role="admin"), admin)
+        self.api("users", data=dict(user, action="create", role="user"), user=admin)
+        result = self.api("users", user=admin)
+        self.assertNotIn("password", str(result))
+        self.assertNotIn("ssh_host", str(result))
+        other = self.api("login", data=user)
+        key = secrets.token_urlsafe(32)
+        node = dict(node_id="check", alias="gpu", storage=[])
+        self.api("runner/register", 201, dict(name="other", nodes=[node]), other, runner_key=key)
+        self.api("users", data=dict(action="disable", id=other[1]), user=admin)
+        self.api("runner/poll", 401, {}, other, runner_key=key)
+        self.api("login", 401, user)
+        self.api("users", data=dict(action="enable", id=other[1]), user=admin)
+        self.api("accounts", 401, user=other)
+        other = self.api("login", data=user)
+        self.api("users", data=dict(action="reset", id=other[1], password="new"), user=admin)
+        self.api("projects", 401, user=other)
+        self.api("login", 401, user)
+        self.api("login", data=dict(user, password="new"))
+        self.admin("revoke-admin", "admin")
+        self.api("users", 401, user=admin)
+
+    def test_two_users(self):
+        self.admin("migrate")
+        self.stack.wait_for("/api/v1/nodes/check")
+        rows = []
+        for name in ("first", "second"):
+            creds = dict(username=name, password=secrets.token_hex(10))
+            self.api("register", 201, creds)
+            person = self.api("login", data=creds)
+            key = secrets.token_urlsafe(32)
+            node = dict(node_id="check", alias="gpu", storage=[dict(mount="/", path="/" + name)])
+            config = dict(name="dev", nodes=[node], storage_ops=True, execution=True)
+            self.api("runner/register", 201, config, person, runner_key=key)
+            project = self.api(
+                "projects", 201, dict(name="same", source_path="/project", command="python train.py"), person
+            )
+            target = dict(node_id="check", gpu_uuid="GPU-abc", storage="/" + name)
+            run = self.api("runs/preview", 201, dict(project_id=project["id"], revision=1, target=target), person)[
+                "id"
+            ]
+            spec = self.api("runner/runs", data={}, user=person, runner_key=key)["runs"]
+            self.assertEqual([(r["id"], r["owner"]) for r in spec], [(run, person[1])])
+            plan = dict(
+                argv=["python", "train.py"],
+                digest="digest",
+                binding="ok",
+                inputs=[],
+                image="image",
+                image_id="digest",
+                snapshot_id=run,
+                sync_digest="base",
+                output_path="/" + name + "/.labherd/runs/" + run + "/output",
+            )
+            self.api(
+                "runner/runs",
+                data=dict(updates=[dict(id=run, state="ready", plan=plan)]),
+                user=person,
+                runner_key=key,
+            )
+            rows.append((person, key, run))
+        for (person, key, run), (other, other_key, other_run) in (rows, rows[::-1]):
+            self.api("runner/runs", 403, {}, person, runner_key=other_key)
+            self.api("runs/" + other_run, 404, user=person)
+            self.api("runs/" + other_run + "/cancel", 404, {}, person)
+            self.api("runs/" + other_run + "/confirm", 404, {}, person)
+            self.assertEqual([r["id"] for r in self.api("runs", user=person)["runs"]], [run])
+
+        def confirm(row):
+            person, _, run = row
+            req = Request(
+                self.stack.url + "/api/v1/workspace/runs/" + run + "/confirm",
+                data=b"{}",
+                headers={
+                    "Cookie": person[0],
+                    "X-LabHerd-User": person[1],
+                    "X-LabHerd-Request": "workspace",
+                    "Content-Type": "application/json",
+                },
+            )
+            try:
+                with monitoring.HTTP.open(req, timeout=10) as resp:
+                    return resp.status
+            except HTTPError as exc:
+                with exc:
+                    return exc.code
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            self.assertEqual(sorted(pool.map(confirm, rows)), [200, 409])
+        self.assertEqual(self.sql("SELECT count(*) FROM runs WHERE confirmed_at IS NOT NULL"), "1")
 
     def test_optional_expiry(self):
         self.admin("migrate")
