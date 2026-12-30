@@ -14,10 +14,10 @@ import (
 func TestHandler_MonitorOnly(t *testing.T) {
 	t.Parallel()
 	h := Handler(nil, slog.New(slog.DiscardHandler), nil)
-	for _, endpoint := range []string{"session", "projects", "environments", "datasets", "login", "logout", "runner/register", "runner/poll", "preparations", "targets", "runner/runs", "runs", "runs/preview"} {
+	for _, endpoint := range []string{"session", "register", "password", "accounts", "users", "projects", "environments", "datasets", "login", "logout", "runner/register", "runner/poll", "preparations", "targets", "runner/runs", "runs", "runs/preview"} {
 		w := httptest.NewRecorder()
 		method := http.MethodGet
-		if endpoint == "login" || endpoint == "logout" {
+		if endpoint == "login" || endpoint == "logout" || endpoint == "register" || endpoint == "password" {
 			method = http.MethodPost
 		}
 		h.ServeHTTP(w, httptest.NewRequest(method, Prefix+endpoint, nil))
@@ -46,6 +46,8 @@ func TestHandler_RejectsUnsafeRequests(t *testing.T) {
 		{"login", "", "", "application/json", "{}", 403},
 		{"login", "", "workspace", "application/x-www-form-urlencoded", "", 415},
 		{"login", "", "workspace", "application/json", `{"username":"test","role":"user"}`, 400},
+		{"login", "", "workspace", "application/json", `{"username":"test","password":"  "}`, 400},
+		{"login", "", "workspace", "application/json", `{"username":"test","password":"` + strings.Repeat("密", 24) + `x"}`, 400},
 		{"login", "", "workspace", "application/json", `{}{}`, 400},
 		{"login", "", "workspace", "application/json", strings.Repeat(" ", 17000) + "{}", 400},
 		{"logout", "http://example.com:99", "workspace", "application/json", "{}", 403},
@@ -169,8 +171,11 @@ func TestAdmin_BadConfig(t *testing.T) {
 	s := &Store{}
 	for _, item := range []struct{ user, role, password string }{
 		{"demo", "admin", "long-enough-password"},
-		{"demo", "user", "short"},
+		{"demo", "user", ""},
+		{"demo", "user", " \t\r\n"},
+		{"demo", "user", "a\x00b"},
 		{"demo", "user", strings.Repeat("x", 73)},
+		{"demo", "user", strings.Repeat("密", 24) + "x\n"},
 		{"demo", "user", "multiple\nlines"},
 		{"", "user", "long-enough-password"},
 	} {

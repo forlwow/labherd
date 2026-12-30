@@ -38,6 +38,12 @@ func Handler(store *Store, log *slog.Logger, nodes *registry.Registry) http.Hand
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET "+Prefix+"session", h.current)
 	mux.HandleFunc("POST "+Prefix+"login", h.login)
+	mux.HandleFunc("POST "+Prefix+"register", h.register)
+	mux.HandleFunc("POST "+Prefix+"password", h.authenticated(h.changePassword))
+	mux.HandleFunc("GET "+Prefix+"accounts", h.personal(h.accounts))
+	mux.HandleFunc("POST "+Prefix+"accounts", h.personal(h.accounts))
+	mux.HandleFunc("GET "+Prefix+"users", h.authenticated(h.manageUsers))
+	mux.HandleFunc("POST "+Prefix+"users", h.authenticated(h.manageUsers))
 	mux.HandleFunc("POST "+Prefix+"logout", h.logout)
 	register := func(collection string, fn func(http.ResponseWriter, *http.Request, string)) {
 		private := h.personal(fn)
@@ -207,22 +213,14 @@ func (h *handler) login(w http.ResponseWriter, r *http.Request) {
 		Username string `json:"username"`
 		Password string `json:"password"`
 	}
-	if !decode(r, &input) || len(input.Password) > 72 || !usernamePattern.MatchString(input.Username) || input.Password == "" {
+	if !decode(r, &input) || !usernamePattern.MatchString(input.Username) || !validPassword(input.Password) {
 		fail(w, http.StatusBadRequest, "请检查用户名和密码格式")
 		return
 	}
-	if !h.allowLogin(r.RemoteAddr, time.Now()) {
-		w.Header().Set("Retry-After", "60")
-		fail(w, http.StatusTooManyRequests, "登录过于频繁，请一分钟后重试")
+	if !h.passwordSlot(w, r) {
 		return
 	}
-	select {
-	case h.slots <- struct{}{}:
-		defer func() { <-h.slots }()
-	default:
-		fail(w, http.StatusTooManyRequests, "登录繁忙，请稍后重试")
-		return
-	}
+	defer func() { <-h.slots }()
 	user, token, err := h.store.login(r.Context(), input.Username, input.Password)
 	if errors.Is(err, errUnauthorized) {
 		fail(w, http.StatusUnauthorized, "用户名或密码错误")
@@ -249,6 +247,16 @@ func (h *handler) logout(w http.ResponseWriter, r *http.Request) {
 
 // Every project and resource operation uses the same session and account checks.
 func (h *handler) personal(next func(http.ResponseWriter, *http.Request, string)) http.HandlerFunc {
+	return h.authenticated(func(w http.ResponseWriter, r *http.Request, user Session) {
+		if user.Role != roleUser {
+			fail(w, 403, "当前账号只能查看监控")
+			return
+		}
+		next(w, r, user.ID)
+	})
+}
+
+func (h *handler) authenticated(next func(http.ResponseWriter, *http.Request, Session)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
 		token := sessionToken(r)
@@ -262,13 +270,12 @@ func (h *handler) personal(next func(http.ResponseWriter, *http.Request, string)
 			fail(w, http.StatusUnauthorized, "登录已失效，请重新登录")
 		case err != nil:
 			h.unavailable(w, err)
-		case user.Role != roleUser:
-			fail(w, http.StatusForbidden, "当前账号只能查看监控")
+
 		// 防止其他标签页切换用户后，旧表单以新身份提交。归属始终取自数据库。
 		case r.Header.Get("X-LabHerd-User") != user.ID:
 			fail(w, http.StatusForbidden, "当前账号已变化，请重新打开工作区")
 		default:
-			next(w, r, user.ID)
+			next(w, r, user)
 		}
 	}
 }

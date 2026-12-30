@@ -78,12 +78,18 @@ func errorKind(err error) string {
 }
 
 const (
-	roleUser   = "user"
-	roleViewer = "viewer"
-	hashCost   = 12
+	roleUser         = "user"
+	roleViewer       = "viewer"
+	hashCost         = 12
+	maxPasswordBytes = 72 // bcrypt limits passwords by byte length.
 )
 
 var usernamePattern = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,47}$`)
+
+func validPassword(password string) bool {
+	return len(password) <= maxPasswordBytes && strings.TrimSpace(password) != "" &&
+		!strings.ContainsAny(password, "\r\n\x00")
+}
 
 // Admin executes a local maintenance command. Passwords are read from stdin only.
 func (s *Store) Admin(ctx context.Context, action, username, role string, input io.Reader) error {
@@ -99,19 +105,20 @@ func (s *Store) Admin(ctx context.Context, action, username, role string, input 
 		if role != roleUser && role != roleViewer {
 			return errors.New("role must be user or viewer")
 		}
-		password, err := io.ReadAll(io.LimitReader(input, 75))
+		// Allow a trailing CRLF and read one extra byte to detect overflow.
+		password, err := io.ReadAll(io.LimitReader(input, maxPasswordBytes+3))
 		if err != nil {
 			return fmt.Errorf("read password: %w", err)
 		}
 		line := strings.TrimSuffix(strings.TrimSuffix(string(password), "\n"), "\r")
-		if len(line) < 12 || len(line) > 72 || strings.TrimSpace(line) == "" || strings.ContainsAny(line, "\r\n\x00") {
-			return errors.New("expected a single password of 12-72 bytes on stdin")
+		if !validPassword(line) {
+			return fmt.Errorf("expected a single non-blank password of at most %d bytes on stdin", maxPasswordBytes)
 		}
 		hash, err = bcrypt.GenerateFromPassword([]byte(line), hashCost)
 		if err != nil {
 			return fmt.Errorf("hash password: %w", err)
 		}
-	case "disable-user", "enable-user":
+	case "disable-user", "enable-user", "grant-admin", "revoke-admin":
 	default:
 		return errors.New("unknown workspace action")
 	}
@@ -119,17 +126,21 @@ func (s *Store) Admin(ctx context.Context, action, username, role string, input 
 		_, err := s.db.Exec(ctx, "INSERT INTO users (username, role, password_hash) VALUES ($1,$2,$3)", username, role, hash)
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
-			return errors.New("user already exists")
+			return errDuplicateUser
 		}
 		return err
 	}
 	return pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
 		var id string
 		var err error
-		if action == "reset-password" {
+		switch action {
+		case "grant-admin", "revoke-admin":
+			err = tx.QueryRow(ctx, `UPDATE users SET is_admin=$2,updated_at=now()
+ WHERE username=$1 AND role='user' RETURNING id`, username, action == "grant-admin").Scan(&id)
+		case "reset-password":
 			err = tx.QueryRow(ctx, `UPDATE users SET password_hash=$2, updated_at=now()
 			    WHERE username=$1 RETURNING id`, username, hash).Scan(&id)
-		} else {
+		default:
 			err = tx.QueryRow(ctx, `UPDATE users SET disabled=$2, updated_at=now()
 			    WHERE username=$1 RETURNING id`, username, action == "disable-user").Scan(&id)
 		}
