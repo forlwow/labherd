@@ -48,7 +48,7 @@ func run(output io.Writer) error {
 	lostTimeout := flag.Duration("lost-timeout", 10*time.Second, "mark a node lost after this long without messages")
 	logLevel := flag.String("log-level", "info", "log level: debug, info, warn, error")
 	showVersion := flag.Bool("version", false, "show version and exit")
-	action := flag.String("workspace", "", "local maintenance: check, migrate, create-user, reset-password, disable-user, enable-user")
+	action := flag.String("workspace", "", "local maintenance: check, migrate, create-user, reset-password, disable-user, enable-user, grant-admin, revoke-admin")
 	username := flag.String("username", "", "workspace account for maintenance")
 	role := flag.String("role", "user", "new account role: user or viewer")
 	flag.Parse()

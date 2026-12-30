@@ -1,0 +1,6 @@
+interface:
+  display_name: "LabHerd"
+  short_description: "查询实验室空闲显卡，预览跨机训练，跟踪传输与日志并取回实验结果"
+  default_prompt: "用 $labherd 检查可用显卡和项目配置，预览一次单卡训练，等我确认后再启动。"
+policy:
+  allow_implicit_invocation: true

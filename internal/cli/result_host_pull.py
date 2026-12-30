@@ -9,7 +9,7 @@ def pull_sender(args):
     code = result_program + b"\nserve_pull(json.loads(base64.b64decode('" + base64.b64encode(canonical(target)) + b"')))\n"
     cli = ["python3", "-I", "-B", "-c", "import sys;f=sys.stdin.buffer;exec(f.read(int(f.readline())))"]
     if args["ssh"]:
-        cli = [*SSH, "--", args["ssh"], shlex.join(cli)]
+        cli = [*ssh_args(args), "--", args["ssh"], shlex.join(cli)]
     with subprocess.Popen(cli, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
         try:
             child.stdin.write(str(len(code)).encode() + b"\n" + code)

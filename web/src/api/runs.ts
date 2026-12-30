@@ -1,5 +1,5 @@
 import { ApiError, requestJSON } from './client';
-import type { Candidate, Target, TransferProgress } from './preparations';
+import type { Runner, Target, TransferProgress } from './preparations';
 import type { Location } from './storage';
 import { send } from './workspace';
 
@@ -77,7 +77,7 @@ export interface Run {
 export interface RunList {
   more?: boolean;
   results?: boolean;
-  runner: { name: string; results?: boolean; execution?: boolean; nodes: Candidate[] } | null;
+  runner: Runner | null;
   runs: Run[];
 }
 

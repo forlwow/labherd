@@ -4,6 +4,7 @@ import { kinds } from '../../api/storage';
 import type { Node } from '../../api/types';
 import { formatBytes, formatDuration, shortGpuModel } from '../../utils/format';
 import { TaskProgress } from './TaskProgress';
+import { TransferCacheSummary } from './TransferCacheField';
 import classes from './ProjectsPage.module.css';
 
 export function RunStatus({ run }: { run: Run }) {
@@ -118,6 +119,7 @@ export function RunDetails({ run }: { run: Run }) {
       <Text size="sm">
         {run.hold ? '准备期间临时占用显存，验证算子和训练前释放。' : '准备期间不占用显存。'}
       </Text>
+      {target.cache && <TransferCacheSummary cache={target.cache} />}
       {plan && (
         <>
           <Group gap="xs" justify="space-between" mt={4}>

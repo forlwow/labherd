@@ -21,6 +21,9 @@ type runCommands struct {
 }
 
 type config struct {
+	WorkspaceID string `yaml:"workspace_id,omitempty"`
+	digests     *digestCache
+	transfers   bool                   // Negotiated with the Controller at Runner registration.
 	pullRate    uint64                 // Per-transfer bytes/sec, set only by the local Runner.
 	Experiments map[string]runCommands `yaml:"experiments"`
 	Controller  string                 `yaml:"controller"`
@@ -36,14 +39,16 @@ type origin struct {
 }
 
 type target struct {
-	Image     string   `yaml:"image"`
-	Libraries []string `yaml:"libraries"`
-	Origins   []origin `yaml:"origins"`
-	ID        string   `yaml:"id"`
-	SSH       string   `yaml:"ssh"`
-	Local     bool     `yaml:"local"`
-	Account   string   `yaml:"account"`
-	Storage   []root   `yaml:"storage"`
+	ManagedKey bool `yaml:"labherd_key,omitempty"`
+	keyFile    string
+	Image      string   `yaml:"image"`
+	Libraries  []string `yaml:"libraries"`
+	Origins    []origin `yaml:"origins"`
+	ID         string   `yaml:"id"`
+	SSH        string   `yaml:"ssh"`
+	Local      bool     `yaml:"local"`
+	Account    string   `yaml:"account"`
+	Storage    []root   `yaml:"storage"`
 }
 
 type root struct {
@@ -144,6 +149,22 @@ func (c config) validate() error {
 		ids[t.ID] = true
 		if t.Local == (t.SSH != "") || (!t.Local && !namePattern.MatchString(t.SSH)) {
 			return fmt.Errorf("%s: specify either local: true or a trusted ssh target", alias)
+		}
+		if t.ManagedKey {
+			if c.WorkspaceID == "" || t.Local || t.Account == "" {
+				return errors.New("专用密钥需要绑定工作区和远端账号")
+			}
+			home, err := os.UserHomeDir()
+			if err != nil {
+				return err
+			}
+			path := keyPath(home, c.WorkspaceID, t)
+			if _, err = os.Lstat(path); err == nil {
+				t.keyFile = path
+			} else if !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+			c.Nodes[alias] = t
 		}
 		if t.Account != "" && !namePattern.MatchString(t.Account) {
 			return fmt.Errorf("%s: invalid expected account", alias)

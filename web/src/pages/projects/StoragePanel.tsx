@@ -14,6 +14,7 @@ import {
 } from '@mantine/core';
 import { useQuery } from '@tanstack/react-query';
 import { useState } from 'react';
+import { JOB_STATES } from '../../api/preparations';
 import {
   actions,
   fetchStorage,
@@ -32,12 +33,14 @@ import { workspaceError, type Project } from '../../api/workspace';
 import { formatBytes } from '../../utils/format';
 import { ActionHint } from './ActionHint';
 import { TaskCard, WorkspaceActivity } from './TaskProgress';
+import { TransferCacheField, TransferCacheSummary } from './TransferCacheField';
 import classes from './ProjectsPage.module.css';
 
 interface Props {
   userID: string;
   projects: Project[];
   initialFilter: { project?: string; asset?: string };
+  onViewTransfer: (id: string) => void;
   onError: (e: unknown) => void;
 }
 
@@ -52,7 +55,7 @@ function originCode(l: Location) {
   return l.kind === 'code' && !l.copy_id;
 }
 
-export function StoragePanel({ userID, projects, initialFilter, onError }: Props) {
+export function StoragePanel({ userID, projects, initialFilter, onError, onViewTransfer }: Props) {
   const [project, setProject] = useState(initialFilter.project ?? '');
   const [assetKey, setAssetKey] = useState(initialFilter.asset ?? '');
   const [kind, setKind] = useState('');
@@ -60,6 +63,7 @@ export function StoragePanel({ userID, projects, initialFilter, onError }: Props
   const [selected, setSelected] = useState<Selected | null>(null);
   const [filter, setFilter] = useState('');
   const [pending, setPending] = useState(false);
+  const [transferID, setTransferID] = useState('');
   const [error, setError] = useState('');
   const query = useQuery({
     queryKey: ['storage', userID],
@@ -117,8 +121,10 @@ export function StoragePanel({ userID, projects, initialFilter, onError }: Props
     if (!canStart) return;
     setPending(true);
     setError('');
+    setTransferID('');
     try {
-      await queueStorage(userID, request);
+      const result = await queueStorage(userID, request);
+      if (request.action === 'copy' || request.action === 'move') setTransferID(result.id);
       setSelected(null);
       await query.refetch();
     } catch (e) {
@@ -168,6 +174,14 @@ export function StoragePanel({ userID, projects, initialFilter, onError }: Props
         路径和 CUDA 扩展。
       </Text>
       {error && <Alert color="red">{error}</Alert>}
+      {transferID && (
+        <Group gap="xs">
+          <Text size="sm">传输任务 · #{transferID.slice(0, 8)}</Text>
+          <Button size="xs" variant="light" onClick={() => onViewTransfer(transferID)}>
+            查看传输进度
+          </Button>
+        </Group>
+      )}
       {data.busy && job?.state !== 'running' && job?.state !== 'queued' ? (
         <WorkspaceActivity userID={userID} onError={onError} />
       ) : (
@@ -360,6 +374,7 @@ export function StoragePanel({ userID, projects, initialFilter, onError }: Props
             if (!pending) setSelected(null);
           }}
           onSubmit={submit}
+          onViewTransfer={onViewTransfer}
         />
       )}
     </Stack>
@@ -372,6 +387,7 @@ function StorageDialog({
   userID,
   onClose,
   onSubmit,
+  onViewTransfer,
   disabled,
   onError,
 }: {
@@ -382,13 +398,16 @@ function StorageDialog({
   onError: Props['onError'];
   onClose: () => void;
   onSubmit: (req: Selection & { confirm: string }) => Promise<void>;
+  onViewTransfer: Props['onViewTransfer'];
 }) {
   const { action, loc, asset } = selected;
   const [target, setTarget] = useState('');
+  const [cache, setCache] = useState<Selection['cache']>('');
   const [plan, setPlan] = useState<Plan | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const source = plan?.from ?? loc;
+  const existingID = plan?.existing_job_id;
   const use = asset.kind === 'input' ? 'dataset' : asset.kind;
   const targets = (data.runner?.nodes ?? []).flatMap((n) =>
     n.storage
@@ -405,6 +424,7 @@ function StorageDialog({
       })),
   );
   const choice = targets.find((t) => t.value === target);
+  const isCacheUnavailable = !!cache && !data.runner?.transfers;
   async function preview() {
     setError('');
     setBusy(true);
@@ -415,6 +435,7 @@ function StorageDialog({
           id: loc.id,
           node_id: choice?.node_id,
           root: choice?.root,
+          cache: cache || undefined,
         }),
       );
     } catch (e) {
@@ -457,6 +478,29 @@ function StorageDialog({
             onChange={(e) => setTarget(e.currentTarget.value)}
           />
         )}
+        {action !== 'clean' && asset.kind !== 'code' && data.runner?.transfers && !plan && (
+          <TransferCacheField
+            value={cache}
+            disabled={busy}
+            onChange={(mode) => setCache(mode === 'tmpfs' ? mode : '')}
+          />
+        )}
+        {isCacheUnavailable && (
+          <Alert color="orange">
+            个人 Runner 已离线或不支持内存接收，请等待重连或重新使用磁盘接收。
+            <Button
+              size="xs"
+              variant="light"
+              disabled={busy}
+              onClick={() => {
+                setPlan(null);
+                setCache('');
+              }}
+            >
+              改用磁盘接收
+            </Button>
+          </Alert>
+        )}
         {plan && (
           <>
             {action !== 'clean' && (
@@ -464,17 +508,28 @@ function StorageDialog({
                 目标 · {plan.node_id} · {plan.root}
               </Text>
             )}
+            {action !== 'clean' && (data.runner?.transfers || !!cache) && (
+              <TransferCacheSummary cache={plan.cache ?? ''} />
+            )}
             <Text size="sm">关联项目 · {projectNames(plan.projects)}</Text>
-            <Alert color={action === 'clean' ? 'red' : 'blue'}>
-              {action === 'clean'
-                ? '永久清理这一个托管副本。原件、其他副本和项目关联保留。'
-                : action === 'move'
-                  ? '目标读回校验通过后才清理这个副本。项目默认选盘保持不变。'
-                  : '将在目标位置创建独立副本，保留来源。'}
-              {source.current &&
-                action !== 'copy' &&
-                '移除当前快照后，在原目录同步将重新建立基准。'}
-            </Alert>
+            {plan.existing_job_id ? (
+              <Alert color="blue">
+                已有相同任务 #{plan.existing_job_id.slice(0, 8)}
+                {plan.existing_state && ' · ' + JOB_STATES[plan.existing_state]}
+                。可在传输页核对或恢复，不重复创建副本。
+              </Alert>
+            ) : (
+              <Alert color={action === 'clean' ? 'red' : 'blue'}>
+                {action === 'clean'
+                  ? '永久清理这一个托管副本。原件、其他副本和项目关联保留。'
+                  : action === 'move'
+                    ? '目标读回校验通过后才清理这个副本。项目默认选盘保持不变。'
+                    : '将在目标位置创建独立副本，保留来源。'}
+                {source.current &&
+                  action !== 'copy' &&
+                  '移除当前快照后，在原目录同步将重新建立基准。'}
+              </Alert>
+            )}
           </>
         )}
         {error && <Alert color="red">{error}</Alert>}
@@ -482,16 +537,19 @@ function StorageDialog({
           <Button variant="default" onClick={onClose}>
             取消
           </Button>
-          {plan ? (
+          {existingID ? (
+            <Button onClick={() => onViewTransfer(existingID)}>查看已有任务</Button>
+          ) : plan ? (
             <Button
               color={action === 'clean' ? 'red' : 'blue'}
-              disabled={disabled}
+              disabled={disabled || isCacheUnavailable}
               onClick={() =>
                 void onSubmit({
                   action,
                   id: loc.id,
                   node_id: plan.node_id,
                   root: plan.root,
+                  cache: plan.cache || undefined,
                   confirm: plan.confirm,
                 })
               }
@@ -500,7 +558,7 @@ function StorageDialog({
             </Button>
           ) : (
             <Button
-              disabled={disabled || (action !== 'clean' && !choice)}
+              disabled={disabled || isCacheUnavailable || (action !== 'clean' && !choice)}
               loading={busy}
               onClick={() => void preview()}
             >

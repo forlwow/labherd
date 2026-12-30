@@ -80,31 +80,9 @@ type report struct {
 var ErrUnverified = errors.New("部分条件未验证，详见报告")
 
 func doctor(ctx context.Context, w io.Writer, cfg config, o options, nodes []node, fetchErr error, policy policies) error {
-	var reports []report
-	failed, incomplete := false, false
-	for _, alias := range slices.Sorted(maps.Keys(cfg.Nodes)) {
-		t := cfg.Nodes[alias]
-		if !o.all && alias != o.node && t.ID != o.node {
-			continue
-		}
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		r := report{Alias: alias, ID: t.ID, User: cfg.identity(), Free: []int{}, Purpose: o.purpose}
-		if selected, err := policy.prepare(ctx, r.User, t, o); err != nil {
-			r.Monitor = check{"unknown", "跳过检查"}
-			r.SourceRsync = r.Monitor
-			r.Connection = check{"fail", "个人策略拒绝检查，未连接目标"}
-			r.Result = check{"fail", err.Error()}
-		} else {
-			r.diagnose(ctx, selected, o, nodes, fetchErr)
-		}
-		reports = append(reports, r)
-		failed = failed || r.Result.Status == "fail"
-		incomplete = incomplete || r.Result.Status == "unknown"
-	}
-	if len(reports) == 0 {
-		return errors.New("no matching personal target, check --config and --node (no automatic SSH from API addresses)")
+	reports, err := diagnoseAll(ctx, cfg, o, nodes, fetchErr, policy)
+	if reports == nil {
+		return err
 	}
 	if o.json {
 		if err := json.NewEncoder(w).Encode(map[string][]report{"reports": reports}); err != nil {
@@ -117,13 +95,49 @@ func doctor(ctx context.Context, w io.Writer, cfg config, o options, nodes []nod
 			}
 		}
 	}
+	return err
+}
+
+func diagnoseAll(ctx context.Context, cfg config, o options, nodes []node, fetchErr error, policy policies) ([]report, error) {
+	var reports []report
+	failed, incomplete := false, false
+	for _, alias := range slices.Sorted(maps.Keys(cfg.Nodes)) {
+		t := cfg.Nodes[alias]
+		if !o.all && alias != o.node && t.ID != o.node {
+			continue
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		r := diagnoseTarget(ctx, cfg, alias, o, nodes, fetchErr, policy)
+		reports = append(reports, r)
+		failed = failed || r.Result.Status == "fail"
+		incomplete = incomplete || r.Result.Status == "unknown"
+	}
+	if len(reports) == 0 {
+		return nil, errors.New("no matching personal target, check --config and --node (no automatic SSH from API addresses)")
+	}
 	if failed {
-		return errors.New("部分节点检查失败，详见报告")
+		return reports, errors.New("部分节点检查失败，详见报告")
 	}
 	if incomplete {
-		return ErrUnverified
+		return reports, ErrUnverified
 	}
-	return nil
+	return reports, nil
+}
+
+func diagnoseTarget(ctx context.Context, cfg config, alias string, o options, nodes []node, fetchErr error, policy policies) report {
+	t := cfg.Nodes[alias]
+	r := report{Alias: alias, ID: t.ID, User: cfg.identity(), Free: []int{}, Purpose: o.purpose}
+	if selected, err := policy.prepare(ctx, r.User, t, o); err != nil {
+		r.Monitor = check{"unknown", "跳过检查"}
+		r.SourceRsync = r.Monitor
+		r.Connection = check{"fail", "个人策略拒绝检查，未连接目标"}
+		r.Result = check{"fail", err.Error()}
+	} else {
+		r.diagnose(ctx, selected, o, nodes, fetchErr)
+	}
+	return r
 }
 
 func (r *report) diagnose(ctx context.Context, t target, o options, nodes []node, fetchErr error) {
@@ -154,7 +168,7 @@ func (r *report) diagnose(ctx context.Context, t target, o options, nodes []node
 			}
 			expected[g.Index] = g.UUID
 		}
-		if len(expected) != len(n.GPUs) || n.Status != "online" {
+		if len(expected) != len(n.GPUs) || n.Status != "online" || n.Sample != "fresh" {
 			expected = nil
 			r.Monitor.Status = "fail"
 		}
@@ -239,8 +253,7 @@ func runProbe(ctx context.Context, t target, o options, expected map[int]string)
 		cmd.Cancel = func() error { return cmd.Process.Signal(os.Interrupt) }
 	} else {
 		// #nosec G204 -- 个人配置已限制目标字符并拒绝前导短横线，目标放在 -- 后，远端命令固定。
-		cmd = exec.CommandContext(ctx, "ssh", "-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
-			"-oForwardAgent=no", "-oClearAllForwardings=yes", "-oConnectTimeout=6", "--", t.SSH, "python3 -I -B -")
+		cmd = exec.CommandContext(ctx, "ssh", sshArgs(t, "python3 -I -B -")...)
 	}
 	cmd.Stdin = strings.NewReader(input)
 	cmd.WaitDelay = 2 * time.Second

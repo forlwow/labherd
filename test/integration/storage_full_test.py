@@ -5,7 +5,9 @@ import io
 import hashlib
 import json
 import os
+import resource
 import signal
+import threading
 import types
 from pathlib import Path
 import subprocess
@@ -76,6 +78,149 @@ class ReplicaConsistencyTest(unittest.TestCase):
                           source=str(self.base / "data"), kind="dataset")
         self.req = dict(owner=self.asset["asset_id"], node="test", op="clean", asset=self.asset,
                         root=dict(path=str(self.base / "data"), mount=mount))
+
+    def replica_stream(self):
+        # Frame a nested tree with the actual sender, including empty files and links.
+        source = self.base / "origin"
+        source.mkdir()
+        (source / "lib").mkdir()
+        for i in range(13):
+            (source / "lib" / str(i)).write_bytes(bytes(i))
+        (source / "lib" / "3").chmod(0o700)
+        (source / "python").symlink_to("lib/3")
+        body = io.BytesIO()
+        fd = os.open(self.base, os.O_DIRECTORY | os.O_RDONLY)
+        try:
+            tree = self.receiver["Tree"](body).walk(fd, "origin")
+        finally:
+            os.close(fd)
+        self.req.update(job=self.key, op="receive")
+        self.req["root"]["reserve_bytes"] = 0
+        self.req["from"] = dict(bytes=tree.size, files=tree.files)
+        return body.getvalue() + json.dumps([tree.content.hexdigest()]).encode() + b"\n"
+
+    def receive(self, data, **options):
+        with mock.patch.object(sys, "stdin", types.SimpleNamespace(buffer=io.BytesIO(data))), \
+                mock.patch.dict(self.receiver, progress=mock.Mock(), **options):
+            return self.receiver["receive_copy"](self.req)
+
+    def test_sync_before_verification_and_publication(self):
+        data = self.replica_stream()
+        parent = Path(self.receiver["storage_path"](self.req))
+        synced = []
+        fsync, walk = os.fsync, self.receiver["Tree"].walk
+
+        def sync(fd):
+            fsync(fd)
+            synced.append(os.fstat(fd).st_ino)
+
+        def verify(tree, fd, name, depth=0):
+            if depth == 0:
+                stage = next(parent.glob(".incoming-*")) / "data"
+                nodes = [stage, stage / "lib", *(stage / "lib").iterdir()]
+                self.assertCountEqual(synced, [p.stat().st_ino for p in nodes])
+                self.assertFalse((parent / self.key).exists())
+            return walk(tree, fd, name, depth)
+
+        with mock.patch.object(os, "fsync", sync), mock.patch.object(self.receiver["Tree"], "walk", verify):
+            reply = self.receive(data, SYNC_BATCH_FILES=4)
+        self.assertEqual(reply["verified"], self.key)
+        self.assertGreaterEqual(reply["receive_seconds"], 0)
+        self.assertGreaterEqual(reply["verify_seconds"], 0)
+        result = parent / self.key / "data"
+        self.assertTrue((result / "python").is_symlink())
+        self.assertTrue(os.access(result / "python", os.X_OK))
+        self.assertEqual((result / "python").read_bytes(), bytes(3))
+
+    def test_failed_sync_keeps_previous_copy_and_allows_retry(self):
+        data = self.replica_stream()
+        parent = Path(self.receiver["storage_path"](self.req))
+        parent.mkdir(mode=0o700, parents=True)
+        keep = parent / "existing"
+        keep.write_bytes(b"unchanged")
+        fsync = os.fsync
+        before = len(os.listdir("/proc/self/fd"))
+        for code, entry in ((errno.ENOSPC, "0"), (errno.EDQUOT, "9"), (errno.EIO, "data")):
+            def fail(fd):
+                if Path(os.readlink(f"/proc/self/fd/{fd}")).name == entry:
+                    raise OSError(code, "writeback")
+                fsync(fd)
+
+            with self.subTest(code=code), mock.patch.object(os, "fsync", fail), \
+                    self.assertRaises(OSError) as error:
+                self.receive(data, SYNC_BATCH_FILES=4)
+            self.assertEqual(error.exception.errno, code)
+            self.assertEqual(list(parent.iterdir()), [keep])
+            self.assertEqual(len(os.listdir("/proc/self/fd")), before)
+        body = data.rsplit(b"\n", 2)[0] + b"\n"
+        for bad in (body[:-20], body + b'["wrong"]\n'):
+            with self.assertRaises(ValueError):
+                self.receive(bad, SYNC_BATCH_FILES=4)
+            self.assertEqual(list(parent.iterdir()), [keep])
+        self.assertEqual(self.receive(data)["verified"], self.key)
+        self.assertEqual(keep.read_bytes(), b"unchanged")
+
+    def test_sync_bounds_and_interrupt(self):
+        # Block the first flush until the caller has closed its original handle.
+        # Cleanup must join the worker before releasing its duplicated handle.
+        start, release, done = threading.Event(), threading.Event(), threading.Event()
+        fsync = os.fsync
+
+        def slow(fd):
+            start.set()
+            if release.wait(5):
+                fsync(fd)
+                done.set()
+
+        for opts in (dict(SYNC_BATCH_FILES=1), dict(SYNC_BATCH_BYTES=1)):
+            start.clear()
+            release.clear()
+            done.clear()
+            with self.subTest(opts=opts), mock.patch.dict(self.receiver, **opts), \
+                    mock.patch.object(os, "fsync", slow), self.assertRaises(InterruptedError):
+                with self.receiver["replica_sync"]() as sync:
+                    with (self.base / "tmp").open("wb") as f:
+                        f.write(b"x")
+                        f.flush()
+                        sync(f.fileno(), 1)
+                    self.assertTrue(start.wait(5))
+                    release.set()
+                    raise InterruptedError()
+            self.assertTrue(done.is_set())
+
+    def test_snapshot_writeback_and_low_descriptor_limit(self):
+        root = self.base / "snapshot"
+        root.mkdir()
+        for i in range(37):
+            (root / str(i)).write_bytes(bytes(i))
+        fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, fd)
+        duplicate, close = os.dup, os.close
+        retained, counts = set(), []
+
+        def track(handle):
+            saved = duplicate(handle)
+            retained.add(saved)
+            counts.append(len(retained))
+            return saved
+
+        def discard(handle):
+            retained.discard(handle)
+            close(handle)
+
+        manifest = self.receiver["manifest"]
+        with mock.patch.object(resource, "getrlimit", return_value=(32, 1024)), \
+                mock.patch.object(os, "dup", track), mock.patch.object(os, "close", discard), \
+                mock.patch.object(os, "fsync", wraps=os.fsync) as sync:
+            plain = manifest(fd)
+            sync.assert_not_called()
+            self.assertEqual(manifest(fd, flush=True), plain)
+        self.assertEqual(sync.call_count, 37)
+        self.assertLessEqual(max(counts), 8)
+        self.assertFalse(retained)
+        with mock.patch.object(os, "fsync", side_effect=OSError(errno.EIO, "writeback")), \
+                self.assertRaises(OSError):
+            manifest(fd, flush=True)
 
     def test_changed_source_sends_no_bytes(self):
         source = Path(self.asset["source"])

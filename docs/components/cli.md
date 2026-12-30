@@ -29,6 +29,12 @@ labherd help logs            # 跟随输出或分别读取标准输出和标准�
 labherd help pull            # 核对取回范围、冲突与确认方法
 labherd help-agent           # 给 AI Agent 阅读的操作指南
 labherd help-agent --json    # 给程序解析的命令、选项、示例和退出码
+labherd help-agent run --json  # 只取 run 的说明和相关调用约定
+labherd help-agent guide       # 列出任务教程
+labherd help-agent guide train # 跨机选卡、分盘、传参和确认
+labherd help-agent guide recover --json  # 实验、传输或取回中断后的核实步骤
+labherd help-agent guide pull  # 训练中查看文件、解决冲突并取回
+labherd help-agent template    # 输出可合入训练项目 AGENTS.md 的片段
 labherd nodes --free --json
 labherd doctor --node train --purpose output --need 50G --json
 ```
@@ -40,6 +46,62 @@ labherd doctor --node train --purpose output --need 50G --json
 自动化执行[单卡实验](#运行单卡实验)前，先用 `labherd runs --json` 核对 `runner.execution`。首次调用 `labherd run PROJECT --dry-run --json` 返回预览。只有用户确认了状态为 `ready` 的这份预览，才能用 `labherd run --confirm ID --json` 提交。请求中断或取消后，用 `labherd status ID --json` 核实原实验。查询退出码 0 只代表请求成功，训练成功需核对 `state=succeeded` 和 `exit_code=0`。
 
 查询和诊断时分开捕获标准输出、标准错误和退出码。即使退出码为 1 或 2，仍应读取已有的 JSON 报告。默认只读检查常返回 2，表示有条件尚未验证。先报告缺失的验证项，不要自动追加试写或启动容器。退出码 0 也不能保证有空闲卡，应单独检查 `nodes[].gpus[].load` 或 `reports[].free_gpus`。
+
+### 按需读取帮助
+
+单命令查询保留全量帮助的结构。例如 `labherd help-agent run --json` 只返回 `commands.run` 和相关规则，`--json` 也可放在命令名前。旧 CLI 不支持单项时，可读取全量帮助的同名条目。未知主题或多余参数会报错，不执行示例。帮助在离线环境也能用。
+
+- `fields` 以 JSON 路径说明关键字段，`[]` 表示数组元素。`states` 解释已有状态，列表与单条记录共用状态定义。字段可能省略或为 null，遇到未知状态先核实。列表命令兼有单项操作时按 `output` 区分返回结构，例如 `transfers resume` 直接返回一个任务。
+- `json_mode` 标记输出方式。`object` 为单个对象，`jsonl` 为逐行对象，`jsonl_on_watch` 只在加 `--watch` 时逐行返回，`none` 表示不接受 `--json`。示例中的 `--json` 不能代替预览或授权。
+- `guides` 索引三份教程。指定 `guide 名称` 或 `template` 默认输出 Markdown，加 `--json` 后读取 `markdown` 字段。教程的命令按步骤选用，涉及确认的命令须先核对预览，不要整段执行。
+
+| 要核实的操作 | 应保留的编号 | 查看进度 | 确认或恢复 |
+|---|---|---|---|
+| 实验 | 预览返回的 `id` | `status RUN_ID` | `run --confirm RUN_ID` |
+| 源码同步 | `prepare` 预览返回的 `id` | `jobs` | `prepare PROJECT --sync PREVIEW_ID` |
+| 副本复制或移动 | 提交后的任务 `id` 或预览的 `existing_job_id` | `transfers` | 首次确认在原命令追加 `--confirm TOKEN`，恢复用 `transfers resume JOB_ID` |
+| 取回或清理 | 预览的任务 `id` 和实验 `run_id` | `results RUN_ID` | 原操作加 `--confirm TASK_ID` |
+
+### 为训练项目接入 LabHerd Skill
+
+[独立 Skill](../../skills/labherd/SKILL.md) 可随项目之外的个人工具一起安装。将整个 `skills/labherd` 目录放在运行 AI Agent 的用户目录中。下面在仓库根目录安装到 Codex 的个人目录，遇到已有安装会停止，便于先检查本地修改。
+
+```bash
+(
+  set -eu
+  dest="${CODEX_HOME:-$HOME/.codex}/skills/labherd"
+  mkdir -p "$(dirname "$dest")"
+  mkdir "$dest"
+  cp -R skills/labherd/. "$dest/"
+)
+```
+
+在新会话中可以说“用 LabHerd 找一张至少剩余 20 GiB 的空闲卡，预览 demo 的训练，等我确认”，或用 `$labherd` 显式指定。Skill 允许按任务自动选择，实际操作仍沿用开发机已有的 CLI 登录、Runner 和授权。不需要把账号写进 Skill。仅访问帮助无需 Runner。
+
+如需让没有安装 Skill 的 Agent 也能找到命令，把 [项目模板](../../skills/labherd/assets/agents.md) 或 `labherd help-agent template` 的输出合并到**训练项目**的 `AGENTS.md`，保留原有说明。此命令只写标准输出，不改项目。CLI 与 Skill 共享[跨机训练](../../skills/labherd/references/train.md)、[异常恢复](../../skills/labherd/references/recover.md)和[结果取回](../../skills/labherd/references/pull.md)教程。只需更新使用方的 CLI 和 Skill，无需重启已有服务。
+
+## 从网页初始化个人配置
+
+在网页[注册并登记服务器账号](workspace.md#注册和登记服务器)。管理员可以[统一安装程序](../operations/deploy.md#为多人安装-cli)。每个人在开发机自己的 Linux 账号下运行以下命令，将地址换成实际网页地址。
+
+```bash
+labherd init --controller http://controller:8080
+```
+
+1. **登录工作区**。CLI 优先复用该地址的有效会话。首次使用或会话失效时输入网页用户名和密码。网页与 CLI 各自登录，使用同一工作区。内网 HTTP 未加密，请使用独立口令。
+2. **核对节点**。逐台确认 Linux 用户名、SSH 目标和各挂载点下的个人目录，留空跳过目录。只有 `--local gpu-01` 指定的节点使用本机身份。确认后创建权限为 `0600` 的配置，后续某一步失败仍会保留。
+3. **配置免密**。先尝试已有 SSH 公钥。首次连接时向管理员核实 OpenSSH 显示的指纹。指纹变更时停止安装。认证失败可选择用 `ssh-keygen` 生成无口令 Ed25519 专用密钥，由 `ssh-copy-id` 追加公钥。只在 OpenSSH 提示时输入服务器密码。私钥位于本人开发机 `~/.ssh/labherd/`，按工作区、节点和 SSH 目标隔离。配置中的 `labherd_key: true` 允许 CLI 和 Runner 复用对应密钥，不改写 SSH 配置。撤销时需在目标账号的 `authorized_keys` 中移除相应公钥。
+4. **检查权限**。核对账号、GPU 序号与 UUID、Docker 访问、rsync、挂载点及空间。默认检查目录权限，确认试写或显式传入 `--write-test` 后才在核实身份的目标目录临时写入 4 KiB、同步、改名、读回并清理。不会启动容器。自测容器 GPU 请另用 `doctor --gpu-test IMAGE`。每台机器的状态与挂载点同步到本人网页，原始诊断留在终端。
+5. **选择启动 Runner**。已有实例在线会跳过。启动后在前台等待，Ctrl+C 停止。留空源码目录只处理检查和存储，填写项目绝对路径可准备代码，执行实验与访问结果还需单独确认。启动不提交训练。再次运行 `labherd init` 可使用已绑定且与网页一致的配置复查和恢复，原文件保持不变。
+
+非交互、`--json` 或 `--dry-run` 需本人先用 `labherd login --controller URL --user NAME` 登录。默认只预览，不写配置或连接 SSH。确认后新建配置、检查并同步，不安装密钥或启动 Runner。检查 `written`、`reports` 和逐节点的 `synced`，同步失败时在终端复查。试写选项必须同时出现在预览和确认中。可重复指定 `--node` 和 `--storage`，不指定节点时预览本人全部登记。检查返回的用户、SSH 目标、挂载点、目录和写入路径，再用同一组选项与返回的 `confirm` 摘要确认。任何配置内容变化都需要重新预览。
+
+```bash
+labherd init --node gpu-01 --storage gpu-01=/data:/data/researcher --dry-run --json
+labherd init --node gpu-01 --storage gpu-01=/data:/data/researcher --confirm TOKEN --json
+```
+
+已有文件绝不会被覆盖。可用 `labherd init --config ~/.config/labherd/review.yaml` 生成新文件再手动合并，保留 `workspace_id`。新配置绑定登录账号，使用其他工作区会被拒绝。旧版无绑定的手写配置继续可用。各用户独立保管配置和会话，不共用一个 Linux 登录。网页修改不会自动变更本地授权。按需再配置原件、镜像和[运行环境](#配置运行环境)。
 
 ## 个人配置
 
@@ -212,11 +274,40 @@ labherd envs delete vision
 - `copy` 允许复制已授权原件和托管副本。源码原件走 `prepare`。`move` 和 `clean` 只接受托管副本。目标必须明确指定，`--disk` 支持目录或用途唯一的挂载点。移动、清理不修改项目的目标偏好。移走当前代码快照后，原目录下次同步重新建立基准。目标已有当前快照时保留原基准。
 - `delete` 只删除共享登记并解除所有项目的显式关联，包含已归档项目。原件、托管副本和手填配置保留。失去登记的副本仍可在存储页查看和清理。项目引用变化后旧确认失效。若源码内有数据，建议同时配置本机 `origins` 或 `.labherdignore`，避免解绑后将数据放进快照。
 - 每次操作都需核对个人账号、监控设备和挂载点。目标须能容纳整份副本。跨机传输通过开发机上的个人 SSH 流式转发，无需在开发机暂存数据集。仅保留目录、普通文件内容、可执行标志和指向树内的相对符号链接。链接中的 `..` 只允许出现在路径开头，避免穿过其他链接后越界。绝对链接、外部链接和特殊文件会使传输失败。Conda 副本未重写前缀，不能据此判定可直接运行。
+- 目标机分批并发同步文件和目录，接收下一批时可以继续写回上一批。发布前须等全部同步成功，再读回核对大小与 SHA-256。同步失败会中止操作，移动时保留来源。代码快照也会在发布前等待文件同步成功。升级开发机 CLI 并在空闲时重启个人 Runner 即可使用，无需在目标机安装工具或更改挂载参数。
+- `storage copy` 和 `storage move` 成功后，`labherd jobs --json` 的 `result.message` 与网页任务卡显示[分阶段耗时](workspace.md#查看传输进度)。这些时间适合比较同一资源在不同目标盘上的复制速度。
 - 文件落在 `.labherd/copies/用户ID/任务ID/data`，同级 `asset.json` 标识来源。不要手动修改托管内容。写满、断线、校验失败或文件变化时查看 `jobs` 和重新盘点的结果。清理失败可能同时保留新旧副本或留下 `.incoming-*`、`.removing-*` 目录，先核实任务和文件，再处理残留。不要在其他程序使用副本时移动或清理。
+
+## 控制副本传输
+
+从 rc.14 升级时配套更新 Controller、网页和开发机 CLI，在空闲时重启个人 Runner。无需额外数据库迁移、监控 Agent 升级或目标机常驻服务。用 `labherd transfers --json` 核对 `runner.transfers`。下列 `ID` 为传输任务编号，与资源位置编号和实验编号不同。
+
+```bash
+labherd transfers
+labherd transfers list --watch
+labherd transfers pause ID
+labherd transfers resume ID
+labherd transfers cancel ID
+```
+
+- 列表包含副本操作和代码同步。加 `--json` 获取 `runner` 和 `jobs[]`。持续查看每 5 秒输出一份，Ctrl+C 只结束查看。只有 `resumable=true` 的手动复制或移动可以控制。实验的准备过程用 `labherd status ID --watch`，取回用 `labherd results`。
+- `control` 非空表示请求待确认。暂停保留进度，恢复沿用任务编号并核对原件版本、目标和关联项目。相同请求命中未完成任务时，预览给出 `existing_job_id` 和 `existing_state`，查看或恢复旧任务即可。运行中的传输在目标机接管后不再接受暂停和取消。已发布内容不会因取消而回滚。清理失败时 `cleanup=true`，再次取消可重试清理。
+- 大文件中断后重新核实已有内容再补传。接收、目标接管、校验、落盘和发布是不同阶段。可查 `progress.reused_bytes`、`bytes_per_second`、`bytes`、`total_bytes` 和文件数，速度与剩余时间只针对当前阶段。连接中断或写满后先查看状态，恢复空间或网络后再恢复任务。来源改变或移动清理结果不明确时先用 `storage scan` 盘点。
+- 默认直接在指定磁盘接收，大数据集无需放入内存。大文件通常每 4 MiB 核实一个分块，小文件合并发送。恢复时两端重新读取对应内容，只在网络上补发缺失或损坏的块。若已收齐但查询中断，恢复会先核实目标机的后台任务或已发布副本。
+- 可在手动复制或移动的预览和确认命令中都追加 `--cache tmpfs`。目标内存充足时先接收到私有内存盘，再持久化到指定目录。仍需等待磁盘发布成功。临时数据只在目标机有效，重启后可能需要补传。源码快照使用所选磁盘。监控 Agent 不代用户执行。
+- 实验预览另支持 `--cache memory`。新增的环境或小数据集在内存中完整校验后即可只读挂载，同时后台落盘。已存在的有效副本优先直接复用。空间不足或内存挂载条件不满足时使用选定磁盘。运行时沿用原路径，输出和检查点写入磁盘。若实验结束时提示仍在落盘，稍后重新盘点。该参数与设置算子编译目录的 `--cache-disk` 相互独立。
+- 同一账号一次接收一份新的内存暂存。预估占用超过可用内存的一半、内存盘空间不足或已有另一份输入正在接收时，新任务使用所选磁盘。`/dev/shm` 禁止执行时仍可暂存环境，但从磁盘启动。若实际落盘失败，检查空间、配额和挂载，再恢复副本任务或重新预览实验。
+
+```bash
+labherd storage copy LOCATION --node train --disk /mnt/large --cache tmpfs
+labherd storage copy LOCATION --node train --disk /mnt/large --cache tmpfs --confirm TOKEN
+labherd run demo --node train --gpu 0 --disk /mnt/large --cache memory --dry-run
+labherd run --confirm RUN_ID
+```
 
 ## 运行单卡实验
 
-先按[工作区升级说明](workspace.md#备份和升级)应用至 0006，升级 Controller、网页和发起端 CLI。执行权限默认关闭。启用后，登录同一账号的人可以让个人 Runner 在授权节点的容器里运行程序、读取已挂载的输入和写入自己的实验目录。只在可信内网和个人设备上使用，命令参数会出现在实验记录中，不要放口令或令牌。
+先按[工作区升级说明](workspace.md#备份和升级)应用至 0008，升级 Controller、网页和发起端 CLI。执行权限默认关闭。启用后，登录同一账号的人可以让个人 Runner 在授权节点的容器里运行程序、读取已挂载的输入和写入自己的实验目录。只在可信内网和个人设备上使用，命令参数会出现在实验记录中，不要放口令或令牌。
 
 ### 配置运行环境
 
@@ -240,7 +331,7 @@ nodes:
 ```
 
 - 默认镜像为 `ubuntu:22.04`。使用 Conda 时，Runner 将环境副本只读挂回原前缀，设置 `CONDA_PREFIX`、程序路径和动态库搜索路径。需要额外激活脚本的项目请在源码里准备启动脚本。未指定环境时，镜像内要有 `python3` 和所需依赖。
-- 每个环境、数据集和附加输入都要有匹配的 `origins`。优先匹配开发机，其他节点仅在没有本机匹配且来源唯一时使用。预览会读取原件和选定盘的候选副本核对内容，大目录即使无需传输也需要时间。匹配则复用，缺少则在确认后复制。即使原件与目标同机也使用托管副本。
+- 每个环境、数据集和附加输入都要有匹配的 `origins`。优先匹配开发机，其他节点仅在没有本机匹配且来源唯一时使用。预览首次读取原件和候选副本核对内容。个人 Runner 为未变化的输入复用内容摘要，每次仍核实完整目录元数据、链接和挂载，重启后重新读取。匹配则复用，缺少则在确认后复制。即使原件与目标同机也使用托管副本。
 - 可在目标的 `image` 同级添加 `libraries`，例如 `libraries: [/opt/cuda/lib64/libcudart.so.12]`。只列出允许容器读取的具体库或工具链目录。库文件按原文件名挂载，目录挂回原路径。目录含 `bin/nvcc` 时会设置 `CUDA_HOME`。仅挂载运行库不足以编译 CUDA 扩展。
 - 验证容器先核对可见的唯一 GPU 和 Python 前缀，安装了 PyTorch 时再执行 CUDA 小样。检测到 `pdvc/ops/setup.py` 时会测试可变形注意力的前向和反向，必要时尝试编译并复测。目标镜像或授权工具链需提供兼容的编译器、头文件及其他构建依赖。错误与检查日志保留在目标机。
 - 其他项目可以在配置的顶层按源码绝对路径指定以下可选命令。命令在容器中运行，每个参数占一项。测试通过时复用已有扩展。编译脚本要向 `LABHERD_BUILD_DIR` 写入产物，再通过测试。缓存按账号、源码、环境、镜像、工具链、算力和检查命令隔离，使用时以只读方式加入 `PYTHONPATH`。

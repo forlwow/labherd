@@ -38,4 +38,18 @@ type StorageWork struct {
 	From   *Location `json:"from,omitempty"`
 	// Confirmation binds the queued operation to its source and referencing projects.
 	Confirmation string `json:"confirmation,omitempty"`
+	// Transfer is Controller-owned durable state. Workers receive the public
+	// control and attempt on Job, never the original confirmation binding.
+	Transfer *Transfer `json:"transfer,omitempty"`
+}
+
+// Transfer binds a resumable copy to its original approval and target mount.
+// Paused transfers use an inactive preparation slot so other work may proceed.
+type Transfer struct {
+	Runner  string `json:"runner_id"`
+	Mount   string `json:"mount"`
+	Attempt uint64 `json:"attempt"`
+	Control string `json:"control,omitempty"`
+	Sent    bool   `json:"sent,omitempty"`
+	State   string `json:"state,omitempty"`
 }

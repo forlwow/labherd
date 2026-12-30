@@ -45,7 +45,14 @@ def checked_asset(req):
             name = os.path.basename(root["path"])
             def see(verify):
                 return location(dict(req, verify_content=verify), asset, parent, name, root["path"])
-        loc, tree = see(True)
+        # A trusted Runner supplies only previously verified version/digest pairs.
+        # Never key on size/mtime alone. The version walks the entire tree and
+        # binds inode, mode, ctime, mount, links, and the managed copy metadata.
+        known = req.get("known")
+        loc, tree = see(not known)
+        if known and known["version"] != loc["version"]:
+            loc, tree = see(True)
+        content = tree.content.hexdigest() if tree.content else known["content"]
         if any(loc[k] != asset[k] for k in ("asset_id", "kind", "source")):
             raise ValueError("资源标识或来源已改变")
         pin = os.open(name, os.O_PATH | os.O_NOFOLLOW, dir_fd=parent)
@@ -55,5 +62,5 @@ def checked_asset(req):
             raise ValueError("输入类型或挂载异常")
         if see(False)[0] != loc or not os.path.samestat(os.stat(loc["path"], follow_symlinks=False), st):
             raise ValueError("读取时资源已变化")
-        return dict(location=loc, content=tree.content.hexdigest(), mount_id=mount_id(pin),
+        return dict(location=loc, content=content, mount_id=mount_id(pin),
                     identity=[st.st_dev, st.st_ino])

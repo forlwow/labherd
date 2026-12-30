@@ -3,6 +3,8 @@
 import base64
 import json
 import os
+import pwd
+import select
 import secrets
 import shlex
 import shutil
@@ -46,7 +48,8 @@ class WorkspaceTest(unittest.TestCase):
         self.assertEqual(result.returncode == 0, status in ("ready", "disabled"))
         self.assertNotIn("postgres://", result.stderr)
 
-    def api(self, endpoint, status=200, data=None, user=None, method=None, runner_key=None, results=False):
+    def api(self, endpoint, status=200, data=None, user=None, method=None, runner_key=None, results=False,
+            transfers=False):
         headers = {"X-LabHerd-Request": "workspace", "Content-Type": "application/json"}
         if user:
             headers.update({"Cookie": user[0], "X-LabHerd-User": user[1]})
@@ -54,6 +57,8 @@ class WorkspaceTest(unittest.TestCase):
             headers["X-LabHerd-Runner"] = runner_key
         if results:
             headers["X-LabHerd-Results"] = "1"
+        if transfers:
+            headers["X-LabHerd-Transfers"] = "1"
         request = Request(self.stack.url + "/api/v1/workspace/" + endpoint, headers=headers,
                           method=method, data=None if data is None else json.dumps(data).encode())
         try:
@@ -110,7 +115,7 @@ class WorkspaceTest(unittest.TestCase):
         self.stack = monitoring.DiskFullTest()
         self.addCleanup(self.stack.doCleanups)
         self.smi = "/bin/false"
-        if self._testMethodName in ("test_runner", "test_runs", "test_execution", "test_results"):
+        if self._testMethodName in ("test_runner", "test_runs", "test_two_users", "test_init", "test_init_wizard", "test_execution", "test_results", "test_transfers"):
             tmp = tempfile.TemporaryDirectory()
             self.addCleanup(tmp.cleanup)
             self.smi = Path(tmp.name) / "nvidia-smi"
@@ -135,6 +140,356 @@ esac
             self.smi.chmod(0o700)
         with patch.dict(os.environ, self.env):
             self.stack.start(subprocess.DEVNULL, nvidia_smi=self.smi)
+
+    def test_accounts(self):
+        self.admin("migrate")
+        self.stack.wait_for("/api/v1/nodes/check")
+        alice = dict(username="alice", password="短")
+        bob = dict(username="bob", password=secrets.token_hex(12))
+        self.api("register", 400, dict(alice, role="admin"))
+        self.api("register", 400, dict(alice, admin=True))
+        self.api("register", 400, dict(alice, password=" "))
+        self.api("register", 400, dict(alice, password="测" * 25))
+        self.api("register", 201, alice)
+        self.api("register", 409, alice)
+        self.api("register", 201, bob)
+        a = self.api("login", data=alice)
+        b = self.api("login", data=bob)
+        self.api("users", 401)
+        self.api("users", 403, user=a)
+        self.api("users", 403, dict(action="disable", id=b[1]), a)
+        self.api("accounts", 403, user=(b[0], a[1]))
+        row = dict(node_id="check", account="alice2", ssh_host="lab-gpu")
+        for bad in [
+            dict(user_id=b[1]),
+            dict(password="bad"),
+            dict(ssh_host="-oFail"),
+            dict(ssh_host="person@host"),
+            dict(account="x/y"),
+            dict(node_id="unknown"),
+        ]:
+            self.api("accounts", 400, {**row, **bad}, a)
+        self.api("accounts", data=row, user=a)
+        self.api("accounts", 409, row, a)
+        self.assertEqual(self.api("accounts", user=b)["accounts"], [])
+        self.api("accounts", data=dict(row, account="bob2"), user=b)
+        old = self.api("accounts", user=a)["accounts"][0]
+        report = dict(local=False, connection="pass", gpu="pass", docker="unknown", rsync="pass",
+                      disks=[dict(mount="/data", status="access")])
+        update = dict(node_id="check", revision=old["revision"], check=report)
+        self.api("accounts/check", 401, update)
+        self.api("accounts/check", 409, update, b)
+        for invalid in [dict(stderr="secret"), dict(gpu="ok"), dict(connection="fail"),
+                        dict(disks=[dict(mount="/data", status="fail", code="private")])]:
+            self.api("accounts/check", 400, dict(update, check={**report, **invalid}), a)
+        self.api("accounts/check", data=update, user=a)
+        latest = self.api("accounts", user=a)["checks"]["check"]
+        self.assertEqual(latest["check"], report)
+        self.assertTrue(latest["checked_at"])
+        self.assertEqual(self.api("accounts", user=b)["checks"], {})
+        self.api("accounts", 409, dict(old, remove=True), b)
+        self.api("accounts", 409, dict(old, ssh_host="other"), b)
+        self.sql("""CREATE FUNCTION full_disk() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN RAISE EXCEPTION 'disk full' USING ERRCODE = '53100'; END; $$;
+                    CREATE TRIGGER disk BEFORE INSERT OR UPDATE ON server_accounts
+                    FOR EACH ROW EXECUTE FUNCTION full_disk();""")
+        self.api("accounts/check", 503, update, a)
+        self.assertEqual(self.api("accounts", user=a)["checks"]["check"], latest)
+        self.api("accounts", 503, dict(old, account="alice3"), a)
+        self.health("write_failed")
+        self.assertEqual(self.api("accounts", user=a)["accounts"], [old])
+        self.stack.wait_for("/api/v1/nodes/check")
+        self.sql("DROP TRIGGER disk ON server_accounts")
+        self.api("accounts", data=dict(old, account="alice3"), user=a)
+        self.api("accounts/check", 409, update, a)
+        self.assertEqual(self.api("accounts", user=a)["checks"], {})
+        self.api("accounts", 409, dict(old, remove=True), a)
+        self.assertEqual(self.api("accounts", user=b)["accounts"][0]["account"], "bob2")
+        current = self.api("accounts", user=a)["accounts"][0]
+        self.api("accounts", data=dict(current, remove=True), user=a)
+        self.assertEqual(self.api("accounts", user=a)["accounts"], [])
+        self.api("password", 400, dict(current="wrong", password="new"), a)
+        self.api("password", 403, dict(current="短", password="new"), (a[0], b[1]))
+        self.api("password", data=dict(current="短", password="new"), user=a)
+        self.api("accounts", 401, user=a)
+        self.api("login", 401, alice)
+        a = self.api("login", data=dict(alice, password="new"))
+        self.assertEqual(a[1], self.api("accounts", user=a)["user_id"])
+        self.health("ready")
+        self.sql((monitoring.BIN.parent / "migrations/0008_account_checks.down.sql").read_text())
+        self.health("migration_required")
+        self.sql((monitoring.BIN.parent / "migrations/0007_accounts.down.sql").read_text())
+        self.health("migration_required")
+        self.admin("migrate")
+        self.health("ready")
+        self.assertEqual(self.api("session", user=b)["user"]["username"], "bob")
+
+    def test_init(self):
+        """Two private CLI homes import only their own web settings, with simulated SSH."""
+        self.admin("migrate")
+        self.stack.wait_for("/api/v1/nodes/check")
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        people = {}
+        for name in ("alice", "bob"):
+            password = secrets.token_hex(10)
+            creds = dict(username=name, password=password)
+            self.api("register", 201, creds)
+            web = self.api("login", data=creds)
+            self.api("accounts", data=dict(node_id="check", account=name + "2", ssh_host="gpu-" + name), user=web)
+            self.api("projects", 201, dict(name="trial", source_path="/" + name), web)
+            home = root / name
+            home.mkdir()
+            (home / "rsync").symlink_to("/bin/true")
+            probe = dict(
+                account=name + "2",
+                rsync=dict(status="pass"),
+                gpu=dict(status="pass"),
+                docker=dict(status="pass"),
+                devices=[dict(index=0, container=dict(status="unknown"))],
+            )
+            ssh = home / "ssh"
+            ssh.write_text(
+                '#!/bin/sh\necho "$@" >> "$XDG_CONFIG_HOME/probe"\necho ' + shlex.quote(json.dumps(probe)) + "\n"
+            )
+            ssh.chmod(0o700)
+            env = dict(
+                os.environ,
+                XDG_CONFIG_HOME=str(home),
+                LABHERD_CONFIG="",
+                LABHERD_CONTROLLER_URL="",
+                PATH=str(home) + os.pathsep + os.environ["PATH"],
+            )
+            people[name] = (env, password, web[1])
+
+        def cli(name, *args, stdin=None, success=True):
+            env = people[name][0]
+            result = subprocess.run(
+                [monitoring.BIN / "labherd", *args, "--json"],
+                env=env,
+                input=stdin,
+                text=True,
+                capture_output=True,
+                timeout=15,
+            )
+            self.assertEqual(result.returncode == 0, success, result.stderr)
+            if stdin:
+                self.assertNotIn(stdin, result.stdout + result.stderr)
+            if success:
+                return json.loads(result.stdout)
+
+        for name, (_, password, uid) in people.items():
+            home = root / name
+            cli(name, "login", "--controller", self.stack.url, "--user", name, stdin=password)
+            args = ("init",) if name == "alice" else ("init", "--controller", self.stack.url)
+            plan = cli(name, *args, "--dry-run")
+            target = name + "2@gpu-" + name
+            self.assertEqual(plan["user_id"], uid)
+            self.assertEqual(plan["nodes"]["check"]["ssh"], target)
+            self.assertFalse((home / "probe").exists())
+            cfg = home / "labherd/config.yaml"
+            self.assertFalse(cfg.exists())
+            result = cli(name, *args, "--confirm", plan["confirm"])
+            self.assertTrue(result["written"])
+            self.assertEqual(result["synced"], {"check": True})
+            self.assertIn(target, (home / "probe").read_text())
+            self.assertEqual(cfg.stat().st_mode & 0o777, 0o600)
+            self.assertNotIn(password, cfg.read_text())
+            self.assertEqual(cli(name, "projects", "show", "trial")["source_path"], "/" + name)
+        cli("alice", "login", "--user", "bob", stdin=people["bob"][1], success=False)
+        self.assertEqual(cli("alice", "projects", "show", "trial")["source_path"], "/alice")
+
+    def test_init_wizard(self):
+        """A real terminal logs in, checks local permissions and opts into a foreground Runner."""
+        self.admin("migrate")
+        self.stack.wait_for("/api/v1/nodes/check")
+        creds = dict(username="alice", password=secrets.token_hex(10))
+        self.api("register", 201, creds)
+        web = self.api("login", data=creds)
+        self.api("accounts", data=dict(node_id="check", account=pwd.getpwuid(os.getuid()).pw_name,
+                                       ssh_host="test"), user=web)
+        home = self.smi.parent
+        source = home / "code"
+        source.mkdir()
+        (home / "rsync").symlink_to("/bin/true")
+        (home / "docker").write_text("#!/bin/sh\necho 25.0.0\n")
+        (home / "docker").chmod(0o700)
+        env = dict(os.environ, HOME=str(home), XDG_CONFIG_HOME=str(home), LABHERD_CONFIG="",
+                   LABHERD_CONTROLLER_URL="", PATH=str(home) + os.pathsep + os.environ["PATH"])
+        with monitoring.HTTP.open(self.stack.url + "/api/v1/nodes/check", timeout=5) as response:
+            mounts = [d["mount_point"] for d in json.load(response)["host"]["disks"] or []]
+        disk = home / "personal"
+        mount = subprocess.check_output(["findmnt", "-T", str(home), "-no", "TARGET"], text=True).strip()
+        args = ["--storage", f"check={mount}:{disk}"] if mount in mounts else []
+
+        def wizard(*flags):
+            master, slave = os.openpty()
+            self.addCleanup(os.close, master)
+            with os.fdopen(slave, "rb") as tty:
+                proc = subprocess.Popen([monitoring.BIN / "labherd", "init", *flags], env=env,
+                                        stdin=tty, stdout=tty, stderr=tty)
+            self.addCleanup(monitoring.stop, proc)
+            buf = bytearray()
+
+            def answer(prompt, value=None):
+                deadline = time.monotonic() + 12
+                while prompt.encode() not in buf:
+                    if time.monotonic() > deadline or proc.poll() is not None:
+                        self.fail("missing terminal prompt " + prompt)
+                    if select.select([master], [], [], 0.1)[0]:
+                        try:
+                            buf.extend(os.read(master, 4096))
+                        except OSError:
+                            self.fail("terminal closed before " + prompt)
+                self.assertNotIn(creds["password"].encode(), buf)
+                del buf[:buf.index(prompt.encode()) + len(prompt.encode())]
+                if value is not None:
+                    os.write(master, (value + "\n").encode())
+            return proc, answer
+
+        proc, answer = wizard("--controller", self.stack.url, "--local", "check", *args)
+        answer("网页用户名", "alice")
+        answer("工作区密码")
+        time.sleep(0.05)
+        answer("输入隐藏", creds["password"])
+        answer("导入此节点", "y")
+        if not args:
+            for _ in mounts:
+                answer("回车跳过", "")
+        answer("确认新建", "y")
+        if args:
+            answer("临时写入", "y")
+        answer("现在启动个人前台 Runner", "y")
+        answer("授权源码目录", str(source))
+        answer("授权源码目录", "")
+        answer("授权在这些源码目录", "n")
+        answer("Runner 已上线")
+        page = self.api("accounts", user=web)
+        self.assertTrue(page["runner_online"])
+        report = page["checks"]["check"]["check"]
+        self.assertTrue(report["local"])
+        self.assertEqual(report["gpu"], "pass")
+        if args:
+            self.assertEqual(report["disks"], [dict(mount=mount, status="pass")])
+            self.assertFalse(disk.exists())
+        config = home / "labherd/config.yaml"
+        original = config.read_bytes()
+        again, answer = wizard()
+        answer("确认使用已有配置", "y")
+        if args:
+            answer("临时写入", "")
+        answer("本人 Runner 已在线")
+        self.assertEqual(again.wait(timeout=5), 0)
+        self.assertEqual(config.read_bytes(), original)
+        if args:
+            check = self.api("accounts", user=web)["checks"]["check"]["check"]
+            self.assertEqual(check["disks"], [dict(mount=mount, status="access")])
+        monitoring.stop(proc)
+        self.assertFalse(self.api("accounts", user=web)["runner_online"])
+
+    def test_admin(self):
+        self.admin("migrate")
+        creds = dict(username="admin", password=secrets.token_urlsafe(16))
+        self.admin("create-user", "admin", password=creds["password"])
+        first = self.api("login", data=creds)
+        self.api("users", 403, user=first)
+        self.admin("grant-admin", "admin")
+        self.api("users", 401, user=first)
+        admin = self.api("login", data=creds)
+        self.assertTrue(self.api("session", user=admin)["user"]["admin"])
+        self.api("users", 400, dict(action="disable", id=admin[1]), admin)
+        user = dict(username="newuser", password="abc")
+        self.api("users", 400, dict(user, action="create", role="admin"), admin)
+        self.api("users", data=dict(user, action="create", role="user"), user=admin)
+        result = self.api("users", user=admin)
+        self.assertNotIn("password", str(result))
+        self.assertNotIn("ssh_host", str(result))
+        other = self.api("login", data=user)
+        key = secrets.token_urlsafe(32)
+        node = dict(node_id="check", alias="gpu", storage=[])
+        self.api("runner/register", 201, dict(name="other", nodes=[node]), other, runner_key=key)
+        self.api("users", data=dict(action="disable", id=other[1]), user=admin)
+        self.api("runner/poll", 401, {}, other, runner_key=key)
+        self.api("login", 401, user)
+        self.api("users", data=dict(action="enable", id=other[1]), user=admin)
+        self.api("accounts", 401, user=other)
+        other = self.api("login", data=user)
+        self.api("users", data=dict(action="reset", id=other[1], password="new"), user=admin)
+        self.api("projects", 401, user=other)
+        self.api("login", 401, user)
+        self.api("login", data=dict(user, password="new"))
+        self.admin("revoke-admin", "admin")
+        self.api("users", 401, user=admin)
+
+    def test_two_users(self):
+        self.admin("migrate")
+        self.stack.wait_for("/api/v1/nodes/check")
+        rows = []
+        for name in ("first", "second"):
+            creds = dict(username=name, password=secrets.token_hex(10))
+            self.api("register", 201, creds)
+            person = self.api("login", data=creds)
+            key = secrets.token_urlsafe(32)
+            node = dict(node_id="check", alias="gpu", storage=[dict(mount="/", path="/" + name)])
+            config = dict(name="dev", nodes=[node], storage_ops=True, execution=True)
+            self.api("runner/register", 201, config, person, runner_key=key)
+            project = self.api(
+                "projects", 201, dict(name="same", source_path="/project", command="python train.py"), person
+            )
+            target = dict(node_id="check", gpu_uuid="GPU-abc", storage="/" + name)
+            run = self.api("runs/preview", 201, dict(project_id=project["id"], revision=1, target=target), person)[
+                "id"
+            ]
+            spec = self.api("runner/runs", data={}, user=person, runner_key=key)["runs"]
+            self.assertEqual([(r["id"], r["owner"]) for r in spec], [(run, person[1])])
+            plan = dict(
+                argv=["python", "train.py"],
+                digest="digest",
+                binding="ok",
+                inputs=[],
+                image="image",
+                image_id="digest",
+                snapshot_id=run,
+                sync_digest="base",
+                output_path="/" + name + "/.labherd/runs/" + run + "/output",
+            )
+            self.api(
+                "runner/runs",
+                data=dict(updates=[dict(id=run, state="ready", plan=plan)]),
+                user=person,
+                runner_key=key,
+            )
+            rows.append((person, key, run))
+        for (person, key, run), (other, other_key, other_run) in (rows, rows[::-1]):
+            self.api("runner/runs", 403, {}, person, runner_key=other_key)
+            self.api("runs/" + other_run, 404, user=person)
+            self.api("runs/" + other_run + "/cancel", 404, {}, person)
+            self.api("runs/" + other_run + "/confirm", 404, {}, person)
+            self.assertEqual([r["id"] for r in self.api("runs", user=person)["runs"]], [run])
+
+        def confirm(row):
+            person, _, run = row
+            req = Request(
+                self.stack.url + "/api/v1/workspace/runs/" + run + "/confirm",
+                data=b"{}",
+                headers={
+                    "Cookie": person[0],
+                    "X-LabHerd-User": person[1],
+                    "X-LabHerd-Request": "workspace",
+                    "Content-Type": "application/json",
+                },
+            )
+            try:
+                with monitoring.HTTP.open(req, timeout=10) as resp:
+                    return resp.status
+            except HTTPError as exc:
+                with exc:
+                    return exc.code
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            self.assertEqual(sorted(pool.map(confirm, rows)), [200, 409])
+        self.assertEqual(self.sql("SELECT count(*) FROM runs WHERE confirmed_at IS NOT NULL"), "1")
 
     def test_optional_expiry(self):
         self.admin("migrate")
@@ -230,6 +585,227 @@ esac
         self.api(route, data=dict(confirm=preview["confirm"]), user=user)
         for locations in (self.api("storage", user=user)["locations"], scan([origin, copy])):
             self.assertEqual([loc.get("copy_id") for loc in locations], ["one"])
+
+    def test_transfers(self):
+        self.admin("migrate")
+        password = secrets.token_hex(16)
+
+        def account(name):
+            self.admin("create-user", name, password=password)
+            return self.api("login", data=dict(username=name, password=password))
+
+        user, other = account("owner"), account("second")
+        key = secrets.token_urlsafe(32)
+        nodes = [dict(node_id="check", alias="target", storage=[dict(path="/work", mount="/")]),
+                 dict(node_id="src", alias="source", storage=[dict(path="/old", mount="/")])]
+        config = dict(name="runner", nodes=nodes, transfers=True, execution=True, storage_ops=True)
+
+        def register(enabled=True):
+            caps = self.api("runner/register", 201, config, user, runner_key=key, transfers=enabled)
+            self.assertTrue(caps["transfers"])
+            self.assertEqual(self.api("jobs?transfers=1", user=user)["runner"].get("transfers", False), enabled)
+
+        def poll(**body):
+            return self.api("runner/poll", data=body, user=user, runner_key=key)["job"]
+
+        def current():
+            return self.api("preparations?transfers=1", user=user)["jobs"][0]
+
+        def storage(req, status=200):
+            return self.api("storage", status, req, user)
+
+        def control(op, status=200, **body):
+            return self.api("jobs/" + job["id"] + "/" + op, status, body, user)
+
+        register(False)  # The declaration in JSON must not bypass negotiation.
+        dataset = self.api("datasets", 201, dict(name="images", path="/data"), user)
+        origin = dict(kind="dataset", asset_id=dataset["id"], name="images", source="/data",
+                      version="v1", bytes=10, files=1, node_id="src", path="/data", root="", mount="/")
+        scan = storage(dict(action="scan"), 201)
+        poll(id=poll()["id"], result=dict(inventory=dict(locations=[origin])))
+        self.api("jobs/" + scan["id"] + "/pause", 409, {}, user)
+        self.assertEqual(self.api("jobs?transfers=1", user=user)["jobs"], [])
+        loc = self.api("storage", user=user)["locations"][0]
+        req = dict(action="copy", id=loc["id"], node_id="check", root="/work", cache="tmpfs")
+        storage(req, 409)
+        project = self.api("projects", 201, dict(name="demo", source_path="/code", command="python train.py"), user)
+        target = dict(node_id="check", storage="/work", gpu_uuid="GPU-abc", cache="memory")
+        run = dict(project_id=project["id"], revision=1, target=target)
+        self.api("runs/preview", 409, run, user)
+        poll(stop=True)
+        register()
+        self.stack.wait_for("/api/v1/nodes/check")
+        self.api("targets/" + project["id"], 400, dict(revision=1, target=target), user, method="PUT")
+        self.api("preparations", 400, dict(run, action="check"), user)
+        self.api("runs/preview", 400, dict(run, target=dict(target, cache="other")), user)
+        for cache in ["memory", "tmpfs"]:
+            preview = self.api("runs/preview", 201, dict(run, target=dict(target, cache=cache)), user)
+            self.assertEqual(preview["work"]["target"]["cache"], cache)
+        storage(dict(req, cache="memory"), 400)
+        storage(dict(action="scan", cache="tmpfs"), 400)
+        confirmation, concurrent_token = storage(req)["confirm"], storage(req)["confirm"]
+        storage(dict(req, cache="", confirm=confirmation), 409)
+        job = storage(dict(req, confirm=confirmation), 201)
+        storage(dict(req, confirm=concurrent_token), 409)
+        self.assertTrue(job["resumable"])
+        self.assertEqual(job["attempt"], 1)
+        self.assertNotIn("transfer", job["request"]["storage_work"])
+        self.assertEqual(storage(req)["existing_job_id"], job["id"])
+        self.assertEqual(storage(dict(req, confirm=confirmation))["id"], job["id"])
+        self.assertEqual(len(self.api("jobs?transfers=1", user=user)["jobs"]), 1)
+        self.api("jobs/" + job["id"] + "/pause", 404, {}, other)
+        self.assertEqual(control("pause")["state"], "paused")
+        self.assertIsNone(poll())
+        self.assertEqual(storage(req)["existing_state"], "paused")
+        storage(dict(action="scan"), 201)
+        control("resume", 409)
+        poll(id=poll()["id"], result=dict(inventory=dict(locations=[origin])))
+        self.assertEqual(control("resume")["attempt"], 2)
+        self.assertEqual(self.api("storage", user=user)["last_job"]["id"], job["id"])
+        self.assertEqual(self.api("preparations?latest=1", user=user)["jobs"][0]["id"], job["id"])
+        claim = poll()
+        self.assertEqual(claim["request"]["target"]["cache"], "tmpfs")
+        self.assertNotIn("transfer", claim["request"]["storage_work"])
+        self.assertEqual(poll()["attempt"], 2)
+        control("pause", 409, attempt=1)
+        self.api("runner/poll", 409, dict(id=job["id"]), user, runner_key=key)
+        progress = dict(stage="receive", bytes=7, total_bytes=10, files=0, total_files=1,
+                        reused_bytes=3, bytes_per_second=2)
+        beat = dict(id=job["id"], attempt=2)
+        self.api("runner/poll", 400, dict(beat, progress=dict(progress, reused_bytes=11)), user, runner_key=key)
+        poll(**beat, progress=progress)
+        self.assertEqual(current()["progress"], progress)
+        poll(**beat)
+        self.assertNotIn("bytes_per_second", current()["progress"])
+        self.sql("""CREATE FUNCTION transfer_full() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN RAISE EXCEPTION 'disk full' USING ERRCODE = '53100'; END; $$;
+                    CREATE TRIGGER disk BEFORE UPDATE ON preparations FOR EACH ROW EXECUTE FUNCTION transfer_full();""")
+        control("pause", 503)
+        self.api("runner/poll", 503, dict(beat, progress=progress), user, runner_key=key)
+        self.assertNotIn("control", current())
+        self.sql("DROP TRIGGER disk ON preparations")
+        self.assertEqual(control("pause", attempt=2)["control"], "pause")
+        self.assertEqual(poll(**beat)["control"], "pause")
+        control("cancel", 409)
+        self.api("runner/poll", 409, dict(beat, failed=True, result={}, control="cancel"), user, runner_key=key)
+        ack = dict(beat, failed=True, result=dict(message="paused"), control="pause")
+        poll(**ack)
+        poll(**ack)
+        self.assertEqual(current()["state"], "paused")
+        self.assertEqual(current()["progress"]["bytes"], 7)
+        self.assertNotIn("bytes_per_second", current()["progress"])
+        self.assertEqual(control("resume")["attempt"], 3)
+        poll(**ack)  # Lost reply may arrive after a new attempt.
+        self.assertEqual(poll()["attempt"], 3)
+        self.api("runner/poll", 409, beat, user, runner_key=key)
+        self.sql("UPDATE runners SET updated_at=now()-interval '40 seconds'")
+        self.api("runner/poll", 403, {}, user, runner_key=key)
+        self.assertEqual(current()["state"], "queued")
+        previous_key, key = key, secrets.token_urlsafe(32)
+        register()
+        self.api("runner/poll", 403, {}, user, runner_key=previous_key)
+        claim = poll()
+        self.assertEqual((claim["id"], claim["attempt"]), (job["id"], 4))
+        self.assertEqual(claim["request"]["storage_work"]["from"]["version"], "v1")
+        poll(id=job["id"], attempt=4, failed=True, result=dict(message="ENOSPC", shortfall_bytes=9))
+        self.assertEqual(current()["result"]["shortfall_bytes"], 9)
+        self.assertEqual(current()["progress"]["bytes"], 7)
+        self.assertEqual(control("resume")["attempt"], 5)
+        self.assertEqual(poll()["attempt"], 5)
+        poll(stop=True)
+        self.assertEqual(current()["state"], "queued")
+        register(False)
+        self.assertEqual(current()["state"], "failed")
+        control("resume", 409)
+        self.assertIsNone(poll())
+        poll(stop=True)
+        register()
+        self.api("projects", 201, dict(name="new", source_path="/src", dataset_id=dataset["id"]), user)
+        control("resume", 409)  # Original confirmation is no longer valid.
+        poll(stop=True)
+        self.assertEqual(control("cancel")["control"], "cancel")
+        register()
+        claim = poll()
+        self.assertEqual(claim["control"], "cancel")
+        self.assertNotIn("assets", claim["request"]["storage_work"])
+        self.api("runner/poll", 409, dict(id=job["id"], attempt=claim["attempt"], result={}), user, runner_key=key)
+        poll(id=job["id"], attempt=claim["attempt"], failed=True, control="cleanup_failed",
+             result=dict(message="cleanup denied"))
+        self.assertTrue(current()["cleanup"])
+        control("resume", 409)
+        control("cancel")
+        claim = poll()
+        poll(id=job["id"], attempt=claim["attempt"], failed=True, control="cancel", result=dict(message="ok"))
+        self.assertEqual(control("cancel")["state"], "canceled")
+        self.assertFalse(current().get("resumable"))
+        self.assertNotIn("progress", current())
+        self.assertNotIn("existing_job_id", storage(req))
+        self.assertEqual(storage(dict(req, confirm=confirmation))["state"], "canceled")
+        control("resume", 409)
+
+        # Losing a control race to publication must not erase its successful result.
+        token = storage(req)["confirm"]
+        job = storage(dict(req, confirm=token), 201)
+        self.assertEqual(poll()["id"], job["id"])
+        control("cancel")
+        self.assertIsNone(poll(id=job["id"], attempt=1, progress=dict(stage="publish")))
+        self.assertNotIn("control", current())
+        old = dict(origin, path="/old/.labherd/copies/copy/data", copy_id="copy", root="/old")
+        poll(id=job["id"], attempt=1, result=dict(inventory=dict(locations=[origin, old])))
+        self.assertEqual(current()["state"], "done")
+        self.assertEqual(storage(dict(req, confirm=token))["id"], job["id"])
+        self.assertNotIn("existing_job_id", storage(req))
+        control("cancel", 409)
+        # A lost claim response and a cancel may cross before execution.
+        job = storage(dict(req, confirm=storage(req)["confirm"]), 201)
+        self.assertEqual(poll()["id"], job["id"])
+        control("cancel")
+        self.assertTrue(poll()["cleanup"])
+        poll(id=job["id"], attempt=1, progress=dict(stage="scan"))
+        poll(id=job["id"], attempt=1, failed=True, control="cancel", result=dict(message="discarded"))
+        self.assertEqual(current()["state"], "canceled")
+        job = storage(dict(req, confirm=storage(req)["confirm"]), 201)
+        self.assertEqual(poll()["id"], job["id"])
+        control("cancel")
+        for stage in ["received", "verify", "memory", "persist"]:
+            self.assertIsNone(poll(id=job["id"], attempt=1, progress=dict(stage=stage)))
+            control("pause", 409)
+        poll(id=job["id"], attempt=1, failed=True, result=dict(message="writeback failed"))
+        self.assertFalse(current().get("cleanup"))
+        self.assertEqual(control("resume")["attempt"], 2)
+        self.assertEqual(poll()["id"], job["id"])
+        poll(id=job["id"], attempt=2, result=dict(inventory=dict(locations=[origin, old])))
+        for bad_result in [{}, dict(shortfall_bytes=1, inventory=dict(locations=[]))]:
+            job = storage(dict(req, confirm=storage(req)["confirm"]), 201)
+            claim = poll()
+            self.assertEqual(claim["id"], job["id"])
+            for _ in range(2):
+                poll(id=job["id"], attempt=claim["attempt"], result=bad_result)
+            self.assertEqual(current()["state"], "failed")
+            self.assertEqual(len(self.api("storage", user=user)["locations"]), 2)
+            control("cancel")
+            claim = poll()
+            poll(id=job["id"], attempt=claim["attempt"], failed=True, control="cancel", result=dict(message="ok"))
+        # A Runner that disappears after publishing a move cannot prove that
+        # the source still exists. Make the user rescan before retrying.
+        old_id = self.api("storage", user=user)["locations"][1]["id"]
+        move = dict(req, action="move", id=old_id)
+        job = storage(dict(move, confirm=storage(move)["confirm"]), 201)
+        self.assertEqual(poll()["id"], job["id"])
+        poll(id=job["id"], attempt=1, progress=dict(stage="clean"))
+        control("cancel", 409)
+        control("pause", 409)
+        poll(stop=True)
+        self.assertEqual(current()["state"], "failed")
+        self.assertTrue(self.api("storage", user=user)["locations"][1]["unverified"])
+        register()
+        control("resume", 409)
+        storage(dict(action="scan"), 201)
+        poll(id=poll()["id"], result=dict(inventory=dict(locations=[origin, old])))
+        self.assertEqual(control("resume")["state"], "queued")
+        self.assertEqual(poll()["id"], job["id"])
+        poll(id=job["id"], attempt=2, result=dict(inventory=dict(locations=[origin])))
+        self.assertEqual(current()["state"], "done")
 
     def test_runs(self):
         self.admin("migrate")

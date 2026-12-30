@@ -15,6 +15,7 @@ import (
 
 // Session contains public account information, never credentials or session tokens.
 type Session struct {
+	Admin     bool       `json:"admin,omitempty"`
 	ID        string     `json:"id"`
 	Username  string     `json:"username"`
 	Role      string     `json:"role"`
@@ -58,9 +59,9 @@ func (s *Store) login(ctx context.Context, name, password string) (Session, stri
 	var user Session
 	// 验密后再次检查账号并锁定，保证与停用、改密及撤销会话串行。
 	err = pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
-		if err := tx.QueryRow(ctx, `SELECT id, username, role FROM users
+		if err := tx.QueryRow(ctx, `SELECT id, username, role, is_admin FROM users
 		    WHERE username=$1 AND password_hash=$2 AND NOT disabled FOR UPDATE`, name, hash).
-			Scan(&user.ID, &user.Username, &user.Role); err != nil {
+			Scan(&user.ID, &user.Username, &user.Role, &user.Admin); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, `DELETE FROM sessions WHERE expires_at <= now() OR id IN
@@ -82,10 +83,10 @@ func (s *Store) login(ctx context.Context, name, password string) (Session, stri
 
 func (s *Store) session(ctx context.Context, token string) (Session, error) {
 	var user Session
-	err := s.db.QueryRow(ctx, `SELECT u.id, u.username, u.role, NULLIF(s.expires_at,$2)
+	err := s.db.QueryRow(ctx, `SELECT u.id, u.username, u.role, u.is_admin, NULLIF(s.expires_at,$2)
 	    FROM sessions s JOIN users u ON u.id=s.user_id
 	    WHERE token_hash=$1 AND expires_at>now() AND NOT u.disabled`, digest(token), persistentExpiry).
-		Scan(&user.ID, &user.Username, &user.Role, &user.ExpiresAt)
+		Scan(&user.ID, &user.Username, &user.Role, &user.Admin, &user.ExpiresAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		err = errUnauthorized
 	}

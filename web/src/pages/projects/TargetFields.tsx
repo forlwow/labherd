@@ -34,7 +34,14 @@ export function TargetFields({
             choices.map((n) => n.node_id),
           ),
         ]}
-        onChange={(e) => onChange({ node_id: e.currentTarget.value, storage: '', gpu_uuid: '' })}
+        onChange={(e) =>
+          onChange({
+            node_id: e.currentTarget.value,
+            storage: '',
+            gpu_uuid: '',
+            ...(run && target.cache && { cache: target.cache }),
+          })
+        }
       />
       {candidate && (
         <>

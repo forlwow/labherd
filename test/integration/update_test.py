@@ -30,6 +30,26 @@ class UpdateTest(unittest.TestCase):
             mock.start()
             self.addCleanup(mock.stop)
 
+    def test_shared_cli_install(self):
+        script = Path(update.__file__).with_name("install-cli.sh")
+        env = dict(os.environ, DESTDIR=str(Path.cwd()))
+        binary = Path("cli")
+        target = Path("usr/local/bin/labherd")
+        previous = Path("personal")
+        previous.write_text("private")
+        target.parent.mkdir(parents=True)
+        target.symlink_to(previous.resolve())
+        binary.write_text("first version")
+        subprocess.run([script, binary], env=env, check=True)
+        self.assertEqual(previous.read_text(), "private")
+        self.assertFalse(target.is_symlink())
+        self.assertEqual(target.stat().st_mode & 0o777, 0o755)
+        binary.write_text("")
+        result = subprocess.run([script, binary], env=env, capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(target.read_text(), "first version")
+        self.assertEqual(list(target.parent.iterdir()), [target])
+
     def test_restore_env_before_restarting_old_image(self):
         old = "LABHERD_VERSION=v1.0.0\nLABHERD_HTTP_LISTEN=:8001\n"
         update.ENV.write_text(old)

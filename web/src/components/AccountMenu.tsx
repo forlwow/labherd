@@ -11,10 +11,12 @@ import {
 } from '@mantine/core';
 import { useState, type FormEvent } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router';
-import { login, logout, workspaceError } from '../api/workspace';
+import { login, logout, send, workspaceError } from '../api/workspace';
 import type { SessionState } from '../api/useSession';
 
 export function AccountMenu({ session }: { session: SessionState }) {
+  const [isRegister, setRegister] = useState(false);
+  const [notice, setNotice] = useState('');
   const [isOpen, setOpen] = useState(false);
   const [isBusy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -25,6 +27,8 @@ export function AccountMenu({ session }: { session: SessionState }) {
   function handleClose() {
     if (isBusy) return;
     setOpen(false);
+    setRegister(false);
+    setNotice('');
     setError('');
   }
 
@@ -35,8 +39,21 @@ export function AccountMenu({ session }: { session: SessionState }) {
     setError('');
     setBusy(true);
     try {
-      const result = await login(String(form.get('username')).trim(), String(form.get('password')));
+      const username = String(form.get('username')).trim();
+      const password = String(form.get('password'));
+      if (isRegister) {
+        if (password !== form.get('confirm')) {
+          setError('两次输入的密码不一致');
+          return;
+        }
+        await send('register', 'POST', { username, password });
+        setRegister(false);
+        setNotice('注册成功，请用新账号登录。');
+        return;
+      }
+      const result = await login(username, password);
       await session.update(result);
+      setNotice('');
       setOpen(false);
     } catch (e) {
       setError(workspaceError(e));
@@ -50,7 +67,8 @@ export function AccountMenu({ session }: { session: SessionState }) {
     setBusy(true);
     try {
       await session.update(await logout());
-      if (location.pathname === '/projects') void navigate('/', { replace: true });
+      if (['/projects', '/account'].includes(location.pathname))
+        void navigate('/', { replace: true });
     } catch (e) {
       setError(workspaceError(e));
     } finally {
@@ -104,7 +122,17 @@ export function AccountMenu({ session }: { session: SessionState }) {
             </Button>
           </Menu.Target>
           <Menu.Dropdown>
-            <Menu.Label>{user.role === 'user' ? '个人账号' : '只读账号'}</Menu.Label>
+            <Menu.Label>
+              {user.admin ? '管理员' : user.role === 'user' ? '个人账号' : '只读账号'}
+            </Menu.Label>
+            <Menu.Item component={Link} to="/account">
+              账号设置
+            </Menu.Item>
+            {user.admin && (
+              <Menu.Item component={Link} to="/account?tab=users">
+                用户管理
+              </Menu.Item>
+            )}
             <Menu.Item component={Link} to="/">
               返回监控
             </Menu.Item>
@@ -141,7 +169,7 @@ export function AccountMenu({ session }: { session: SessionState }) {
         onClose={handleClose}
         title={
           <Text span fw={650} size="lg">
-            登录 LabHerd
+            {isRegister ? '注册 LabHerd' : '登录 LabHerd'}
           </Text>
         }
         centered
@@ -151,8 +179,11 @@ export function AccountMenu({ session }: { session: SessionState }) {
         <form onSubmit={handleLogin}>
           <Stack gap="md">
             <Text size="sm" c="dimmed">
-              使用工作区账号。查看监控无需登录。
+              {isRegister
+                ? '注册后即可使用个人工作区。服务器账号和 SSH 权限需另行配置。'
+                : '使用工作区账号。查看监控无需登录。'}
             </Text>
+            {notice && <Alert color="teal">{notice}</Alert>}
             <TextInput
               data-autofocus
               name="username"
@@ -160,25 +191,51 @@ export function AccountMenu({ session }: { session: SessionState }) {
               label="用户名"
               required
               maxLength={48}
+              description={
+                isRegister
+                  ? '支持字母、数字、下划线、点和短横线，首字符不能为点或短横线。'
+                  : undefined
+              }
             />
             <PasswordInput
               name="password"
-              autoComplete="current-password"
+              key={isRegister ? 'new' : 'existing'}
+              autoComplete={isRegister ? 'new-password' : 'current-password'}
+              description={isRegister ? '单行非空，最多 72 字节。' : undefined}
               label="密码"
               required
               visibilityToggleButtonProps={{ 'aria-label': '切换密码可见性' }}
             />
+            {isRegister && (
+              <PasswordInput label="确认密码" name="confirm" required autoComplete="new-password" />
+            )}
             {error && <Alert color="red">{error}</Alert>}
             <Text size="xs" c="dimmed">
               内网 HTTP 连接未加密，请勿使用服务器密码。
             </Text>
-            <Group justify="flex-end">
-              <Button variant="default" onClick={handleClose} disabled={isBusy}>
-                取消
+            <Group justify="space-between" gap="xs">
+              <Button
+                type="button"
+                size="xs"
+                variant="subtle"
+                px={0}
+                disabled={isBusy}
+                onClick={() => {
+                  setRegister(!isRegister);
+                  setError('');
+                  setNotice('');
+                }}
+              >
+                {isRegister ? '返回登录' : '注册账号'}
               </Button>
-              <Button type="submit" loading={isBusy}>
-                登录
-              </Button>
+              <Group gap="xs">
+                <Button variant="default" onClick={handleClose} disabled={isBusy}>
+                  取消
+                </Button>
+                <Button type="submit" loading={isBusy}>
+                  {isRegister ? '确认注册' : '登录'}
+                </Button>
+              </Group>
             </Group>
           </Stack>
         </form>

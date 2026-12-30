@@ -20,7 +20,9 @@ func TestRunStorage_Replicas(t *testing.T) {
 	bin := t.TempDir()
 	// #nosec G306 -- isolated executable shim exercises SSH quoting and pipe transport.
 	if err := os.WriteFile(bin+"/ssh", []byte(`#!/bin/sh
-while [ "$#" -gt 0 ] && [ "$1" != remote ]; do shift; done
+while [ "$#" -gt 0 ] && [ "$1" != -i ]; do shift; done
+[ "$2" = "/private/test key" ] || exit 1
+shift 3
 [ "$1" = remote ] || exit 1
 shift
 exec /bin/sh -c "$*"
@@ -45,7 +47,7 @@ exec /bin/sh -c "$*"
 	write(dir+"/外部数据.pth", "external")
 	cfg := config{Controller: url, Nodes: map[string]target{
 		"dev":    {ID: "dev", Local: true, Origins: []origin{{Kind: "environment", Name: "demo", Path: src, Mount: mount}, {Kind: "input", Path: dir + "/外部数据.pth", Mount: mount}}, Storage: []root{{Path: one, Mount: mount}}},
-		"remote": {ID: "remote", SSH: "remote", Storage: []root{{Path: two, Mount: mount}, {Path: dir + "/small", Mount: mount, MaxWrite: "1M"}}},
+		"remote": {ID: "remote", SSH: "remote", keyFile: "/private/test key", Storage: []root{{Path: two, Mount: mount}, {Path: dir + "/small", Mount: mount, MaxWrite: "1M"}}},
 	}}
 	if err := cfg.validate(); err != nil {
 		t.Fatal(err)
@@ -73,6 +75,11 @@ exec /bin/sh -c "$*"
 		j.Report = func(p runner.Progress) { stages[p.Stage] = p }
 		r, err := runStorage(t.Context(), cfg, nil, j)
 		if success && (op == "copy" || op == "move") {
+			for _, phase := range []string{"接收与落盘", "读回校验与发布", "盘点", "任务共"} {
+				if !strings.Contains(r.Message, phase) {
+					t.Fatalf("missing transfer timing %q: %s", phase, r.Message)
+				}
+			}
 			v := stages["verify"]
 			if stages["transfer"].Total != from.Bytes || v.Bytes != from.Bytes || v.Files != from.Files || stages["scan"].Stage == "" || (op == "move" && stages["clean"].Stage == "") {
 				t.Fatalf("unexpected %s progress %+v", op, stages)

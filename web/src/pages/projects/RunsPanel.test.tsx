@@ -177,6 +177,7 @@ it('pins one fresh GPU and authorized disks, replaces the command for one previe
   await user.click(await screen.findByRole('button', { name: '运行实验' }));
   const dialog = within(await screen.findByRole('dialog'));
   expect(dialog.getByLabelText('本次启动命令')).toHaveValue(project.command);
+  expect(dialog.queryByLabelText('文件接收方式')).toBeNull();
   await user.selectOptions(await dialog.findByLabelText('GPU'), 'GPU-0');
   expect(dialog.getByText(/所选卡已有占用/)).toBeVisible();
   expect(dialog.getByRole('button', { name: '预览运行' })).toBeEnabled();
@@ -226,6 +227,22 @@ it('pins one fresh GPU and authorized disks, replaces the command for one previe
   expect(await screen.findByLabelText('本次启动命令')).toHaveValue(project.command);
 });
 
+it('can opt into a read-only memory mount for one experiment and checks the choice again before starting', async () => {
+  const { user, view, submissions } = setup();
+  view.runner!.transfers = true;
+  await user.click(await screen.findByRole('button', { name: '运行实验' }));
+  const dialog = within(await screen.findByRole('dialog'));
+  const cache = await dialog.findByLabelText('文件接收方式');
+  expect(cache).toHaveValue('');
+  await user.selectOptions(cache, 'memory');
+  expect(dialog.getByText(/输出和检查点始终写入磁盘/)).toBeVisible();
+  await user.click(dialog.getByText('预览运行'));
+  expect(await dialog.findByText(/接收偏好 · 优先从内存启动/)).toBeVisible();
+  expect(submissions).toHaveLength(1);
+  expect(submissions[0]?.body).toMatchObject({ target: { ...target, cache: 'memory' } });
+  expect(dialog.getByText('确认运行')).toBeEnabled();
+});
+
 it('supports CLI-created previews, conflicts and canceling a preview without stopping a confirmed run', async () => {
   const { user, submissions, state } = setup([{ ...preview }]);
   state.failConfirmation = true;
@@ -240,6 +257,21 @@ it('supports CLI-created previews, conflicts and canceling a preview without sto
   expect(await screen.findByText(/本次预览已在其他终端确认/)).toBeVisible();
   expect(screen.getByRole('button', { name: '确认取消' })).toBeDisabled();
   expect(submissions[1]?.body).toEqual({ preview_only: true });
+});
+
+it('blocks confirmation of a CLI memory preview if the current runner lost that capability', async () => {
+  const { user, submissions } = setup([
+    {
+      ...preview,
+      work: { ...preview.work, target: { ...target, cache: 'memory' } },
+    },
+  ]);
+  await user.click(await screen.findByRole('tab', { name: '实验' }));
+  await user.click(await screen.findByText('核对预览'));
+  const dialog = within(await screen.findByRole('dialog'));
+  expect(dialog.getByText(/当前 Runner 不支持此接收方式/)).toBeVisible();
+  expect(dialog.getByRole('button', { name: '确认运行' })).toBeDisabled();
+  expect(submissions).toHaveLength(0);
 });
 
 it('allows explicitly waiting for the same busy GPU without silently changing the target', async () => {

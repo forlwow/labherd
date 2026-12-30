@@ -972,11 +972,64 @@ def _host_request(req):
                     _release(fd)
 
 
+def _report_transfers(req, result):
+    """Training outcome is independent of the asynchronous disk publication."""
+    owner, run = req["owner"], req["id"]
+    terminal = result["state"] in ("succeeded", "failed", "canceled")
+    locations, notes = [], []
+    if req.get("transfer_unavailable"):
+        notes.append("部分输入目录已不在授权范围，未核实落盘和内存释放")
+    for item in req.get("transfer_inputs") or []:
+        root, key = item["root"], item["copy_id"]
+        try:
+            entry = transfer_status(root, owner, key, run)
+            loc = entry.get("location") or {}
+            if entry.get("verified") == key and entry.get("content") == item["content"]:
+                expected = os.path.join(storage_path(dict(root=root, owner=owner)), key, "data")
+                if (loc.get("copy_id") == key and loc.get("path") == expected
+                        and loc.get("root") == root["path"] and loc.get("node_id") == req["node"]
+                        and loc.get("asset_id") == item["asset_id"] and loc.get("kind") == item["kind"]
+                        and loc.get("source") == item["source"]):
+                    locations.append(loc)
+                    if entry.get("fallback"):
+                        notes.append(str(entry["fallback"])[:150])
+                else:
+                    notes.append("已发布的输入位置不匹配，请重新盘点")
+            elif entry.get("stage") == "failed":
+                notes.append("输入落盘失败，" + str(entry.get("error", "请检查目标盘"))[:120])
+            elif entry.get("memory_root") or entry.get("stage") in ("memory", "persist"):
+                notes.append("输入仍在后台落盘" + ("，稍后请盘点" if terminal else ""))
+        except Exception:
+            notes.append("磁盘副本状态未核实")
+        if terminal:
+            try:
+                release_transfer_memory(root, owner, key, run)
+            except Exception:
+                notes.append("内存引用释放未确认")
+    if locations:
+        result["inventory"] = dict(locations=locations, errors={})
+        if not notes:
+            notes.append("输入已在目标盘发布")
+    if notes:
+        result["message"] = (result.get("message", "") + "。" + "。".join(dict.fromkeys(notes)))[:500]
+    return result
+
+
 def run_host(req):
     """Inspect without side effects, or supervise one confirmed user-owned run."""
     if req["op"] == "inspect":
         return _host_request(req)
+    if req["op"] == "unpin":
+        if req["account"] and req["account"] != pwd.getpwuid(os.geteuid()).pw_name:
+            raise ValueError("登录账号已改变，无法释放内存副本")
+        _confirm_host(req["gpu"])
+        for item in req.get("transfer_inputs") or []:
+            release_transfer_memory(item["root"], req["owner"], item["copy_id"], req["id"])
+        return {}
     try:
-        return _host_request(req)
+        result = _host_request(req)
     except Exception as exc:
         return dict(state="failed" if req["op"] == "hold" else "unknown", message=str(exc)[:400])
+    if (req.get("transfer_inputs") or req.get("transfer_unavailable")) and result["state"] in ("running", "succeeded", "failed", "canceled"):
+        return _report_transfers(req, result)
+    return result

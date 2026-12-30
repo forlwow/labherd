@@ -17,6 +17,13 @@ export const routes: RouteObject[] = [
           return { Component: ProjectsPage };
         },
       },
+      {
+        path: 'account',
+        lazy: async () => {
+          const { AccountPage } = await import('./pages/account/AccountPage');
+          return { Component: AccountPage };
+        },
+      },
       { path: '*', element: <NotFoundPage /> },
     ],
   },

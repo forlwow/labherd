@@ -25,6 +25,7 @@ import { workspaceError, type Project } from '../../api/workspace';
 import { ActionHint } from './ActionHint';
 import { RunActivity, RunDetails, RunStatus, RunTarget } from './RunDetails';
 import { TargetFields } from './TargetFields';
+import { TransferCacheField } from './TransferCacheField';
 import { targetChoices } from './targetChoices';
 import classes from './ProjectsPage.module.css';
 
@@ -93,7 +94,9 @@ export function RunDialog({
   const originalArgs = command === original ? (prior?.plan?.argv ?? prior?.argv) : undefined;
   const invalidCommand = /[\r\n]/.test(command) || (!originalArgs && command.length > 2048);
   const unavailable = options.invalid || !options.selected || options.selected.load === 'unknown';
-  const cannotStart = disabled || !runner?.execution || stale || unavailable || !chosen.storage;
+  const isCacheUnavailable = !!chosen.cache && !runner?.transfers;
+  const cannotStart =
+    disabled || !runner?.execution || stale || unavailable || !chosen.storage || isCacheUnavailable;
   const hasPlan = run?.state === 'ready' && run.plan && !run.plan.shortfall_bytes;
   const title = cancel ? '取消实验' : id ? '核对实验' : '运行实验';
   const reviewing = !cancel && (!id || (run && isPreview(run)));
@@ -175,6 +178,21 @@ export function RunDialog({
         {reviewing && stale && (
           <Alert color="orange">项目或关联资源已更改，请返回项目页核对后重新预览。</Alert>
         )}
+        {reviewing && isCacheUnavailable && (
+          <Alert color="orange">
+            当前 Runner 不支持此接收方式，请升级个人 Runner 或改用磁盘接收后重新预览。
+            {!id && (
+              <Button
+                size="xs"
+                variant="light"
+                disabled={busy}
+                onClick={() => setTarget({ ...target, cache: undefined })}
+              >
+                改用磁盘接收
+              </Button>
+            )}
+          </Alert>
+        )}
         {!id && project && (
           <>
             <Text size="sm">
@@ -196,6 +214,13 @@ export function RunDialog({
                     options={options}
                     loading={nodes.isPending}
                     onChange={setTarget}
+                  />
+                )}
+                {runner?.transfers && (
+                  <TransferCacheField
+                    canUseMemory
+                    value={target.cache}
+                    onChange={(cache) => setTarget({ ...target, cache: cache || undefined })}
                   />
                 )}
                 {query.data?.results && (

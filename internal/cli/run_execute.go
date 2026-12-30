@@ -27,7 +27,26 @@ func executeRun(ctx context.Context, cfg config, allowed map[string]os.FileInfo,
 	if u.State == "missing" || u.State == "canceled" && !r.CancelRequested || u.State == "" {
 		u = runner.RunUpdate{State: "unknown", Message: "未核实实验容器，不会自动重跑，请核实或取消实验"}
 	}
-	u.Inventory = s.inventory
+	if err != nil && u.State == "failed" && r.State == "preparing" && s.memoryRequested {
+		// No launch was attempted. Release any earlier verified inputs if a
+		// later input or pre-launch check failed. Unknown launches retain pins.
+		if _, releaseErr := s.host(ctx, "unpin", nil); releaseErr != nil {
+			u.Message += "。内存副本引用未能核实，请检查目标机"
+		}
+	}
+	if u.Inventory == nil {
+		u.Inventory = s.inventory
+	} else if s.inventory != nil {
+		// A small input can finish publishing between preparation and launch.
+		// Prefer the latest observation if both phases saw the same copy.
+		for _, loc := range s.inventory.Locations {
+			if !slices.ContainsFunc(u.Inventory.Locations, func(other runner.Location) bool {
+				return loc.Node == other.Node && loc.Path == other.Path && loc.ID == other.ID && loc.Kind == other.Kind
+			}) {
+				u.Inventory.Locations = append(u.Inventory.Locations, loc)
+			}
+		}
+	}
 	u.Message = strings.ReplaceAll(u.Message, "\x00", "�")
 	if u.Finished != nil && (u.Started == nil || u.Finished.Before(*u.Started)) {
 		u.Started, u.Finished = nil, nil
@@ -160,6 +179,7 @@ func (s *runSession) attempt(ctx context.Context, copied *bool) (runner.RunUpdat
 		}
 		defer s.keep(ctx)()
 	}
+	s.memoryRequested = s.run.Work.Target.Cache == "memory" || s.run.Work.Target.Cache == "tmpfs"
 	assets, err := s.bridge(ctx, "prepare", !*copied)
 	if err != nil {
 		return u, err

@@ -17,7 +17,7 @@ export function Layout() {
             </Text>
             <Group gap={4} wrap="nowrap">
               <ColorSchemeToggle />
-              <AccountMenu session={session} />
+              <AccountMenu key={session.data?.user?.id ?? 'anonymous'} session={session} />
             </Group>
           </Group>
         </Container>

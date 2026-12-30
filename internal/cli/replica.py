@@ -5,12 +5,15 @@ import time
 import uuid
 
 CHUNK = 1024 * 1024
+SYNC_WORKERS = 32
+SYNC_BATCH_FILES = 128
+SYNC_BATCH_BYTES = 32 * CHUNK
 
 
-def progress(stage, done=0, total=0, files=0, count=0):
+def progress(stage, done=0, total=0, files=0, count=0, **metrics):
     # Never put progress in the payload stream or include filenames.
     print("LH-PROGRESS", json.dumps(dict(stage=stage, bytes=done, total_bytes=total,
-                                         files=files, total_files=count)), file=sys.stderr, flush=True)
+                                         files=files, total_files=count, **metrics)), file=sys.stderr, flush=True)
 
 
 class CopyProgress:
@@ -76,7 +79,7 @@ class Tree:
         self.stream = stream
         self.version = hashlib.sha256()
         self.content = hashlib.sha256() if stream or verify else None
-        self.size = self.files = 0
+        self.size = self.files = self.allocated = 0
 
     def send(self, data):
         if self.content:
@@ -112,6 +115,7 @@ class Tree:
                 finally:
                     os.close(fd)
             self.size += st.st_size
+            self.allocated += min(st.st_size, st.st_blocks * 512)
             self.files += 1
             if self.content:
                 self.send(canonical(["file", label, st.st_size, bool(st.st_mode & 0o111)]) + b"\n")
@@ -136,7 +140,53 @@ class Tree:
         return self
 
 
-def unpack(fd, record, limit, stats, depth=0):
+@contextlib.contextmanager
+def replica_sync():
+    """Keep the original write handles alive until every fsync has completed."""
+    from concurrent.futures import ThreadPoolExecutor
+    import resource
+
+    # Two batches share at most a quarter of the descriptor budget. Leave
+    # room for the pinned parent chain, source pipe and diagnostics.
+    soft, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
+    limit = SYNC_BATCH_FILES if soft == resource.RLIM_INFINITY else min(SYNC_BATCH_FILES, max(1, soft // 8))
+    # On cancellation or a worker error, join the pool before releasing any
+    # descriptors. A late fsync must never see a recycled descriptor number.
+    with contextlib.ExitStack() as current, contextlib.ExitStack() as previous, \
+            ThreadPoolExecutor(max_workers=SYNC_WORKERS) as pool:
+        pending, jobs = [], []
+        total = 0
+
+        def finish():
+            for job in jobs:
+                job.result()
+            previous.close()
+            jobs.clear()
+
+        def enqueue(fd, size=0):
+            nonlocal total, current, previous
+            # dup shares the open file description, including writeback errors.
+            saved = os.dup(fd)
+            current.callback(os.close, saved)
+            pending.append(saved)
+            total += size
+            if len(pending) >= limit or total >= SYNC_BATCH_BYTES:
+                # Overlap one batch of fsyncs with receiving the next one.
+                finish()
+                jobs.extend(pool.submit(os.fsync, f) for f in pending)
+                previous, current = current, previous
+                pending.clear()
+                total = 0
+
+        yield enqueue
+        finish()
+        if len(pending) == 1:
+            os.fsync(pending[0])
+        elif pending:
+            list(pool.map(os.fsync, pending))
+
+
+def unpack(fd, record, limit, stats, sync, depth=0):
     kind, name, *rest = record
     checked_name(name)
     stream = sys.stdin.buffer
@@ -145,8 +195,8 @@ def unpack(fd, record, limit, stats, depth=0):
         child = open_folder(fd, name)
         try:
             while (entry := read_line(stream)) != ["end"]:
-                limit = unpack(child, entry, limit, stats, depth+1)
-            os.fsync(child)
+                limit = unpack(child, entry, limit, stats, sync, depth+1)
+            sync(child)
         finally:
             os.close(child)
     elif kind == "file":
@@ -156,15 +206,16 @@ def unpack(fd, record, limit, stats, depth=0):
         limit -= size
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
         with os.fdopen(os.open(name, flags, 0o700 if executable else 0o600, dir_fd=fd), "wb") as dst:
-            while size:
-                block = stream.read(min(size, CHUNK))
+            remaining = size
+            while remaining:
+                block = stream.read(min(remaining, CHUNK))
                 if not block:
                     raise ValueError("文件传输中断")
                 dst.write(block)
                 stats.update(size=len(block))
-                size -= len(block)
+                remaining -= len(block)
             dst.flush()
-            os.fsync(dst.fileno())
+            sync(dst.fileno(), size)
         stats.update(files=1)
     elif depth and kind == "link":
         os.symlink(link_target(rest[0], depth - 1), name, dir_fd=fd)
@@ -304,10 +355,10 @@ def remove_tree(parent, name, pinned=None):
     os.rmdir(name, dir_fd=parent)
 
 
-def send_or_clean(req):
+def send_or_clean(req, output=None):
     loc, asset = req["from"], req["asset"]
     key = loc.get("copy_id")
-    stream = sys.stdout.buffer if req["op"] == "send" else None
+    stream = (output or sys.stdout.buffer) if req["op"] == "send" else None
     with contextlib.ExitStack() as stack:
         if key:
             code = asset if asset["kind"] == "code" else None
@@ -385,13 +436,16 @@ def receive_copy(req):
         stage = open_folder(fd, pending)
         try:
             stream = sys.stdin.buffer
+            started = time.monotonic()
             header = read_line(stream)
             if header[1] != "data" or (code and header[0] != "dir"):
                 raise ValueError("无效的传输根目录")
             stats = CopyProgress(req["from"])
-            if unpack(stage, header, need, stats) != 0:
-                raise ValueError("传输大小不符")
+            with replica_sync() as sync:
+                if unpack(stage, header, need, stats, sync) != 0:
+                    raise ValueError("传输大小不符")
             expected, = read_line(stream)
+            received = time.monotonic()
             progress("verify", stats.done, need, stats.files, stats.count)
             tree = Tree(verify=True).walk(stage, "data")
             if tree.content.hexdigest() != expected or tree.size != need:
@@ -423,7 +477,7 @@ def receive_copy(req):
                     remove_tree(fd, pending, stage)
             finally:
                 os.close(stage)
-    return {"verified": key}
+    return dict(verified=key, receive_seconds=received-started, verify_seconds=time.monotonic()-received)
 
 
 def endpoint(req):
@@ -436,6 +490,8 @@ def endpoint(req):
         raise ValueError("节点身份未核实，拒绝操作。" + gpu["message"])
     if op == "scan":
         return scan(req)
+    if op.startswith("transfer_"):
+        return transfer_endpoint(req)
     if op == "receive":
         return receive_copy(req)
     if op in ("send", "clean"):

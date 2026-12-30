@@ -1,10 +1,15 @@
 // Package runner defines the personal preparation protocol and runs the worker loop.
 package runner
 
-import "time"
+import (
+	"context"
+	"time"
+)
 
 // Target pins identifiers. Empty storage and GPU request a recommendation.
 type Target struct {
+	// Cache is empty for disk, tmpfs for staging, or memory for a verified run input.
+	Cache   string            `json:"cache,omitempty"`
 	Node    string            `json:"node_id"`
 	Storage string            `json:"storage"`
 	GPU     string            `json:"gpu_uuid"`
@@ -27,6 +32,7 @@ type Node struct {
 
 // Registration contains the public capabilities of this instance.
 type Registration struct {
+	Transfers  bool   `json:"transfers,omitempty"`
 	Results    bool   `json:"results,omitempty"`
 	Execution  bool   `json:"execution,omitempty"`
 	StorageOps bool   `json:"storage_ops,omitempty"`
@@ -58,18 +64,21 @@ type Work struct {
 
 // Progress describes one phase. Transfer counts logical file bytes, excluding protocol overhead.
 type Progress struct {
-	Stage string `json:"stage"`
-	Bytes uint64 `json:"bytes"`
-	Total uint64 `json:"total_bytes"`
-	Files uint64 `json:"files"`
-	Count uint64 `json:"total_files"`
+	Speed  uint64 `json:"bytes_per_second,omitempty"`
+	Reused uint64 `json:"reused_bytes,omitempty"`
+	Stage  string `json:"stage"`
+	Bytes  uint64 `json:"bytes"`
+	Total  uint64 `json:"total_bytes"`
+	Files  uint64 `json:"files"`
+	Count  uint64 `json:"total_files"`
 }
 
 // Valid rejects unbounded labels and inconsistent counters from worker processes.
 func (p Progress) Valid() bool {
 	switch p.Stage {
-	case "inspect", "transfer", "verify", "clean", "scan", "building", "starting", "freeze":
-		return p.Bytes <= p.Total && p.Files <= p.Count
+	case "inspect", "transfer", "verify", "clean", "scan", "building", "starting", "freeze",
+		"receive", "persist", "received", "memory", "resume", "reuse", "publish":
+		return p.Bytes <= p.Total && p.Files <= p.Count && p.Reused <= p.Total
 	}
 	return false
 }
@@ -107,6 +116,14 @@ type SnapshotPin struct {
 
 // Job is a preparation and its lifecycle.
 type Job struct {
+	// CleanupContext remains live during an explicit cancel but is interrupted
+	// if the Runner shuts down or loses the lease during cleanup.
+	CleanupContext context.Context `json:"-"`
+	// Attempt fences late heartbeats and acknowledgements after a resume.
+	Attempt   uint64 `json:"attempt,omitempty"`
+	Control   string `json:"control,omitempty"`
+	Resumable bool   `json:"resumable,omitempty"`
+	Cleanup   bool   `json:"cleanup,omitempty"`
 	// Pin and Report are local to a claim and never accepted from the network.
 	Pin      *SnapshotPin   `json:"-"`
 	Report   func(Progress) `json:"-"`
@@ -128,6 +145,9 @@ type Overview struct {
 
 // Poll renews the lease, claims work or acknowledges a finished job.
 type Poll struct {
+	Attempt uint64 `json:"attempt,omitempty"`
+	// Control acknowledges a requested pause or a completed temporary-file cleanup.
+	Control  string    `json:"control,omitempty"`
 	Progress *Progress `json:"progress,omitempty"`
 	ID       string    `json:"id,omitempty"`
 	Result   *Result   `json:"result,omitempty"`

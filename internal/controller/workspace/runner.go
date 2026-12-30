@@ -25,6 +25,12 @@ var (
 
 func (h *handler) runnerError(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, errPublishing):
+		fail(w, 409, "目标已收齐文件并接管校验和发布，请等待盘点结束")
+	case errors.Is(err, errTransferVersion):
+		fail(w, 409, "请升级个人 Runner 并重新连接后再使用传输控制或内存缓存")
+	case errors.Is(err, errTransferState):
+		fail(w, 409, "传输状态已变化或该操作不可用，请刷新后重试")
 	case errors.Is(err, errBusy):
 		fail(w, 409, "已有运行中的实例或任务，请稍后重试")
 	case errors.Is(err, errOffline):
@@ -55,6 +61,7 @@ func (h *handler) registerRunner(w http.ResponseWriter, r *http.Request, uid str
 	}
 	// Negotiate via a header so older Controllers can still decode registration.
 	v.Results = v.Execution && r.Header.Get("X-LabHerd-Results") == "1"
+	v.Transfers = v.StorageOps && r.Header.Get("X-LabHerd-Transfers") == "1"
 	tag, err := h.store.db.Exec(r.Context(), `INSERT INTO runners(user_id,session_id,secret_hash,inventory)
         SELECT user_id,id,$3,$4 FROM sessions WHERE user_id=$1 AND token_hash=$2 AND expires_at>now()
         ON CONFLICT(user_id) DO UPDATE SET id=gen_random_uuid(),session_id=excluded.session_id,
@@ -68,7 +75,7 @@ func (h *handler) registerRunner(w http.ResponseWriter, r *http.Request, uid str
 		h.runnerError(w, errBusy)
 		return
 	}
-	respond(w, 201, map[string]bool{"progress": true, "execution": true, "results": true})
+	respond(w, 201, map[string]bool{"progress": true, "execution": true, "results": true, "transfers": true})
 }
 
 const jobFields = "id,state,request,result,created_at"
@@ -83,9 +90,7 @@ const availablePreview = `state='done' AND request->>'action'='preview'
 func scanJob(row pgx.Row, extra ...any) (runner.Job, error) {
 	var j runner.Job
 	err := row.Scan(append([]any{&j.ID, &j.State, &j.Request, &j.Result, &j.Created}, extra...)...)
-	if j.State == "running" && j.Result != nil {
-		j.Progress, j.Result = j.Result.Progress, nil
-	}
+	restoreTransfer(&j)
 	return j, err
 }
 
@@ -101,12 +106,10 @@ func refresh(ctx context.Context, tx pgx.Tx, uid string) (string, *runner.Regist
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return "", nil, err
 	}
-	_, err = tx.Exec(ctx, `UPDATE preparations SET state='failed',result='{"message":"Runner 离线或会话失效，请检查目标后重试"}',updated_at=now()
-        WHERE user_id=$1 AND state IN ('queued','running') AND runner_id::text<>$2`, uid, id)
 	if id == "" {
-		return "", nil, err
+		return "", nil, recoverPreparation(ctx, tx, uid, "", nil)
 	}
-	return id, &inv, err
+	return id, &inv, recoverPreparation(ctx, tx, uid, id, &inv)
 }
 
 func (h *handler) preparations(w http.ResponseWriter, r *http.Request, uid string) {
@@ -123,8 +126,17 @@ func (h *handler) preparations(w http.ResponseWriter, r *http.Request, uid strin
 			return err
 		}
 		view.Runner = inv
-		rows, err := tx.Query(ctx, `SELECT `+jobFields+`,runner_id::text=$3 AND `+availablePreview+`
-            FROM preparations WHERE user_id=$2 ORDER BY sequence_no DESC LIMIT $4`, int64(h.store.previewTTL/time.Second), uid, rid, limit)
+		query := `SELECT ` + jobFields + `,runner_id::text=$3 AND ` + availablePreview + `
+            FROM preparations WHERE user_id=$2 ORDER BY (state IN ('queued','running')) DESC,sequence_no DESC LIMIT $4`
+		if r.URL.Query().Get("transfers") == "1" {
+			query = `SELECT ` + jobFields + `,runner_id::text=$3 AND ` + availablePreview + `
+				FROM preparations WHERE user_id=$2 AND request->>'action' IN ('copy','move','sync') AND
+				(state IN ('queued','running') OR (state='failed' AND request #> '{storage_work,transfer}' IS NOT NULL AND
+					COALESCE(request #>> '{storage_work,transfer,state}','')<>'canceled') OR id IN (
+					SELECT id FROM preparations WHERE user_id=$2 AND request->>'action' IN ('copy','move','sync')
+						ORDER BY updated_at DESC,sequence_no DESC LIMIT $4)) ORDER BY updated_at DESC,sequence_no DESC`
+		}
+		rows, err := tx.Query(ctx, query, int64(h.store.previewTTL/time.Second), uid, rid, limit)
 		if err != nil {
 			return err
 		}
@@ -135,9 +147,7 @@ func (h *handler) preparations(w http.ResponseWriter, r *http.Request, uid strin
 			if err != nil {
 				return err
 			}
-			if j.Request.StorageWork != nil {
-				j.Request.StorageWork.Assets = nil
-			}
+			hideStorageDetails(&j)
 			j.Confirmable = available
 			view.Jobs = append(view.Jobs, j)
 		}
@@ -153,8 +163,7 @@ func (h *handler) preparations(w http.ResponseWriter, r *http.Request, uid strin
 func (h *handler) poll(w http.ResponseWriter, r *http.Request, uid string) {
 	var p runner.Poll
 	secret := r.Header.Get("X-LabHerd-Runner")
-	if !decode(r, &p) || len(secret) != 43 || (p.ID != "" && !idPattern.MatchString(p.ID)) || (p.Result != nil && p.ID == "") ||
-		(p.Progress != nil && (p.ID == "" || !p.Progress.Valid() || p.Result != nil || p.Failed || p.Stop)) {
+	if !decode(r, &p) || len(secret) != 43 || !validPoll(p) {
 		fail(w, 400, "无效的 Runner 请求")
 		return
 	}
@@ -162,9 +171,14 @@ func (h *handler) poll(w http.ResponseWriter, r *http.Request, uid string) {
 	var job *runner.Job
 	err := pgx.BeginFunc(ctx, h.store.db, func(tx pgx.Tx) error {
 		var rid string
+		var inv runner.Registration
+		// Same lock order as control, run confirmation and storage changes.
+		if _, err := tx.Exec(ctx, "SELECT id FROM users WHERE id=$1 FOR UPDATE", uid); err != nil {
+			return err
+		}
 		err := tx.QueryRow(ctx, `UPDATE runners r SET updated_at=now() FROM sessions s WHERE r.user_id=$1 AND
             s.id=r.session_id AND s.token_hash=$2 AND r.secret_hash=$3 AND s.expires_at>now()
-            AND r.updated_at>=now()-interval '30 seconds' RETURNING r.id`, uid, digest(sessionToken(r)), digest(secret)).Scan(&rid)
+            AND r.updated_at>=now()-interval '30 seconds' RETURNING r.id,r.inventory`, uid, digest(sessionToken(r)), digest(secret)).Scan(&rid, &inv)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return errUnauthorized
 		}
@@ -172,44 +186,17 @@ func (h *handler) poll(w http.ResponseWriter, r *http.Request, uid string) {
 			return err
 		}
 		if p.Stop {
-			_, err = tx.Exec(ctx, "DELETE FROM runners WHERE user_id=$1 AND id=$2", uid, rid)
-			return err
-		}
-		if p.ID != "" {
-			if p.Progress != nil {
-				// Reuse the running row. Final acknowledgement or lease loss replaces this entire value.
-				return tx.QueryRow(ctx, `UPDATE preparations SET result=jsonb_build_object('progress',$4::jsonb),updated_at=now()
-					WHERE id=$1 AND user_id=$2 AND runner_id=$3 AND state='running' RETURNING id`,
-					p.ID, uid, rid, p.Progress).Scan(&p.ID)
-			}
-			if p.Result == nil {
-				return tx.QueryRow(ctx, "SELECT id FROM preparations WHERE id=$1 AND user_id=$2 AND runner_id=$3 AND state='running'", p.ID, uid, rid).Scan(&p.ID)
-			}
-			state := "done"
-			if p.Failed {
-				state = "failed"
-			}
-			rep := p.Result.Inventory
-			p.Result.Inventory = nil
-			p.Result.Progress = nil
-			var work runner.Work
-			err = tx.QueryRow(ctx, `UPDATE preparations SET state=$4,result=$5,updated_at=now(),request=request #- '{storage_work,assets}'
-                WHERE id=$1 AND user_id=$2 AND runner_id=$3 AND state='running' RETURNING request`, p.ID, uid, rid, state, p.Result).Scan(&work)
-			if errors.Is(err, pgx.ErrNoRows) {
-				// A response can be lost after commit. Only acknowledge this worker's own completed job.
-				return tx.QueryRow(ctx, "SELECT id FROM preparations WHERE id=$1 AND user_id=$2 AND runner_id=$3 AND state=$4", p.ID, uid, rid, state).Scan(&p.ID)
-			}
-			if err != nil {
+			if _, err = tx.Exec(ctx, "DELETE FROM runners WHERE user_id=$1 AND id=$2", uid, rid); err != nil {
 				return err
 			}
-			if rep != nil {
-				var removed *runner.Location
-				if !p.Failed && work.StorageWork != nil && (work.Action == "clean" || work.Action == "move") {
-					removed = work.StorageWork.From
-				}
-				return saveReport(ctx, tx, uid, rep, removed)
-			}
-			return nil
+			return recoverPreparation(ctx, tx, uid, "", nil)
+		}
+		if p.ID != "" {
+			job, err = acknowledge(ctx, tx, uid, rid, p)
+			return err
+		}
+		if err = recoverPreparation(ctx, tx, uid, rid, &inv); err != nil {
+			return err
 		}
 		j, err := scanJob(tx.QueryRow(ctx, `UPDATE preparations SET state='running',updated_at=now()
             WHERE user_id=$1 AND runner_id=$2 AND state IN ('queued','running') RETURNING `+jobFields, uid, rid))
@@ -219,29 +206,34 @@ func (h *handler) poll(w http.ResponseWriter, r *http.Request, uid string) {
 		if err != nil {
 			return err
 		}
-		var inv runner.Registration
-		if err = tx.QueryRow(ctx, "SELECT inventory FROM runners WHERE user_id=$1 AND id=$2", uid, rid).Scan(&inv); err != nil {
-			return err
-		}
 		if j.Request.Action != "check" && !inv.StorageOps {
 			_, err = tx.Exec(ctx, `UPDATE preparations SET state='failed',updated_at=now(),result='{"message":"请升级个人 Runner 后重新连接"}' WHERE id=$1`, j.ID)
 			return err
 		}
 		if j.Request.StorageWork != nil {
-			j.Request, err = claimStorage(ctx, tx, uid, rid, &inv, j.Request)
+			if j.Control == "cancel" && !j.Cleanup {
+				// Retry of a lost claim after cancellation. Only discard the
+				// private staging area, even if the next claim response is lost.
+				j.Request.StorageWork.Transfer.State = "cleanup"
+				j, err = writePreparation(ctx, tx, j, rid, "running", &runner.Result{Progress: j.Progress})
+				if err != nil {
+					return err
+				}
+			}
+			resolved, err := claimStorage(ctx, tx, uid, rid, &inv, j.Request)
 			var pinned pinnedError
 			if errors.Is(err, errPreview) || errors.Is(err, errTarget) || errors.As(err, &pinned) {
 				message := "位置或关联项目已变化，请重新盘点并确认"
 				if pinned != nil {
 					message = pinned.Error()
 				}
-				_, err = tx.Exec(ctx, `UPDATE preparations SET state='failed',updated_at=now(),request=request #- '{storage_work,assets}',
-					result=jsonb_build_object('message', $2::text) WHERE id=$1`, j.ID, message)
+				_, err = writePreparation(ctx, tx, j, rid, "failed", &runner.Result{Message: message, Progress: j.Progress})
 				return err
 			}
 			if err != nil {
 				return err
 			}
+			j.Request = resolved
 			job = &j
 			return nil
 		}
@@ -275,7 +267,8 @@ func hasDirectory(dirs []runner.Directory, purpose, path string) bool {
 }
 
 func (h *handler) validTarget(inv *runner.Registration, t runner.Target) bool {
-	if inv == nil || t.Node == "" || (t.GPU != "" && !gpuPattern.MatchString(t.GPU)) {
+	if inv == nil || t.Node == "" || (t.GPU != "" && !gpuPattern.MatchString(t.GPU)) ||
+		(t.Cache != "" && (!inv.Transfers || (t.Cache != "tmpfs" && t.Cache != "memory"))) {
 		return false
 	}
 	if h.nodes == nil {
@@ -320,7 +313,7 @@ func (h *handler) target(w http.ResponseWriter, r *http.Request, uid string) {
 		Target   runner.Target `json:"target"`
 	}
 	id := r.PathValue("id")
-	if !idPattern.MatchString(id) || !decode(r, &data) || data.Revision < 1 {
+	if !idPattern.MatchString(id) || !decode(r, &data) || data.Revision < 1 || data.Target.Cache != "" {
 		fail(w, 400, "无效的目标请求")
 		return
 	}
@@ -352,7 +345,7 @@ func (h *handler) target(w http.ResponseWriter, r *http.Request, uid string) {
 
 func (h *handler) submit(w http.ResponseWriter, r *http.Request, uid string) {
 	var req runner.Request
-	if !decode(r, &req) || !idPattern.MatchString(req.ProjectID) || req.Revision < 1 ||
+	if !decode(r, &req) || !idPattern.MatchString(req.ProjectID) || req.Revision < 1 || req.Target.Cache != "" ||
 		!slices.Contains([]string{"check", "preview", "sync"}, req.Action) ||
 		(req.Action == "sync" && !idPattern.MatchString(req.Preview)) || (req.Action != "sync" && req.Preview != "") {
 		fail(w, 400, "无效的准备请求")
@@ -391,7 +384,7 @@ func (h *handler) submit(w http.ResponseWriter, r *http.Request, uid string) {
 			old := prev.Request
 			if prev.Result == nil || old.Action != "preview" || old.ProjectID != p.ID || old.Revision != p.Revision || old.Source != work.Source ||
 				!slices.Equal(old.Inputs, work.Inputs) || old.Dataset != work.Dataset || old.Output != work.Output || old.Target.Node != req.Target.Node || old.Target.GPU != req.Target.GPU ||
-				old.Target.Storage != req.Target.Storage || !maps.Equal(old.Target.Paths, req.Target.Paths) || prev.Result.Digest == "" || prev.Result.Storage == "" {
+				old.Target.Storage != req.Target.Storage || old.Target.Cache != req.Target.Cache || !maps.Equal(old.Target.Paths, req.Target.Paths) || prev.Result.Digest == "" || prev.Result.Storage == "" {
 				return errPreview
 			}
 			work.Digest, work.Selected = prev.Result.Digest, prev.Result.Storage

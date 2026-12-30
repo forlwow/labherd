@@ -48,7 +48,7 @@ func (c *workspaceClient) runAction(ctx context.Context, id, action string) (run
 func (c *workspaceClient) submitRun(ctx context.Context, cfg config, pos []string, o privateOptions, stderr io.Writer) (runner.Run, error) {
 	var r runner.Run
 	if o.confirm != "" {
-		if len(pos) > 0 || o.node+o.disk+o.gpu+o.name != "" || len(o.paths)+len(o.argv) > 0 || o.hold || o.dryRun {
+		if len(pos) > 0 || o.node+o.disk+o.gpu+o.name+o.cache != "" || len(o.paths)+len(o.argv) > 0 || o.hold || o.dryRun {
 			return r, errors.New("确认时沿用预览，单独使用 labherd run --confirm ID")
 		}
 		return c.runAction(ctx, o.confirm, "confirm")
@@ -89,6 +89,14 @@ func (c *workspaceClient) submitRun(ctx context.Context, cfg config, pos []strin
 	target, err := resolveTarget(ctx, cfg, view.Runner, project.Target, o)
 	if err != nil {
 		return r, err
+	}
+	if o.cache == "disk" {
+		target.Cache = ""
+	} else if o.cache != "" {
+		target.Cache = o.cache
+	}
+	if target.Cache != "" && !view.Runner.Transfers {
+		return r, errors.New("当前 Runner 不支持内存暂存，请先升级 Controller 和个人 Runner")
 	}
 	if target.GPU == "" || target.Storage == "" {
 		return r, errors.New("运行实验需明确指定 --gpu 和 --disk 或保存对应的默认目标")
@@ -132,6 +140,9 @@ func displayRun(w io.Writer, r runner.Run) error {
 	t := r.Work.Target
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s  %s  %s\n节点 %s  GPU %s  工作目录 %s\n", safe(r.ID), safe(runTitle(r)), safe(r.State), safe(t.Node), safe(t.GPU), safe(t.Storage))
+	if t.Cache != "" {
+		fmt.Fprintf(&b, "输入缓存 %s，空间不足时使用指定磁盘，输出始终写盘\n", safe(t.Cache))
+	}
 	if r.Note != "" {
 		fmt.Fprintf(&b, "备注 %s\n", safe(r.Note))
 	}
@@ -163,10 +174,7 @@ func displayRun(w io.Writer, r runner.Run) error {
 		fmt.Fprintf(&b, "容器 %s\n", safe(r.Container))
 	}
 	if p := r.Progress; p != nil {
-		fmt.Fprintf(&b, "阶段 %s", safe(p.Stage))
-		if p.Total > 0 {
-			fmt.Fprintf(&b, "  %d/%d 字节", p.Bytes, p.Total)
-		}
+		writeTransferProgress(&b, p)
 		b.WriteByte('\n')
 	}
 	if !r.Updated.IsZero() {

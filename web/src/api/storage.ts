@@ -1,5 +1,5 @@
 import { requestJSON } from './client';
-import type { Candidate, Job } from './preparations';
+import type { Runner, Job } from './preparations';
 import { send, type ResourceKind } from './workspace';
 
 export const kinds = {
@@ -37,7 +37,7 @@ export interface Location {
   unverified?: boolean;
 }
 export interface StorageView {
-  runner: { name: string; storage_ops?: boolean; nodes: Candidate[] } | null;
+  runner: Runner | null;
   assets: Asset[];
   locations: Location[];
   scanned_at: string | null;
@@ -45,8 +45,20 @@ export interface StorageView {
   busy: boolean;
   last_job?: Job;
 }
-export type Selection = { action: Operation; id: string; node_id?: string; root?: string };
-export type Plan = Selection & { confirm: string; projects: Reference[]; from: Location };
+export type Selection = {
+  action: Operation;
+  id: string;
+  node_id?: string;
+  root?: string;
+  cache?: '' | 'tmpfs';
+};
+export type Plan = Selection & {
+  confirm: string;
+  projects: Reference[];
+  from: Location;
+  existing_job_id?: string;
+  existing_state?: Job['state'];
+};
 export type Deletion = {
   confirm: string;
   projects: Reference[];

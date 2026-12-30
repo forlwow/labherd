@@ -13,6 +13,7 @@ import {
 import { useQuery } from '@tanstack/react-query';
 import { useState } from 'react';
 import {
+  JOB_STATES,
   fetchPreparations,
   saveTarget,
   submitPreparation,
@@ -38,7 +39,6 @@ const LABELS = {
   move: '移动',
   clean: '清理',
 };
-const STATES = { queued: '排队中', running: '执行中', done: '已完成', failed: '失败' };
 
 function sameTarget(a: Target, b: Target) {
   return (
@@ -263,7 +263,7 @@ export function PreparationDialog({ project: p, userID, locked, onSave, onError,
             {jobs.slice(1).map((j) => (
               <details className={classes.details} key={j.id}>
                 <summary>
-                  {LABELS[j.request.action]} · {STATES[j.state]} ·{' '}
+                  {LABELS[j.request.action]} · {JOB_STATES[j.state]} ·{' '}
                   {new Date(j.created_at).toLocaleString()}
                 </summary>
                 <JobReport job={j} />
@@ -287,7 +287,7 @@ function JobReport({ job: j }: { job: Job }) {
           {LABELS[j.request.action]} · {t.node_id}
         </Text>
         <Badge color={problem ? 'red' : j.state === 'done' ? 'teal' : 'blue'}>
-          {STATES[j.state]}
+          {JOB_STATES[j.state]}
         </Badge>
       </Group>
       <Text size="xs" c="dimmed">

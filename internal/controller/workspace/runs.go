@@ -236,6 +236,9 @@ func (h *handler) previewRun(w http.ResponseWriter, r *http.Request, uid string)
 		if !inv.Execution {
 			return errExecution
 		}
+		if req.Target.Cache != "" && !inv.Transfers {
+			return errTransferVersion
+		}
 		if !h.validTarget(inv, req.Target) {
 			return errTarget
 		}
@@ -292,6 +295,9 @@ func (h *handler) confirmRun(w http.ResponseWriter, r *http.Request, uid string)
 			return errExecution
 		}
 		t := v.Work.Target
+		if t.Cache != "" && !inv.Transfers {
+			return errTransferVersion
+		}
 		if !h.validTarget(inv, t) {
 			return errTarget
 		}

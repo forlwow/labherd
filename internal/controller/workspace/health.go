@@ -29,7 +29,8 @@ func (s *Store) Check(ctx context.Context) string {
 	// Verify the actual columns used for reads, even if migrations are marked
 	// as applied. LIMIT 0 checks the projections without reading user records.
 	for _, query := range []string{
-		"SELECT id,username,password_hash,role,disabled,updated_at FROM users",
+		"SELECT id,username,password_hash,role,disabled,is_admin,updated_at FROM users",
+		"SELECT user_id,node_id,account,ssh_host,revision,last_check,checked_at FROM server_accounts",
 		"SELECT id,user_id,token_hash,expires_at,created_at FROM sessions",
 		"SELECT " + projectFields + " FROM projects",
 		"SELECT user_id,report,updated_at FROM storage_reports",
@@ -50,6 +51,9 @@ func (s *Store) Check(ctx context.Context) string {
 	result, err := tx.Exec(ctx, `WITH account AS (
 	    INSERT INTO users(username,password_hash,role,disabled)
 	    VALUES ('check-' || gen_random_uuid(), ''::bytea, 'user', true) RETURNING id
+	), mapping AS (
+	    INSERT INTO server_accounts(user_id,node_id,account,ssh_host)
+	    SELECT id,'check','check','check' FROM account
 	), auth AS (
 	    INSERT INTO sessions(user_id,token_hash,expires_at)
 	    SELECT id,uuid_send(gen_random_uuid()),now() FROM account RETURNING id,user_id
