@@ -64,7 +64,11 @@ def remote_cmd(req, server=False):
     return shlex.join(["python3", "-I", "-B", "-c", script])
 
 
-def remote(ssh, req):
+def ssh_args(options):
+    return [*SSH, "-oIdentitiesOnly=yes", "-i", options["key_file"]] if options.get("key_file") else SSH
+
+
+def remote(ssh, req, options=None):
     if not ssh:
         original = os.open(".", os.O_DIRECTORY | os.O_RDONLY)
         try:
@@ -72,7 +76,7 @@ def remote(ssh, req):
         finally:
             os.fchdir(original)
             os.close(original)
-    p = subprocess.run([*SSH, "--", ssh, remote_cmd(req)], stdin=subprocess.DEVNULL,
+    p = subprocess.run([*ssh_args(options or {}), "--", ssh, remote_cmd(req)], stdin=subprocess.DEVNULL,
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
     if p.returncode:
         detail = p.stderr.decode("utf-8", "replace").strip().splitlines()
@@ -80,7 +84,7 @@ def remote(ssh, req):
     return json.loads(p.stdout)
 
 
-def send_files(ssh, req, stage, previous, total):
+def send_files(ssh, req, stage, previous, total, options=None):
     # %b makes rsync print this record after each file, without its path.
     # Short transfers can finish without a parseable progress2 sample.
     args = ["rsync", "--checksum", "--recursive", "--perms", "--info=progress2",
@@ -117,7 +121,7 @@ def send_files(ssh, req, stage, previous, total):
             progress("transfer", total, total)
 
     if ssh:
-        args.extend(["-e", shlex.join(SSH), "--rsync-path=" + remote_cmd(req, True)])
+        args.extend(["-e", shlex.join(ssh_args(options or {})), "--rsync-path=" + remote_cmd(req, True)])
         run(ssh + ":./")
     else:
         original = os.open(".", os.O_DIRECTORY | os.O_RDONLY)
@@ -150,7 +154,7 @@ def prepare(args):
         entries = manifest(fd, exclude_files(work, fd), stage)
         if not entries:
             raise ValueError("没有可同步的普通文件")
-        last, old = remote(ssh, dict(req, op="inspect"))
+        last, old = remote(ssh, dict(req, op="inspect"), args)
         if last and not re.fullmatch("[a-f0-9-]{36}", last):
             raise ValueError("无效基准")
         base = fingerprint([last, old])
@@ -183,12 +187,12 @@ def prepare(args):
             return out
         req["nonce"] = secrets.token_hex(16)
         try:
-            send_files(ssh, dict(req, op="receive", size=size), stage, last, out["transfer_bytes"])
+            send_files(ssh, dict(req, op="receive", size=size), stage, last, out["transfer_bytes"], args)
             progress("verify", out["transfer_bytes"], out["transfer_bytes"])
-            out.update(remote(ssh, dict(req, op="publish", expected=expected, base=base)))
+            out.update(remote(ssh, dict(req, op="publish", expected=expected, base=base), args))
         except BaseException:
             try:
-                remote(ssh, dict(req, op="clean"))
+                remote(ssh, dict(req, op="clean"), args)
             except Exception:
                 raise ValueError("同步未确认，目标机可能残留暂存目录，请检查磁盘后重试") from None
             raise
@@ -208,7 +212,7 @@ def main(args):
                          name=work.get("project_name", work["project_id"]))
             req = dict(args["request"], op="location", node=work["target"]["node_id"],
                        asset=asset, copy=os.path.basename(reply["snapshot"]))
-            loc = remote(args["ssh"], req)
+            loc = remote(args["ssh"], req, args)
             reply["inventory"] = dict(snapshot_only=True, locations=[loc])
         print(json.dumps(reply))
     except subprocess.CalledProcessError:

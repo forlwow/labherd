@@ -58,7 +58,7 @@ func executeResult(ctx context.Context, cfg config, allowed map[string]os.FileIn
 		"container": r.Container, "gpu": t.GPU, "request": task.Request,
 	}
 	program := strings.Join([]string{probeSource, receiverSource, replicaSource, runHostSource, resultHostSource}, "\n")
-	host, fn := s.target.SSH, "result_host"
+	host, fn := s.target, "result_host"
 	if task.Request.Action == "pull" {
 		for _, n := range cfg.Nodes {
 			if !n.Local {
@@ -74,11 +74,11 @@ func executeResult(ctx context.Context, cfg config, allowed map[string]os.FileIn
 		if !ok {
 			return result, errors.New("无法验证取回目录身份")
 		}
-		args = map[string]any{"ssh": host, "source": source, "identity": []uint64{st.Dev, st.Ino}, "target": args, "rate": cfg.pullRate}
+		args = map[string]any{"ssh": host.SSH, "key_file": host.keyFile, "source": source, "identity": []uint64{st.Dev, st.Ino}, "target": args, "rate": cfg.pullRate}
 		// The local receiver streams from a single, fixed remote helper.
 		// No directory manifest or file bytes pass through the Controller.
 		receiver := "result_program=base64.b64decode('" + base64.StdEncoding.EncodeToString([]byte(program)) + "')"
-		host, fn = "", "pull_result"
+		host, fn = target{}, "pull_result"
 		program = strings.Join([]string{probeSource, receiverSource, replicaSource, runHostSource, senderSource, resultHostSource, receiver, resultPullSource}, "\n")
 	}
 	reply, err := runHelper(ctx, host, program, fn, args, report)

@@ -39,6 +39,7 @@ func replicaProgram(transfers bool) string {
 var locationSource string
 
 type endpoint struct {
+	KeyFile  string           `json:"key_file,omitempty"`
 	ID       string           `json:"id"`
 	SSH      string           `json:"ssh"`
 	Account  string           `json:"account"`
@@ -65,7 +66,7 @@ func storageEndpoints(cfg config, work runner.Work, policy authorizer) ([]endpoi
 		if err := authorizeProbe(policy, user, target{ID: t.ID}, options{}); err != nil {
 			return nil, err
 		}
-		ep := endpoint{ID: t.ID, SSH: t.SSH, Account: t.Account, Origins: t.Origins}
+		ep := endpoint{ID: t.ID, SSH: t.SSH, KeyFile: t.keyFile, Account: t.Account, Origins: t.Origins}
 		for _, d := range t.Storage {
 			if d.OwnerID != user.ID {
 				continue

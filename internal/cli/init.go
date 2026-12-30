@@ -20,17 +20,21 @@ import (
 )
 
 type initNode struct {
-	ID      string          `json:"node_id" yaml:"id"`
-	Account string          `json:"account" yaml:"account"`
-	SSH     string          `json:"ssh,omitempty" yaml:"ssh,omitempty"`
-	Local   bool            `json:"local,omitempty" yaml:"local,omitempty"`
-	Storage []initDirectory `json:"storage" yaml:"storage"`
+	ManagedKey bool            `json:"labherd_key,omitempty" yaml:"labherd_key,omitempty"`
+	ID         string          `json:"node_id" yaml:"id"`
+	Account    string          `json:"account" yaml:"account"`
+	SSH        string          `json:"ssh,omitempty" yaml:"ssh,omitempty"`
+	Local      bool            `json:"local,omitempty" yaml:"local,omitempty"`
+	Storage    []initDirectory `json:"storage" yaml:"storage"`
 }
 type initDirectory struct {
 	Mount string `json:"mount" yaml:"mount"`
 	Path  string `json:"path" yaml:"path"`
 }
 type initPlan struct {
+	JSON       bool                `json:"-" yaml:"-"`
+	WriteTest  bool                `json:"write_test" yaml:"-"`
+	Synced     map[string]bool     `json:"synced,omitempty" yaml:"-"`
 	Path       string              `json:"path" yaml:"-"`
 	Controller string              `json:"controller" yaml:"controller"`
 	ID         string              `json:"user_id" yaml:"workspace_id"`
@@ -76,68 +80,103 @@ func initialize(ctx context.Context, o privateOptions, out, stderr io.Writer) er
 	if err != nil {
 		return err
 	}
-	if _, err = os.Lstat(path); err == nil {
-		return errors.New("配置已存在，已保留原文件。请用 --config 指定新路径，核对后手动合并")
+	var input *bufio.Scanner
+	if term.IsTerminal(0) && !o.json && !o.dryRun && o.confirm == "" {
+		input = bufio.NewScanner(os.Stdin)
+	}
+	var cfg config
+	info, err := os.Lstat(path)
+	existing := err == nil
+	if existing {
+		if input == nil || !info.Mode().IsRegular() || len(o.inputs) > 0 || len(o.sources) > 0 || o.node != "" {
+			return errors.New("配置已存在，已保留原文件。请用 --config 指定新路径，核对后手动合并")
+		}
+		cfg, err = readConfig(path)
+		if err != nil {
+			return err
+		}
+		if cfg.WorkspaceID == "" || cfg.identity().Role != roleUser || len(cfg.Nodes) == 0 {
+			return errors.New("原配置未绑定个人工作区或不适合向导，已保留。请用 --config 指定新文件后手动合并")
+		}
+		if o.controller == "" {
+			o.controller = cfg.Controller
+		}
+		old, e := newWorkspaceClient(cfg.Controller, true)
+		requested, err := newWorkspaceClient(o.controller, true)
+		if e != nil || err != nil || old.Controller != requested.Controller {
+			return errors.New("已绑定的 Controller 与本次登录地址不一致")
+		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	if o.controller == "" {
-		saved, readErr := readCredential(filepath.Join(dir, "labherd", "session.json"))
-		if readErr != nil {
-			return readErr
+		if saved, e := readCredential(filepath.Join(dir, "labherd", "session.json")); e == nil {
+			o.controller = saved.Controller
+		} else if input != nil {
+			o.controller = "http://127.0.0.1:8080"
+		} else {
+			return e
 		}
-		o.controller = saved.Controller
 	}
-	c, err := newWorkspaceClient(o.controller, false)
+	c, accounts, err := initLogin(ctx, o.controller, cfg.WorkspaceID, input, stderr)
 	if err != nil {
 		return err
-	}
-	var reply struct {
-		UserID   string               `json:"user_id"`
-		Accounts []onboarding.Account `json:"accounts"`
-	}
-	if err = c.request(ctx, "GET", "accounts", nil, &reply); err != nil {
-		return err
-	}
-	if reply.UserID != c.User {
-		return errors.New("服务器账号清单与当前登录不匹配")
 	}
 	nodes, err := fetchNodes(ctx, config{Controller: c.Controller})
 	if err != nil {
 		return err
 	}
-	p := initPlan{Path: path, ID: c.User, Controller: c.Controller, Nodes: map[string]initNode{}}
-	interactive := term.IsTerminal(0) && !o.json && !o.dryRun && o.confirm == ""
-	var input *bufio.Scanner
-	if interactive {
-		input = bufio.NewScanner(os.Stdin)
-	}
-	if err = p.selectNodes(reply.Accounts, nodes, o, input, stderr); err != nil {
+	p := initPlan{JSON: o.json, Path: path, ID: c.User, Controller: c.Controller, Nodes: map[string]initNode{}, WriteTest: o.writeTest}
+	if existing {
+		if err = p.reuse(cfg, accounts); err != nil {
+			return err
+		}
+	} else if err = p.selectNodes(accounts, nodes, o, input, stderr); err != nil {
 		return err
+	}
+	revisions := map[string]string{}
+	for _, a := range accounts {
+		if _, ok := p.Nodes[a.NodeID]; ok {
+			revisions[a.NodeID] = a.Revision
+		}
 	}
 	data, err := yaml.Marshal(p)
 	if err != nil {
 		return err
 	}
-	var cfg config
-	if err = yaml.Unmarshal(data, &cfg); err != nil {
+	if !existing {
+		if err = yaml.Unmarshal(data, &cfg); err != nil {
+			return err
+		}
+		if err = cfg.validate(); err != nil {
+			return err
+		}
+	}
+	// Include the account revisions and write scope in a non-interactive approval.
+	approval, err := json.Marshal([]any{p, revisions})
+	if err != nil {
 		return err
 	}
-	if err = cfg.validate(); err != nil {
-		return err
-	}
-	p.Confirm = fmt.Sprintf("%x", sha256.Sum256(append([]byte(path+"\x00"), data...)))
+	p.Confirm = fmt.Sprintf("%x", sha256.Sum256(approval))
 	if !o.json {
-		if _, err = fmt.Fprintf(out, "新配置 %s\n%s", safe(path), data); err != nil {
+		title := "新建配置"
+		if existing {
+			title = "复查原配置（文件保持不变）"
+		}
+		if _, err = fmt.Fprintf(out, "%s %s\n%s", title, safe(path), data); err != nil {
 			return err
+		}
+		if p.WriteTest {
+			_, _ = fmt.Fprintln(out, "包含临时试写、读回及清理。")
 		}
 	}
-	if interactive {
-		if _, err = fmt.Fprint(stderr, "确认新建以上配置并只读检查 SSH、GPU 和目录？[y/N] "); err != nil {
-			return err
+	if input != nil {
+		action := "新建以上配置"
+		if existing {
+			action = "使用已有配置"
 		}
-		if !input.Scan() || !strings.EqualFold(strings.TrimSpace(input.Text()), "y") {
-			return errors.New("已取消，未创建配置")
+		if !ask(input, stderr, "确认"+action+"并检查所列节点？将同步检查状态与挂载点到本人网页。") {
+			return errors.New("已取消，未修改配置")
 		}
 	} else if o.confirm == "" {
 		if o.json {
@@ -148,30 +187,36 @@ func initialize(ctx context.Context, o privateOptions, out, stderr io.Writer) er
 	} else if p.Confirm != o.confirm {
 		return errors.New("预览已变化，请重新核对账号、SSH 目标和目录")
 	}
-	if err = newConfigFile(path, data); err != nil {
-		return err
-	}
-	p.Confirm, p.Written = "", true
-	if !o.json {
-		_, _ = fmt.Fprintln(out, "配置已保存。以下为只读检查，未试写或启动容器。")
-	}
-	reports, err := diagnoseAll(ctx, cfg, options{all: true, gpu: -1}, nodes, nil, policies{authorizer: personalPolicy{}})
-	p.Reports = reports
-	if o.json {
-		if encErr := json.NewEncoder(out).Encode(p); encErr != nil {
-			return encErr
+	if !existing {
+		if err = newConfigFile(path, data); err != nil {
+			return err
 		}
-	} else {
-		for _, r := range reports {
-			if _, writeErr := io.WriteString(out, r.text()); writeErr != nil {
-				return writeErr
-			}
+		p.Written = true
+		if !o.json {
+			_, _ = fmt.Fprintln(out, "已保存个人配置。")
 		}
 	}
-	if errors.Is(err, ErrUnverified) {
-		return nil
+	p.Confirm = ""
+	return p.finish(ctx, c, cfg, nodes, revisions, input, out, stderr)
+}
+
+func (p *initPlan) reuse(cfg config, accounts []onboarding.Account) error {
+	byID := map[string]onboarding.Account{}
+	for _, a := range accounts {
+		byID[a.NodeID] = a
 	}
-	return err
+	for _, t := range cfg.Nodes {
+		a := byID[t.ID]
+		if !a.Valid() || t.Account != a.Login || !t.Local && t.SSH != a.Login+"@"+a.Host {
+			return errors.New("已有配置与网页登记不一致。用 --config 指定新文件核对，原配置不会被覆盖")
+		}
+		n := initNode{ID: t.ID, Local: t.Local, SSH: t.SSH, Account: t.Account, ManagedKey: t.ManagedKey}
+		for _, r := range t.Storage {
+			n.Storage = append(n.Storage, initDirectory{Mount: r.Mount, Path: r.Path})
+		}
+		p.Nodes[t.ID] = n
+	}
+	return nil
 }
 
 func (p *initPlan) selectNodes(accounts []onboarding.Account, nodes []node, o privateOptions, input *bufio.Scanner, prompt io.Writer) error {
@@ -194,7 +239,7 @@ func (p *initPlan) selectNodes(accounts []onboarding.Account, nodes []node, o pr
 		if _, ok := p.Nodes[a.NodeID]; ok {
 			return errors.New("节点登记重复")
 		}
-		t := initNode{ID: a.NodeID, Account: a.Login, SSH: a.Login + "@" + a.Host, Storage: []initDirectory{}}
+		t := initNode{ManagedKey: a.NodeID != o.node, ID: a.NodeID, Account: a.Login, SSH: a.Login + "@" + a.Host, Storage: []initDirectory{}}
 		if t.ID == o.node {
 			t.Local = true
 			t.SSH = ""

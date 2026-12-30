@@ -33,7 +33,7 @@ func transfer(ctx context.Context, t target, d root, j runner.Job, res runner.Re
 		}
 		req["run_digest"] = pin.Digest
 	}
-	args := map[string]any{"identity": []uint64{st.Dev, st.Ino}, "ssh": t.SSH, "work": j.Request, "request": req, "usable": res.Usable}
+	args := map[string]any{"identity": []uint64{st.Dev, st.Ino}, "ssh": t.SSH, "key_file": t.keyFile, "work": j.Request, "request": req, "usable": res.Usable}
 	data, err := json.Marshal(args)
 	if err != nil {
 		return res, err

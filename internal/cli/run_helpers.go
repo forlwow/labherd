@@ -41,7 +41,7 @@ type runReply struct {
 
 // No user command, path, or environment variable is expanded by an SSH shell.
 // Transfer the program over stdin, including the potentially large input list.
-func runHelper(ctx context.Context, ssh, program, fn string, req map[string]any, report func(runner.Progress)) (runReply, error) {
+func runHelper(ctx context.Context, t target, program, fn string, req map[string]any, report func(runner.Progress)) (runReply, error) {
 	var result runReply
 	payload, err := json.Marshal(req)
 	if err != nil {
@@ -49,9 +49,9 @@ func runHelper(ctx context.Context, ssh, program, fn string, req map[string]any,
 	}
 	code := program + "\nimport base64\ntry:\n    reply=" + fn + "(json.loads(base64.b64decode('" + base64.StdEncoding.EncodeToString(payload) + "')))\nexcept Exception as exc:\n    reply={'error': str(exc)[:500] or type(exc).__name__}\nprint(json.dumps(reply))\n"
 	var cmd *exec.Cmd
-	if ssh != "" {
+	if t.SSH != "" {
 		// #nosec G204 -- SSH target is from the validated personal config and follows --.
-		cmd = exec.CommandContext(ctx, "ssh", "-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", "-oForwardAgent=no", "-oClearAllForwardings=yes", "-oConnectTimeout=6", "-oServerAliveInterval=10", "-oServerAliveCountMax=3", "--", ssh, "python3 -I -B -")
+		cmd = exec.CommandContext(ctx, "ssh", sshArgs(t, "python3 -I -B -")...)
 	} else {
 		cmd = exec.CommandContext(ctx, "python3", "-I", "-B", "-")
 	}
@@ -116,7 +116,7 @@ func (s *runSession) host(ctx context.Context, op string, extra map[string]any) 
 		ctx, cancel = context.WithTimeout(ctx, 60*time.Second)
 		defer cancel()
 	}
-	return runHelper(ctx, s.target.SSH, replicaProgram(withTransfers)+"\n"+runHostSource, "run_host", req, report)
+	return runHelper(ctx, s.target, replicaProgram(withTransfers)+"\n"+runHostSource, "run_host", req, report)
 }
 
 func (s *runSession) bridge(ctx context.Context, op string, copyInputs bool) (runReply, error) {
@@ -139,7 +139,7 @@ func (s *runSession) bridge(ctx context.Context, op string, copyInputs bool) (ru
 	code := receiver + "\n" + senderSource + "\n" + locationSource + "\n" + runBridgeSource +
 		"\nreceiver_source='" + base64.StdEncoding.EncodeToString([]byte(receiver)) +
 		"'\nverify_program='" + base64.StdEncoding.EncodeToString([]byte(verify)) + "'\n"
-	reply, err := runHelper(ctx, "", code, "run_bridge", args, s.progress)
+	reply, err := runHelper(ctx, target{}, code, "run_bridge", args, s.progress)
 	if err == nil {
 		s.cfg.digests.remember(reply.Digests)
 	}

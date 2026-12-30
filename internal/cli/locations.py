@@ -28,7 +28,7 @@ def endpoint_cmd(ep, req, program):
     script = "import base64,zlib;exec(zlib.decompress(base64.b64decode(%r)));reply=endpoint(%s);" % (packed, read)
     script += "print(json.dumps(reply)) if reply is not None else None"
     cmd = ["python3", "-I", "-B", "-c", script]
-    return [*SSH, "--", ep["ssh"], shlex.join(cmd)] if ep["ssh"] else cmd
+    return [*ssh_args(ep), "--", ep["ssh"], shlex.join(cmd)] if ep["ssh"] else cmd
 
 
 def invoke(ep, req, program):

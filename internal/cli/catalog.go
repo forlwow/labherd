@@ -20,7 +20,7 @@ var workspaceCommands = []string{"init", "login", "logout", "projects", "envs", 
 type privateOptions struct {
 	resultOptions
 	config, controller, user, name, node, disk, gpu, sync, confirm, cache string
-	json, check, execute, hold, dryRun                                    bool
+	json, check, execute, hold, dryRun, writeTest                         bool
 	sources, inputs, argv                                                 []string
 	jobTimeout                                                            time.Duration
 	values                                                                map[string]string
@@ -38,7 +38,8 @@ func privateFlags(cmd string, o *privateOptions) *flag.FlagSet {
 	resultFlags(fs, cmd, o)
 	switch cmd {
 	case "init":
-		fs.StringVar(&o.confirm, "confirm", "", "按核对过的预览摘要 `TOKEN` 新建配置并只读检查")
+		fs.StringVar(&o.confirm, "confirm", "", "用核对后的摘要 `TOKEN` 新建配置、检查并同步摘要")
+		fs.BoolVar(&o.writeTest, "write-test", false, "确认后在各合格目录临时写入 4 KiB、读回并清理")
 		fs.BoolVar(&o.dryRun, "dry-run", false, "只预览，不连 SSH、不写文件")
 		fs.Func("storage", "个人目录 `NODE=MOUNT:PATH`，可重复", func(v string) error { o.inputs = append(o.inputs, v); return nil })
 		fs.Func("node", "选择已登记的节点 `ID`，可重复，默认全部", func(v string) error { o.sources = append(o.sources, v); return nil })

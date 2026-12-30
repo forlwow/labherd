@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/forlwow/labherd/internal/common/onboarding"
@@ -31,13 +32,27 @@ echo '{"account":"alice2","rsync":{"status":"pass"},"gpu":{"status":"pass"},"doc
 `), 0o700); err != nil {
 		t.Fatal(err)
 	}
+	var disconnected atomic.Bool
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v1/workspace/accounts":
 			if r.Header.Get("X-LabHerd-User") != "alice" {
 				t.Error("unexpected identity")
 			}
-			_, _ = io.WriteString(w, `{"user_id":"alice","accounts":[{"node_id":"work","account":"alice2","ssh_host":"compute"},{"node_id":"other","account":"alice3","ssh_host":"gpu"}]}`)
+			_, _ = io.WriteString(w, `{"user_id":"alice","accounts":[{"node_id":"work","account":"alice2","ssh_host":"compute","revision":"v1"},{"node_id":"other","account":"alice3","ssh_host":"gpu"}]}`)
+		case "/api/v1/workspace/accounts/check":
+			var update onboarding.Update
+			raw, err := io.ReadAll(r.Body)
+			if err != nil || r.Method != "POST" || json.Unmarshal(raw, &update) != nil || update.Revision != "v1" ||
+				update.NodeID != "work" || strings.Contains(string(raw), "/a/alice") || !update.Check.Valid() ||
+				len(update.Check.Disks) != 1 || update.Check.Disks[0].Status != "access" {
+				t.Errorf("bad summary %s", raw)
+			}
+			if disconnected.Load() {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			_, _ = io.WriteString(w, "{}")
 		case "/api/v1/nodes":
 			_, _ = io.WriteString(w, exampleNodes)
 		default:
@@ -63,13 +78,16 @@ echo '{"account":"alice2","rsync":{"status":"pass"},"gpu":{"status":"pass"},"doc
 	if _, err = invoke(t, append(args, "--confirm", "different")...); err == nil {
 		t.Fatal("accepted changed plan")
 	}
+	if _, err = invoke(t, append(args, "--write-test", "--confirm", plan.Confirm)...); err == nil {
+		t.Fatal("changed write authorization")
+	}
 	for _, path := range []string{plan.Path, marker} {
 		if _, err = os.Stat(path); !os.IsNotExist(err) {
 			t.Fatalf("side effect before confirmation %s", path)
 		}
 	}
 	out, err = invoke(t, append(args, "--confirm", plan.Confirm)...)
-	if err != nil || json.Unmarshal([]byte(out), &plan) != nil || !plan.Written || len(plan.Reports) != 1 {
+	if err != nil || json.Unmarshal([]byte(out), &plan) != nil || !plan.Written || !plan.Synced["work"] || len(plan.Reports) != 1 {
 		t.Fatalf("%v %s", err, out)
 	}
 	f, err := os.Stat(plan.Path)
@@ -86,6 +104,20 @@ echo '{"account":"alice2","rsync":{"status":"pass"},"gpu":{"status":"pass"},"doc
 	}
 	if _, err = invoke(t, args...); err == nil {
 		t.Fatal("overwrote existing configuration")
+	}
+	disconnected.Store(true)
+	retry := append(args, "--config", filepath.Join(dir, "separate.yaml"))
+	out, err = invoke(t, retry...)
+	var second initPlan
+	if err != nil || json.Unmarshal([]byte(out), &second) != nil || second.Confirm == "" {
+		t.Fatal(err, out)
+	}
+	out, err = invoke(t, append(retry, "--confirm", second.Confirm)...)
+	if err == nil || !strings.Contains(err.Error(), "未同步") || json.Unmarshal([]byte(out), &second) != nil || !second.Written || len(second.Synced) != 1 || second.Synced["work"] {
+		t.Fatal(err, out)
+	}
+	if _, err = readConfig(second.Path); err != nil {
+		t.Fatal(err)
 	}
 	c.User = "bob"
 	if err = c.persist(); err != nil {

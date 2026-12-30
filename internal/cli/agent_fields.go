@@ -6,7 +6,17 @@ func (c *commandHelp) describeOutput(cmd string) {
 	c.JSONMode = "object"
 	switch cmd {
 	case "init":
-		c.Fields = map[string]string{"path": "将创建的个人配置", "user_id": "登录的工作区 ID", "nodes": "按节点列出的 SSH、账号和个人目录", "confirm": "只匹配本次配置的确认摘要", "written": "是否已写入配置", "reports[]": "保存后的只读 doctor 报告"}
+		c.Fields = map[string]string{
+			"path":                             "将创建的个人配置",
+			"user_id":                          "登录的工作区 ID",
+			"nodes":                            "按节点列出的 SSH、账号和个人目录",
+			"confirm":                          "只匹配本次配置的确认摘要",
+			"written":                          "是否已写入配置",
+			"reports[]":                        "保存后的 doctor 报告",
+			"write_test":                       "是否请求临时试写 4 KiB",
+			"synced":                           "按节点 ID 标记检查摘要是否已同步到网页",
+			"reports[].probe.storage[].status": "pass 为试写通过，unknown 未实测，fail 见 code",
+		}
 	case "nodes":
 		c.Fields = map[string]string{
 			"nodes[].node_id":                      "监控节点 ID，alias 来自个人配置",

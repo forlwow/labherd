@@ -13,7 +13,7 @@ const overview = `LabHerd · 个人 CLI
 
 用法  labherd <命令> [选项]
 
-  init          导入本人网页服务器账号，确认后新建配置并只读检查
+  init          登录、配置 SSH 免密、检查磁盘并按需启动个人 Runner
   nodes         查看节点、GPU 和磁盘余量，只访问 Controller
   doctor        用个人 SSH 或本机配置检查执行条件，默认只读
   login/logout  登录或退出个人工作区，密码从终端或标准输入读取
@@ -46,8 +46,7 @@ const overview = `LabHerd · 个人 CLI
 
 快速开始
   labherd nodes --free
-  labherd login --controller URL --user NAME
-  labherd init                           逐台核对网页登记并新建个人配置
+  labherd init --controller URL          先在网页登记服务器账号，再在终端核对
   labherd nodes --model 4090 --min-vram 20G --json
   labherd doctor --node NAME --purpose output --need 50G
   labherd help doctor
@@ -214,9 +213,9 @@ func privateDescription(cmd string) commandHelp {
 	c.Example = []string{"labherd", cmd}
 	switch cmd {
 	case "init":
-		c.Description = "先在网页登记服务器账号，再用 login 登录。终端逐台确认导入和挂载目录，非交互默认只预览。保存后自动只读检查 SSH 和目录，不覆盖旧配置。"
+		c.Description = "先在网页登记服务器账号。本人在终端运行 labherd init --controller URL，按需登录、确认节点与目录。先试已有免密，再按需安装专用公钥。服务器密码只在 OpenSSH 中输入。检查 GPU 身份、Docker、rsync 和磁盘权限，可选临时试写 4 KiB。检查摘要同步到账号设置。可选择启动前台 Runner，源码与实验执行另行授权，Ctrl+C 停止。再次运行可复查已绑定配置，不覆盖原文件。"
 		c.Example = append(c.Example, "--dry-run", "--storage", "gpu-01=/data:/data/alice/labherd", "--json")
-		c.Output = "核对 nodes、path 和 user_id 后，用相同选项将 --dry-run 换成 --confirm TOKEN。written=true 表示已创建，检查不通过也保留配置。"
+		c.Output = "非交互需先登录，默认只预览，不安装公钥或启动 Runner。核对 nodes、path、user_id 和 write_test 后，用相同选项将 --dry-run 换成 --confirm TOKEN。written 表示配置已创建，reports 是检查报告，synced 按节点标明网页同步结果。"
 	case "login":
 		c.Description = "登录与网页相同的个人工作区，请本人从终端输入密码。"
 		c.Example = append(c.Example, "--user", "NAME")

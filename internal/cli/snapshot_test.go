@@ -63,14 +63,17 @@ func testSnapshot(t *testing.T, remote bool) {
 		// Exercise rsync's real remote-shell and server protocol with an isolated local transport.
 		// #nosec G306 -- executable fixture under a private directory.
 		if err := os.WriteFile(filepath.Join(bin, "ssh"), []byte(`#!/bin/sh
-while [ "$#" -gt 0 ] && [ "$1" != worker ]; do shift; done
+while [ "$#" -gt 0 ] && [ "$1" != -i ]; do shift; done
+[ "$2" = "/private/test key" ] || exit 1
+shift 2
+if [ "$1" = -- ]; then shift; fi
 [ "$1" = worker ] || exit 1
 shift
 exec /bin/sh -c "$*"
 `), 0o700); err != nil {
 			t.Fatal(err)
 		}
-		n.Local, n.SSH = false, "worker"
+		n.Local, n.SSH, n.keyFile = false, "worker", "/private/test key"
 	}
 	if !remote {
 		write("private/unlinked.pth", "secret")
